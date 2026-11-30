@@ -33,6 +33,12 @@ const (
 	// BuiltinWeKnoraAssistantID is the built-in assistant that manages
 	// WeKnora itself (documents, parsing, Wiki health) for the signed-in user.
 	BuiltinWeKnoraAssistantID = "builtin-weknora-assistant"
+	// BuiltinCropCanonResearchQAID is the CropCanon evidence-grounded agronomic QA agent.
+	BuiltinCropCanonResearchQAID = "builtin-cropcanon-research-qa"
+	// BuiltinCropCanonAgriStatsID is the CropCanon structured agricultural statistics agent.
+	BuiltinCropCanonAgriStatsID = "builtin-cropcanon-agristats"
+	// BuiltinCropCanonParseRiskAuditID is the CropCanon ParseRisk audit & document inspection agent.
+	BuiltinCropCanonParseRiskAuditID = "builtin-cropcanon-parserisk-audit"
 )
 
 // GrantsOperationCatalog reports whether agent may run WeKnora management
@@ -714,6 +720,81 @@ var builtinAgentIDsOrdered = []string{
 	BuiltinDataAnalystID,
 	BuiltinKnowledgeGraphExpertID,
 	BuiltinDocumentAssistantID,
+	BuiltinCropCanonResearchQAID,
+	BuiltinCropCanonAgriStatsID,
+	BuiltinCropCanonParseRiskAuditID,
+}
+
+var cropCanonBuiltinAgentIDsOrdered = []string{
+	BuiltinCropCanonResearchQAID,
+	BuiltinCropCanonAgriStatsID,
+	BuiltinCropCanonParseRiskAuditID,
+}
+
+// GetCropCanonBuiltinAgentIDs returns the 3 CropCanon agronomy built-in agent IDs in fixed order.
+func GetCropCanonBuiltinAgentIDs() []string {
+	return append([]string(nil), cropCanonBuiltinAgentIDsOrdered...)
+}
+
+// Validate checks that a CustomAgent (including built-in agents) satisfies
+// structural, mode, threshold, and tool-permission invariants.
+func (a *CustomAgent) Validate() error {
+	if a == nil {
+		return fmt.Errorf("agent is nil")
+	}
+	if strings.TrimSpace(a.ID) == "" {
+		return fmt.Errorf("agent id is required")
+	}
+	if strings.TrimSpace(a.Name) == "" {
+		return fmt.Errorf("agent %q: name is required", a.ID)
+	}
+	if err := a.ValidateAvatar(); err != nil {
+		return fmt.Errorf("agent %q: %w", a.ID, err)
+	}
+	mode := strings.TrimSpace(a.Config.AgentMode)
+	if mode != AgentModeQuickAnswer && mode != AgentModeSmartReasoning {
+		return fmt.Errorf("agent %q: invalid agent_mode %q", a.ID, a.Config.AgentMode)
+	}
+	if a.Config.Temperature < 0 || a.Config.Temperature > 2 {
+		return fmt.Errorf("agent %q: temperature must be within [0, 2], got %v", a.ID, a.Config.Temperature)
+	}
+	kbMode := strings.TrimSpace(a.Config.KBSelectionMode)
+	if kbMode != "" && !oneOf(kbMode, "all", "selected", "none") {
+		return fmt.Errorf("agent %q: invalid kb_selection_mode %q", a.ID, a.Config.KBSelectionMode)
+	}
+	if a.Config.KeywordThreshold < 0 || a.Config.KeywordThreshold > 1 {
+		return fmt.Errorf("agent %q: keyword_threshold must be within [0, 1]", a.ID)
+	}
+	if a.Config.VectorThreshold < 0 || a.Config.VectorThreshold > 1 {
+		return fmt.Errorf("agent %q: vector_threshold must be within [0, 1]", a.ID)
+	}
+	if a.Config.EmbeddingTopK < 0 || a.Config.RerankTopK < 0 {
+		return fmt.Errorf("agent %q: top_k values must be >= 0", a.ID)
+	}
+	if a.Config.ReasoningEffort != "" {
+		if _, known := reasoningEffortEnablesThinking(a.Config.ReasoningEffort); !known {
+			return fmt.Errorf("agent %q: invalid reasoning_effort %q", a.ID, a.Config.ReasoningEffort)
+		}
+	}
+	if mode == AgentModeSmartReasoning {
+		seen := make(map[string]struct{}, len(a.Config.AllowedTools))
+		for _, tool := range a.Config.AllowedTools {
+			name := strings.TrimSpace(tool)
+			if name == "" {
+				return fmt.Errorf("agent %q: allowed_tools contains empty tool name", a.ID)
+			}
+			if _, dup := seen[name]; dup {
+				return fmt.Errorf("agent %q: allowed_tools contains duplicate tool %q", a.ID, name)
+			}
+			seen[name] = struct{}{}
+		}
+	}
+	if a.Config.QuestionSuggestions != nil {
+		if err := a.Config.QuestionSuggestions.Validate(); err != nil {
+			return fmt.Errorf("agent %q: %w", a.ID, err)
+		}
+	}
+	return nil
 }
 
 // GetBuiltinAgentIDs returns all built-in agent IDs in fixed order

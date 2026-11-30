@@ -361,9 +361,14 @@ func (h *SystemHandler) GetSystemInfo(c *gin.Context) {
 		uptimeSec = int64(runtime.ServerUptime().Seconds())
 	}
 
+	var configEdition string
+	if h.cfg != nil {
+		configEdition = h.cfg.Edition
+	}
+
 	response := GetSystemInfoResponse{
 		Version:             Version,
-		Edition:             Edition,
+		Edition:             ResolveEdition(configEdition),
 		CommitID:            CommitID,
 		BuildTime:           BuildTime,
 		GoVersion:           GoVersion,

@@ -2258,6 +2258,8 @@
     ],
     "gpustack": [],
     "huggingface_tei": [],
+    "local_crop_inference": [],
+    "opencode_go": [],
     "hunyuan": [
       {
         "name": "Hunyuan T1 family (always-on reasoning)",

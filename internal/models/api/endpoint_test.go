@@ -42,6 +42,27 @@ func TestEndpointRequestIdentity(t *testing.T) {
 	}
 }
 
+func TestEndpointVendorUserAgentAndSessionHeader(t *testing.T) {
+	t.Setenv("SSRF_WHITELIST", "127.0.0.1")
+	ep := Endpoint{
+		Auth:             BearerAuth("test-key"),
+		UserAgent:        "opencode/1.0",
+		SessionHeader:    "x-opencode-session",
+		DefaultSessionID: "fallback-session-id",
+	}
+
+	ctxWithSession := types.WithSessionID(context.Background(), "sess-agronomy-42")
+	req1, _, err := ep.NewRequest(ctxWithSession, "http://127.0.0.1/v1/chat/completions", map[string]any{}, false)
+	require.NoError(t, err)
+	require.Equal(t, "opencode/1.0", req1.UserAgent())
+	require.Equal(t, "sess-agronomy-42", req1.Header.Get("x-opencode-session"))
+
+	req2, _, err := ep.NewRequest(context.Background(), "http://127.0.0.1/v1/chat/completions", map[string]any{}, false)
+	require.NoError(t, err)
+	require.Equal(t, "opencode/1.0", req2.UserAgent())
+	require.Equal(t, "fallback-session-id", req2.Header.Get("x-opencode-session"))
+}
+
 func TestDoKeepsHeadersOnHTTPError(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Retry-After", "12")

@@ -1,6 +1,9 @@
 package handler
 
 import (
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -10,6 +13,7 @@ import (
 	"testing"
 
 	"github.com/Tencent/WeKnora/internal/sandbox"
+	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/require"
 )
 
@@ -90,7 +94,7 @@ func readFrontendDeploymentCapabilityKeys() ([]string, error) {
 
 	var keys []string
 	for _, line := range strings.Split(string(match[1]), "\n") {
-		line = strings.TrimSpace(strings.TrimRight(line, ","))
+		line = strings.TrimRight(strings.TrimSpace(line), ",")
 		if line == "" {
 			continue
 		}
@@ -138,4 +142,162 @@ func TestBuildDeploymentCapabilitiesUserAllocation(t *testing.T) {
 		Sandbox: true, SandboxRemote: true, SandboxUserAllocation: true,
 	})
 	require.True(t, on.Capabilities["settings.sandbox.user_allocation"].Supported)
+}
+
+func TestBuildDeploymentCapabilitiesCropCanon(t *testing.T) {
+	allAvailable := DeploymentFeatureAvailability{
+		Organizations:         true,
+		Agents:                true,
+		IM:                    true,
+		Embed:                 true,
+		API:                   true,
+		MCPServer:             true,
+		MCP:                   true,
+		WebSearch:             true,
+		VectorStore:           true,
+		Storage:               true,
+		Sandbox:               true,
+		SandboxDocker:         true,
+		SandboxHost:           true,
+		SandboxRemote:         true,
+		SandboxUserAllocation: true,
+	}
+
+	for _, rawEdition := range []string{"cropcanon", "CropCanon", " CROPCANON "} {
+		t.Run(rawEdition, func(t *testing.T) {
+			data := BuildDeploymentCapabilities(rawEdition, allAvailable)
+			require.Equal(t, EditionCropCanon, data.Edition)
+			for _, key := range DeploymentCapabilityKeys {
+				_, ok := data.Capabilities[key]
+				require.True(t, ok, "missing capability key %q", key)
+			}
+
+			disabledKeys := []string{
+				"organizations",
+				"integrations.im",
+				"integrations.embed",
+				"settings.sandbox",
+				"settings.sandbox.docker",
+				"settings.sandbox.host",
+				"settings.sandbox.remote",
+				"settings.sandbox.user_allocation",
+			}
+			for _, key := range disabledKeys {
+				capVal := data.Capabilities[key]
+				require.False(t, capVal.Supported, "expected %s disabled in cropcanon", key)
+				require.Equal(t, CropCanonDisabledReason, capVal.Reason, "expected %s reason", key)
+			}
+
+			for _, key := range []string{"agents", "integrations.mcpserver", "settings.mcp"} {
+				require.True(t, data.Capabilities[key].Supported, "expected %s enabled in cropcanon", key)
+				require.Empty(t, data.Capabilities[key].Reason)
+			}
+		})
+	}
+}
+
+func TestOverlayLiveDockerSandboxCapabilityRespectsCropCanon(t *testing.T) {
+	sandbox.ClearDockerBackendEnabledOverride()
+	t.Cleanup(sandbox.ClearDockerBackendEnabledOverride)
+	t.Setenv(sandbox.DockerBackendEnabledEnv, "true")
+
+	snapshot := BuildDeploymentCapabilities("cropcanon", DeploymentFeatureAvailability{
+		Organizations:         true,
+		Agents:                true,
+		IM:                    true,
+		Embed:                 true,
+		MCPServer:             true,
+		MCP:                   true,
+		Sandbox:               true,
+		SandboxDocker:         true,
+		SandboxHost:           true,
+		SandboxRemote:         true,
+		SandboxUserAllocation: true,
+	})
+	live := overlayLiveDockerSandboxCapability(snapshot)
+	require.Equal(t, EditionCropCanon, live.Edition)
+	require.False(t, live.Capabilities["settings.sandbox"].Supported)
+	require.Equal(t, CropCanonDisabledReason, live.Capabilities["settings.sandbox"].Reason)
+	require.False(t, live.Capabilities["settings.sandbox.docker"].Supported)
+	require.Equal(t, CropCanonDisabledReason, live.Capabilities["settings.sandbox.docker"].Reason)
+	require.True(t, live.Capabilities["agents"].Supported)
+	require.True(t, live.Capabilities["integrations.mcpserver"].Supported)
+	require.True(t, live.Capabilities["settings.mcp"].Supported)
+}
+
+func TestGetDeploymentCapabilitiesHTTPCropCanon(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	sandbox.ClearDockerBackendEnabledOverride()
+	t.Cleanup(sandbox.ClearDockerBackendEnabledOverride)
+	t.Setenv(sandbox.DockerBackendEnabledEnv, "true")
+
+	engine := gin.New()
+	systemHandler := &SystemHandler{}
+	systemHandler.BindDeploymentCapabilities(BuildDeploymentCapabilities("CropCanon", DeploymentFeatureAvailability{
+		Organizations:         true,
+		Agents:                true,
+		IM:                    true,
+		Embed:                 true,
+		API:                   true,
+		MCPServer:             true,
+		MCP:                   true,
+		WebSearch:             true,
+		VectorStore:           true,
+		Storage:               true,
+		Sandbox:               true,
+		SandboxDocker:         true,
+		SandboxHost:           true,
+		SandboxRemote:         true,
+		SandboxUserAllocation: true,
+	}))
+	engine.GET("/api/v1/system/capabilities", systemHandler.GetDeploymentCapabilities)
+
+	recorder := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/system/capabilities", nil)
+	engine.ServeHTTP(recorder, req)
+
+	require.Equal(t, http.StatusOK, recorder.Code)
+	var body struct {
+		Code int                        `json:"code"`
+		Msg  string                     `json:"msg"`
+		Data DeploymentCapabilitiesData `json:"data"`
+	}
+	require.NoError(t, json.Unmarshal(recorder.Body.Bytes(), &body))
+	require.Equal(t, 0, body.Code)
+	require.Equal(t, EditionCropCanon, body.Data.Edition)
+
+	for _, key := range []string{
+		"organizations",
+		"integrations.im",
+		"integrations.embed",
+		"settings.sandbox",
+		"settings.sandbox.docker",
+		"settings.sandbox.host",
+		"settings.sandbox.remote",
+		"settings.sandbox.user_allocation",
+	} {
+		require.False(t, body.Data.Capabilities[key].Supported, "key %s should be unsupported", key)
+		require.Equal(t, CropCanonDisabledReason, body.Data.Capabilities[key].Reason, "key %s reason", key)
+	}
+	for _, key := range []string{"agents", "integrations.mcpserver", "settings.mcp"} {
+		require.True(t, body.Data.Capabilities[key].Supported, "key %s should remain supported", key)
+	}
+}
+
+func TestResolveEditionPrecedence(t *testing.T) {
+	prevEdition := Edition
+	t.Cleanup(func() { Edition = prevEdition })
+	Edition = "standard"
+
+	t.Setenv("CROPCANON_EDITION", "")
+	t.Setenv("WEKNORA_EDITION", "")
+	require.Equal(t, "standard", ResolveEdition())
+	require.Equal(t, EditionCropCanon, ResolveEdition("CropCanon"))
+
+	t.Setenv("WEKNORA_EDITION", "cropcanon")
+	require.Equal(t, EditionCropCanon, ResolveEdition("standard"))
+
+	t.Setenv("CROPCANON_EDITION", "CropCanon")
+	t.Setenv("WEKNORA_EDITION", "lite")
+	require.Equal(t, EditionCropCanon, ResolveEdition("standard"))
 }

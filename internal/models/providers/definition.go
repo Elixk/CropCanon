@@ -3,6 +3,7 @@ package providers
 
 import (
 	"fmt"
+	"net/http"
 	"strings"
 
 	"github.com/Tencent/WeKnora/internal/models"
@@ -208,6 +209,18 @@ type Definition struct {
 	Validate func(cfg *Config) error
 	// Headers are static headers sent on every request (vendor betas).
 	Headers map[string]string
+	// UserAgent, when set, resolves a vendor-specific User-Agent header from
+	// model ExtraConfig and CustomHeaders.
+	UserAgent func(extra, headers map[string]string) string
+	// SessionHeader names an optional per-session HTTP header populated from
+	// request context session ID (falling back to DefaultSessionID).
+	SessionHeader string
+	// DefaultSessionID returns a deterministic fallback session ID when the
+	// request context carries no session ID.
+	DefaultSessionID func(extra map[string]string, modelID, modelName string) string
+	// AuthExtra attaches additional authenticated headers derived from secret
+	// ExtraConfig fields without exposing them via non-secret Endpoint.Headers.
+	AuthExtra func(req *http.Request, extra map[string]string)
 	// DefaultAPIKey is a deployment-level key from config/models.json used
 	// when the model row stores none.
 	DefaultAPIKey string

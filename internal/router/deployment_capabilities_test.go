@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/Tencent/WeKnora/internal/application/service"
+	"github.com/Tencent/WeKnora/internal/config"
 	"github.com/Tencent/WeKnora/internal/handler"
 	"github.com/Tencent/WeKnora/internal/sandbox"
 	"github.com/gin-gonic/gin"
@@ -132,5 +133,75 @@ func TestGetDeploymentCapabilitiesHandlerReturnsSnapshot(t *testing.T) {
 	}
 	if !body.Data.Capabilities["integrations.embed"].Supported {
 		t.Fatal("embed capability should be returned")
+	}
+}
+
+func TestDeploymentCapabilitiesFromRouterCropCanon(t *testing.T) {
+	t.Setenv("CROPCANON_EDITION", "")
+	t.Setenv("WEKNORA_EDITION", "")
+
+	params := RouterParams{
+		Config:                      &config.Config{Edition: "cropcanon"},
+		OrganizationHandler:         &handler.OrganizationHandler{},
+		CustomAgentHandler:          &handler.CustomAgentHandler{},
+		IMHandler:                   &handler.IMHandler{},
+		EmbedChannelHandler:         &handler.EmbedChannelHandler{},
+		MCPServiceHandler:           &handler.MCPServiceHandler{},
+		MCPCredentialsHandler:       &handler.MCPCredentialsHandler{},
+		MCPOAuthHandler:             &handler.MCPOAuthHandler{},
+		SandboxConfigHandler:        &handler.SandboxConfigHandler{},
+		HostSandbox:                 service.HostSandboxManager{Manager: stubHostCapabilityManager{}},
+	}
+
+	got := deploymentCapabilitiesFromRouter(params)
+	if got.Edition != handler.EditionCropCanon {
+		t.Fatalf("edition = %q, want %q", got.Edition, handler.EditionCropCanon)
+	}
+	for _, key := range []string{
+		"organizations",
+		"integrations.im",
+		"integrations.embed",
+		"settings.sandbox",
+		"settings.sandbox.docker",
+		"settings.sandbox.host",
+		"settings.sandbox.remote",
+		"settings.sandbox.user_allocation",
+	} {
+		if got.Capabilities[key].Supported {
+			t.Fatalf("%s must be disabled in cropcanon edition", key)
+		}
+		if got.Capabilities[key].Reason != handler.CropCanonDisabledReason {
+			t.Fatalf("%s reason = %q, want %q", key, got.Capabilities[key].Reason, handler.CropCanonDisabledReason)
+		}
+	}
+	if !got.Capabilities["agents"].Supported || !got.Capabilities["settings.mcp"].Supported {
+		t.Fatalf("agents and settings.mcp must remain enabled when wired: %#v", got.Capabilities)
+	}
+
+	// Verify HTTP /api/v1/system/capabilities returns 200 with CropCanon gated snapshot.
+	gin.SetMode(gin.TestMode)
+	engine := gin.New()
+	systemHandler := &handler.SystemHandler{}
+	systemHandler.BindDeploymentCapabilities(got)
+	engine.GET("/api/v1/system/capabilities", systemHandler.GetDeploymentCapabilities)
+
+	recorder := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/system/capabilities", nil)
+	engine.ServeHTTP(recorder, req)
+	if recorder.Code != http.StatusOK {
+		t.Fatalf("status = %d, want %d", recorder.Code, http.StatusOK)
+	}
+	var body struct {
+		Code int                                `json:"code"`
+		Data handler.DeploymentCapabilitiesData `json:"data"`
+	}
+	if err := json.Unmarshal(recorder.Body.Bytes(), &body); err != nil {
+		t.Fatalf("decode response: %v", err)
+	}
+	if body.Code != 0 || body.Data.Edition != handler.EditionCropCanon {
+		t.Fatalf("unexpected response = %#v", body)
+	}
+	if body.Data.Capabilities["settings.sandbox.docker"].Reason != handler.CropCanonDisabledReason {
+		t.Fatalf("docker reason = %q, want %q", body.Data.Capabilities["settings.sandbox.docker"].Reason, handler.CropCanonDisabledReason)
 	}
 }

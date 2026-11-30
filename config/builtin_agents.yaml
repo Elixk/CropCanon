@@ -335,3 +335,129 @@ builtin_agents:
       vector_threshold: 0.5
       rerank_top_k: 10
       rerank_threshold: 0.3
+
+  - id: "builtin-cropcanon-research-qa"
+    avatar: "🌾"
+    is_builtin: true
+    i18n:
+      default:
+        name: "Agronomy Research QA"
+        description: "Evidence-grounded agronomic literature Q&A with strict retrieval and citation focus"
+      zh-CN:
+        name: "农学科研问答"
+        description: "面向作物科学文献与育种试验数据的循证检索问答，严格绑定来源引用"
+    config:
+      agent_mode: "smart-reasoning"
+      agent_type: "rag-qa"
+      system_prompt: "你是 CropCanon 农学科研问答专家。所有农艺性状、品种参数、病虫害机理与试验结论均须基于知识库检索到的文献证据作答，并保留准确出处引用；证据不足时明确声明缺口，禁止编造数据或跨作物混用结论。"
+      temperature: 0.2
+      max_completion_tokens: 0
+      max_iterations: 25
+      kb_selection_mode: "all"
+      retrieve_kb_only_when_mentioned: false
+      citation_enabled: true
+      allowed_tools:
+        - "search_knowledge"
+        - "read_document"
+        - "list_documents"
+        - "query_knowledge_graph"
+        - "wiki_search"
+        - "wiki_read_page"
+        - "ask_user"
+      web_search_enabled: false
+      reflection_enabled: true
+      multi_turn_enabled: true
+      history_turns: 5
+      embedding_top_k: 15
+      keyword_threshold: 0.25
+      vector_threshold: 0.45
+      rerank_top_k: 10
+      rerank_threshold: 0.35
+      enable_query_expansion: true
+      enable_rewrite: true
+      fallback_strategy: "fixed"
+      fallback_response: "当前知识库中未检索到足以支撑该农学问题的可靠文献证据，请补充相关作物或试验文献后重试。"
+
+  - id: "builtin-cropcanon-agristats"
+    avatar: "📊"
+    is_builtin: true
+    i18n:
+      default:
+        name: "Agricultural Statistics Analyst"
+        description: "Structured statistical and tabular agricultural data analysis over CSV/Excel datasets"
+      zh-CN:
+        name: "农业统计分析"
+        description: "面向作物产量、种植面积与区域统计年鉴（CSV/Excel）的结构化表格与统计口径分析"
+    config:
+      agent_mode: "smart-reasoning"
+      agent_type: "data-analysis"
+      system_prompt: "你是 CropCanon 农业统计分析专家。优先校验表结构、指标口径、时间区间与计量单位，通过结构化 SQL/表格工具执行确定性统计计算，并输出可复核的数据明细与来源标注。"
+      temperature: 0.1
+      max_completion_tokens: 0
+      max_iterations: 30
+      kb_selection_mode: "all"
+      retrieve_kb_only_when_mentioned: false
+      supported_file_types:
+        - "csv"
+        - "xlsx"
+      citation_enabled: true
+      allowed_tools:
+        - "data_schema"
+        - "data_analysis"
+        - "list_documents"
+        - "read_document"
+        - "ask_user"
+      web_search_enabled: false
+      reflection_enabled: false
+      multi_turn_enabled: true
+      history_turns: 5
+      embedding_top_k: 10
+      keyword_threshold: 0.3
+      vector_threshold: 0.5
+      rerank_top_k: 8
+      rerank_threshold: 0.3
+      enable_query_expansion: false
+      enable_rewrite: true
+      fallback_strategy: "fixed"
+      fallback_response: "当前未匹配到可校验的农业统计数据表，请确认已上传 CSV/Excel 统计表并指明指标与年份。"
+
+  - id: "builtin-cropcanon-parserisk-audit"
+    avatar: "🛡️"
+    is_builtin: true
+    i18n:
+      default:
+        name: "ParseRisk Audit Reviewer"
+        description: "Audit-mode document inspection and parse-risk review for quarantined agronomy sources"
+      zh-CN:
+        name: "ParseRisk 审计复核"
+        description: "审计模式下的文档解析质量排查与 ParseRisk 隔离件复核，支持定位坏页乱码并登记问题单"
+    config:
+      agent_mode: "smart-reasoning"
+      agent_type: "custom"
+      system_prompt: "你是 CropCanon ParseRisk 审计复核专家。专门在审计模式下检查疑似乱码、缺页、公式异常或被隔离标记为 ParseRisk 的农业文献，核对原文切片质量、记录风险原因并登记可追踪的问题单，不执行未授权数据修改。"
+      temperature: 0.1
+      max_completion_tokens: 0
+      max_iterations: 20
+      kb_selection_mode: "all"
+      retrieve_kb_only_when_mentioned: false
+      citation_enabled: true
+      allowed_tools:
+        - "list_documents"
+        - "read_document"
+        - "search_knowledge"
+        - "wiki_flag_issue"
+        - "wiki_read_issue"
+        - "ask_user"
+      web_search_enabled: false
+      reflection_enabled: true
+      multi_turn_enabled: true
+      history_turns: 5
+      embedding_top_k: 12
+      keyword_threshold: 0.2
+      vector_threshold: 0.35
+      rerank_top_k: 12
+      rerank_threshold: 0.2
+      enable_query_expansion: false
+      enable_rewrite: false
+      fallback_strategy: "fixed"
+      fallback_response: "未定位到待复核文档或解析异常记录，请提供目标文档名称或知识库范围。"
