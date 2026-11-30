@@ -42,6 +42,20 @@ func (p *PluginRerank) OnEvent(ctx context.Context,
 	if !chatManage.NeedsRetrieval() {
 		return next()
 	}
+	if len(chatManage.SearchResult) > 0 {
+		filtered := filterSupersededAndQuarantine(chatManage.SearchResult, chatManage.AuditMode)
+		if len(filtered) == 0 {
+			chatManage.SearchResult = nil
+			chatManage.RerankDiagnostics = &types.RerankDiagnostics{
+				ModelID:            chatManage.RerankModelID,
+				Threshold:          chatManage.RerankThreshold,
+				EffectiveThreshold: chatManage.RerankThreshold,
+				Outcome:            types.RerankOutcomeNoCandidates,
+			}
+			return ErrSearchNothing
+		}
+		chatManage.SearchResult = filtered
+	}
 	pipelineInfo(ctx, "Rerank", "input", map[string]interface{}{
 		"session_id":    chatManage.SessionID,
 		"candidate_cnt": len(chatManage.SearchResult),
@@ -66,6 +80,17 @@ func (p *PluginRerank) OnEvent(ctx context.Context,
 	}
 	if chatManage.RerankModelID == "" {
 		diag.Outcome = types.RerankOutcomeNoModel
+		boosted := applyRecencyBoost(chatManage.SearchResult)
+		if chatManage.RerankTopK > 0 && len(boosted) > chatManage.RerankTopK {
+			picks := SelectDPPDiverse(ctx, boosted, chatManage.RerankTopK, DefaultMaxSamePageInTopK)
+			dppOut := make([]*types.SearchResult, 0, len(picks))
+			for _, idx := range picks {
+				dppOut = append(dppOut, boosted[idx])
+			}
+			chatManage.SearchResult = dppOut
+		} else {
+			chatManage.SearchResult = boosted
+		}
 		pipelineWarn(ctx, "Rerank", "skip", map[string]interface{}{
 			"reason": "empty_model_id",
 		})
@@ -139,7 +164,26 @@ func (p *PluginRerank) OnEvent(ctx context.Context,
 		return next()
 	}
 
-	chatManage.RerankResult = res.Results
+	// Apply lightweight recency boost + clean-room DPP diversity selection over
+	// res.Scored so same-PDF-page adjacent chunks cannot monopolize Top-K.
+	topK := max(1, chatManage.RerankTopK)
+	if len(res.Scored) > 0 {
+		boostedScored := applyRecencyBoost(res.Scored)
+		picks := SelectDPPDiverse(ctx, boostedScored, min(topK, len(boostedScored)), DefaultMaxSamePageInTopK)
+		dppResults := make([]*types.SearchResult, 0, len(picks)+res.Diagnostics.ImagesKept)
+		for _, idx := range picks {
+			dppResults = append(dppResults, boostedScored[idx])
+		}
+		for _, r := range res.Results {
+			if r != nil && r.Metadata[types.MetadataKeptBy] == types.KeptByImageVector {
+				dppResults = append(dppResults, r)
+			}
+		}
+		chatManage.RerankResult = dppResults
+		diag.ResultCount = len(dppResults)
+	} else {
+		chatManage.RerankResult = res.Results
+	}
 	for i := 0; i < min(3, len(res.Scored)); i++ {
 		pipelineInfo(ctx, "Rerank", "composite_top", map[string]interface{}{
 			"rank":        i + 1,

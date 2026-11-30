@@ -21,6 +21,7 @@ func TestEveryBuiltInToolDeclaresAModelHandlePolicy(t *testing.T) {
 		ToolSearchKnowledge,
 		ToolReadDocument,
 		ToolReadVisionPage,
+		ToolDocOutline,
 		ToolListDocuments,
 		ToolQueryKnowledgeGraph,
 		ToolSearchConversations,

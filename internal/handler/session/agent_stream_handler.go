@@ -165,6 +165,7 @@ func (h *AgentStreamHandler) Subscribe() {
 	h.eventBus.On(event.EventAgentReferences, h.handleReferences)
 	h.eventBus.On(event.EventMemoryRecalled, h.handleMemoryRecalled)
 	h.eventBus.On(event.EventAgriStats, h.handleAgriStats)
+	h.eventBus.On(event.EventVerification, h.handleVerification)
 	h.eventBus.On(event.EventContextCompacted, h.handleContextCompacted)
 	h.eventBus.On(event.EventUserMessageInjected, h.handleUserMessageInjected)
 	h.eventBus.On(event.EventAgentFinalAnswer, h.handleFinalAnswer)
@@ -644,6 +645,33 @@ func (h *AgentStreamHandler) handleAgriStats(_ context.Context, evt event.Event)
 		Data:      map[string]interface{}{"agristats": data.Result},
 	}); err != nil {
 		logger.GetLogger(h.ctx).Error("Append agristats event to stream failed", "error", err)
+	}
+	return nil
+}
+
+// handleVerification forwards CropCanon structured pre/post-generation evidence
+// verification results to the SSE stream and clears stored references on abstention.
+func (h *AgentStreamHandler) handleVerification(_ context.Context, evt event.Event) error {
+	data, ok := evt.Data.(event.VerificationData)
+	if !ok || data.Result == nil {
+		return nil
+	}
+	if data.Abstained || data.CitationsCleared {
+		h.mu.Lock()
+		h.knowledgeRefs = []*types.SearchResult{}
+		if h.assistantMessage != nil {
+			h.assistantMessage.KnowledgeReferences = types.References{}
+		}
+		h.mu.Unlock()
+	}
+	if err := h.streamManager.AppendEvent(h.ctx, h.sessionID, h.assistantMessageID, interfaces.StreamEvent{
+		ID:        evt.ID,
+		Type:      types.ResponseTypeVerification,
+		Done:      false,
+		Timestamp: time.Now(),
+		Data:      map[string]interface{}{"verification": data.Result},
+	}); err != nil {
+		logger.GetLogger(h.ctx).Error("Append verification event to stream failed", "error", err)
 	}
 	return nil
 }

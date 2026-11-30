@@ -222,14 +222,18 @@ func (s *sessionService) KnowledgeQA(
 			AddIf(hasHistory, types.LOAD_HISTORY).
 			Add(types.MEMORY_RECALL).
 			Add(types.QUERY_UNDERSTAND).
+			Add(types.DOMAIN_ROUTE).
 			Add(types.CHUNK_SEARCH_PARALLEL).
+			Add(types.MULTIHOP_SEARCH).
 			Add(types.CHUNK_RERANK).
 			AddIf(webSearchEnabled, types.WEB_FETCH).
 			Add(types.CHUNK_MERGE).
 			Add(types.FILTER_TOP_K).
 			AddIf(chatManage.DataAnalysisEnabled, types.DATA_ANALYSIS).
 			Add(types.INTO_CHAT_MESSAGE).
+			Add(types.EVIDENCE_GATE).
 			Add(types.CHAT_COMPLETION_STREAM).
+			Add(types.ANSWER_VERIFY).
 			Build()
 	}
 

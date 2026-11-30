@@ -137,11 +137,13 @@ func (p *PluginSearch) OnEvent(ctx context.Context,
 
 	logSearchScoreSample(ctx, "result_score_before_normalize", chatManage.SearchResult)
 
-	// If recall is low, attempt query expansion with keyword-focused search
-	if chatManage.EnableQueryExpansion && len(chatManage.SearchResult) < max(1, chatManage.EmbeddingTopK) {
+	// If recall is low or agronomic taxonomy synonyms (scientific names / trait codes)
+	// apply, perform non-invasive weighted query expansion with keyword-focused search.
+	if chatManage.EnableQueryExpansion &&
+		(len(chatManage.SearchResult) < max(1, chatManage.EmbeddingTopK) || hasTaxonomyExpansion(chatManage)) {
 		expResults := p.runQueryExpansion(ctx, chatManage)
 		if len(expResults) > 0 {
-			chatManage.SearchResult = append(chatManage.SearchResult, expResults...)
+			chatManage.SearchResult = mergeExpandedResultsPreservingExactTopRank(chatManage.SearchResult, expResults)
 		}
 	}
 
@@ -519,6 +521,9 @@ func (p *PluginSearch) searchByTargets(
 						QueryText:             queryText,
 						QueryEmbedding:        queryEmbedding,
 						KnowledgeBaseIDs:      fullKBIDs,
+						ExcludeKnowledgeIDs:   chatManage.ExcludeKnowledgeIDs,
+						ExcludeTagIDs:         chatManage.ExcludeTagIDs,
+						AuditMode:             chatManage.AuditMode,
 						VectorThreshold:       chatManage.VectorThreshold,
 						KeywordThreshold:      chatManage.KeywordThreshold,
 						MatchCount:            chatManage.EmbeddingTopK,
@@ -600,8 +605,11 @@ func (p *PluginSearch) searchSingleTarget(
 		VectorThreshold:       vectorThreshold,
 		KeywordThreshold:      keywordThreshold,
 		MatchCount:            chatManage.EmbeddingTopK,
+		ExcludeKnowledgeIDs:   chatManage.ExcludeKnowledgeIDs,
 		TagIDs:                t.TagIDs,
+		ExcludeTagIDs:         chatManage.ExcludeTagIDs,
 		ScopeTagIDs:           t.ScopeTagIDs,
+		AuditMode:             chatManage.AuditMode,
 		SkipContextEnrichment: true,
 		DisableVectorMatch:    disableVector,
 		DisableKeywordsMatch:  chatManage.DisableKeywordsMatch,

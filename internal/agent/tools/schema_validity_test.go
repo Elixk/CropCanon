@@ -11,6 +11,8 @@ func TestBuiltInToolSchemasAreValidJSON(t *testing.T) {
 	static := map[string]json.RawMessage{
 		ToolSearchKnowledge:     searchKnowledgeTool.schema,
 		ToolReadDocument:        readDocumentTool.schema,
+		ToolReadVisionPage:      readVisionPageSchema,
+		ToolDocOutline:          docOutlineSchema,
 		ToolListDocuments:       listDocumentsTool.schema,
 		ToolQueryKnowledgeGraph: queryKnowledgeGraphTool.schema,
 		ToolThinking:            sequentialThinkingTool.schema,

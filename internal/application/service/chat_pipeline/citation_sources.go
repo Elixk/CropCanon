@@ -5,9 +5,35 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/Tencent/WeKnora/internal/cropcanon/verifier"
 	"github.com/Tencent/WeKnora/internal/searchutil"
 	"github.com/Tencent/WeKnora/internal/types"
 )
+
+// bindEvidenceRegistry attaches or updates the turn's deterministic [S1]..[Sn]
+// EvidenceRegistry, seeding from prior conversation History first so chunk IDs
+// retain stable first-seen numbering across turns.
+func bindEvidenceRegistry(chatManage *types.ChatManage) *verifier.EvidenceRegistry {
+	if chatManage == nil {
+		return verifier.NewEvidenceRegistry()
+	}
+	reg, ok := chatManage.EvidenceRegistry.(*verifier.EvidenceRegistry)
+	if !ok || reg == nil {
+		reg = verifier.NewEvidenceRegistry()
+		chatManage.EvidenceRegistry = reg
+	}
+	reg.SeedFromHistory(chatManage.History)
+	sources := chatManage.MergeResult
+	if len(sources) == 0 && len(chatManage.RerankResult) > 0 {
+		sources = chatManage.RerankResult
+	} else if len(sources) == 0 && len(chatManage.SearchResult) > 0 {
+		sources = chatManage.SearchResult
+	}
+	if len(sources) > 0 {
+		reg.RegisterSearchResults(sources)
+	}
+	return reg
+}
 
 // Ranking works on expanded contexts. The model must instead see every source
 // body under its own ID; a parent's neighbouring paragraph is not child evidence.

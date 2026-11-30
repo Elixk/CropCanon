@@ -86,6 +86,12 @@ var toolHandlePolicies = map[string]toolHandlePolicy{
 		sourceIDKeys: map[string]struct{}{"id": {}},
 		sourceOutput: true,
 	},
+	// doc_outline takes one id (doc://N or chunk://N) and extracts the document
+	// chapter/section outline tree with optional section drill-down.
+	"doc_outline": {
+		sourceIDKeys: map[string]struct{}{"id": {}},
+		sourceOutput: true,
+	},
 	"list_documents": {
 		sourceIDKeys: map[string]struct{}{"knowledge_base_id": {}},
 		sourceOutput: true,

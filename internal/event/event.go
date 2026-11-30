@@ -85,6 +85,10 @@ const (
 	// results (rows, auditable SQL, provenance, and ChartSpec) before answer text.
 	EventAgriStats EventType = "agristats"
 
+	// EventVerification carries CropCanon structured pre/post-generation evidence
+	// verification status (supported | unsupported | abstained, conflicts, citations).
+	EventVerification EventType = "verification"
+
 	// EventContextCompacted is emitted when older conversation was summarized
 	// away to fit the context window.
 	EventContextCompacted EventType = "context_compacted"

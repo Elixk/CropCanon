@@ -1,24 +1,93 @@
+// SPDX-License-Identifier: MIT
 package chatpipeline
 
 import (
 	"context"
+	"math"
 	"regexp"
+	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"unicode"
 	"unicode/utf8"
 
+	"github.com/Tencent/WeKnora/internal/cropcanon/taxonomy"
 	"github.com/Tencent/WeKnora/internal/types"
 )
 
-// runQueryExpansion performs query expansion when initial recall is low.
-// It generates query variants and runs concurrent retrieval across search targets.
-//
-// The variants are local rewrites of the query (stopwords dropped, words
-// reordered), so they only add recall on the keyword side: their embeddings
-// sit next to the original query's, and the vector half of each search
-// re-embedded the variant and repeated the main search. Expansion therefore
-// searches keywords only, and does nothing when keyword matching is off.
+const localHeuristicExpansionWeight = 0.55
+
+// hasTaxonomyExpansion reports whether the query triggers any agronomic ontology
+// synonym expansion (Latin scientific names, trait abbreviations, cultivar codes).
+func hasTaxonomyExpansion(chatManage *types.ChatManage) bool {
+	if chatManage == nil {
+		return false
+	}
+	q := strings.TrimSpace(chatManage.RewriteQuery)
+	if q == "" {
+		q = strings.TrimSpace(chatManage.Query)
+	}
+	if q == "" {
+		return false
+	}
+	plan := taxonomy.DefaultCatalog().ExpandQuery(q, 4)
+	return len(plan.WeightedVariants) > 0
+}
+
+// mergeExpandedResultsPreservingExactTopRank appends deduplicated synonym-expanded
+// hits while guaranteeing that exact-query top hits strictly retain highest rank.
+func mergeExpandedResultsPreservingExactTopRank(
+	exactResults []*types.SearchResult,
+	expResults []*types.SearchResult,
+) []*types.SearchResult {
+	if len(expResults) == 0 {
+		return exactResults
+	}
+	seenID := make(map[string]struct{}, len(exactResults)+len(expResults))
+	maxExactScore := 0.0
+	for _, r := range exactResults {
+		if r == nil {
+			continue
+		}
+		seenID[r.ID] = struct{}{}
+		if r.Score > maxExactScore {
+			maxExactScore = r.Score
+		}
+	}
+
+	out := make([]*types.SearchResult, 0, len(exactResults)+len(expResults))
+	out = append(out, exactResults...)
+
+	// Sort expanded hits by their weighted score descending before merging.
+	sortedExp := make([]*types.SearchResult, 0, len(expResults))
+	for _, r := range expResults {
+		if r != nil {
+			sortedExp = append(sortedExp, r)
+		}
+	}
+	sort.SliceStable(sortedExp, func(i, j int) bool {
+		return sortedExp[i].Score > sortedExp[j].Score
+	})
+
+	for _, r := range sortedExp {
+		if _, dup := seenID[r.ID]; dup {
+			continue
+		}
+		seenID[r.ID] = struct{}{}
+		// Non-invasive invariant: an expanded variant hit never outranks the
+		// top exact-query hit when exact matches already exist.
+		if maxExactScore > 0 && r.Score >= maxExactScore {
+			r.Score = math.Max(0, maxExactScore-0.0005)
+		}
+		out = append(out, r)
+	}
+	return out
+}
+
+// runQueryExpansion performs non-invasive weighted query expansion using both
+// CropCanon's agronomic ontology dictionary (Planteome + Sugarcane) and local
+// keyword variants. Expansion searches keywords only and respects domain exclusions.
 func (p *PluginSearch) runQueryExpansion(ctx context.Context, chatManage *types.ChatManage) []*types.SearchResult {
 	pipelineInfo(ctx, "Search", "recall_low", map[string]interface{}{
 		"current":   len(chatManage.SearchResult),
@@ -30,22 +99,24 @@ func (p *PluginSearch) runQueryExpansion(ctx context.Context, chatManage *types.
 		})
 		return nil
 	}
-	expansions := p.expandQueries(ctx, chatManage)
-	if len(expansions) == 0 {
+	variants := p.expandWeightedQueries(ctx, chatManage)
+	if len(variants) == 0 {
 		return nil
 	}
 
 	pipelineInfo(ctx, "Search", "expansion_start", map[string]interface{}{
-		"variants": len(expansions),
+		"variants": len(variants),
 	})
 	expTopK := max(chatManage.EmbeddingTopK*2, chatManage.RerankTopK*2)
+	if expTopK <= 0 {
+		expTopK = 10
+	}
 	expKwTh := chatManage.KeywordThreshold * 0.8
 
-	// Concurrent expansion retrieval across queries and search targets
-	expResults := make([]*types.SearchResult, 0, expTopK*len(expansions))
+	expResults := make([]*types.SearchResult, 0, expTopK*len(variants))
 	var muExp sync.Mutex
 	var wgExp sync.WaitGroup
-	jobs := len(expansions) * len(chatManage.SearchTargets)
+	jobs := len(variants) * len(chatManage.SearchTargets)
 	capSem := 16
 	if jobs < capSem {
 		capSem = jobs
@@ -58,13 +129,13 @@ func (p *PluginSearch) runQueryExpansion(ctx context.Context, chatManage *types.
 		"jobs": jobs,
 		"cap":  capSem,
 	})
-	for _, q := range expansions {
+	for _, variant := range variants {
 		for _, target := range chatManage.SearchTargets {
 			if target == nil || target.KnowledgeBaseID == "" {
 				continue
 			}
 			wgExp.Add(1)
-			go func(q string, t *types.SearchTarget) {
+			go func(v taxonomy.WeightedQuery, t *types.SearchTarget) {
 				defer wgExp.Done()
 				sem <- struct{}{}
 				defer func() { <-sem }()
@@ -73,16 +144,18 @@ func (p *PluginSearch) runQueryExpansion(ctx context.Context, chatManage *types.
 					expKwTh,
 				)
 				paramsExp := types.SearchParams{
-					QueryText:             q,
+					QueryText:             v.Query,
 					VectorThreshold:       vectorThreshold,
 					KeywordThreshold:      keywordThreshold,
 					MatchCount:            expTopK,
+					ExcludeKnowledgeIDs:   chatManage.ExcludeKnowledgeIDs,
 					TagIDs:                t.TagIDs,
+					ExcludeTagIDs:         chatManage.ExcludeTagIDs,
 					ScopeTagIDs:           t.ScopeTagIDs,
+					AuditMode:             chatManage.AuditMode,
 					DisableVectorMatch:    true,
 					SkipContextEnrichment: true, // Pipeline handles context assembly in merge stage
 				}
-				// Apply knowledge ID filter if this is a partial KB search
 				if t.Type == types.SearchTargetTypeKnowledge {
 					paramsExp.KnowledgeIDs = t.KnowledgeIDs
 				}
@@ -95,19 +168,35 @@ func (p *PluginSearch) runQueryExpansion(ctx context.Context, chatManage *types.
 					return
 				}
 				if len(res) > 0 {
+					w := v.Weight
+					if w <= 0 || w >= taxonomy.ExactQueryWeight {
+						w = taxonomy.MaxExpansionWeight
+					}
 					for _, r := range res {
+						if r == nil {
+							continue
+						}
 						r.KnowledgeBaseID = t.KnowledgeBaseID
+						r.Score = r.Score * w
+						if r.Metadata == nil {
+							r.Metadata = make(map[string]string, 3)
+						}
+						r.Metadata["expansion_weight"] = strconv.FormatFloat(w, 'f', 3, 64)
+						if v.SourceOntologyID != "" {
+							r.Metadata["expansion_ontology_id"] = v.SourceOntologyID
+						}
 					}
 					pipelineInfo(ctx, "Search", "expansion_hits", map[string]interface{}{
-						"kb_id": t.KnowledgeBaseID,
-						"query": q,
-						"hits":  len(res),
+						"kb_id":  t.KnowledgeBaseID,
+						"query":  v.Query,
+						"weight": w,
+						"hits":   len(res),
 					})
 					muExp.Lock()
 					expResults = append(expResults, res...)
 					muExp.Unlock()
 				}
-			}(q, target)
+			}(variant, target)
 		}
 	}
 	wgExp.Wait()
@@ -120,18 +209,84 @@ func (p *PluginSearch) runQueryExpansion(ctx context.Context, chatManage *types.
 	return expResults
 }
 
-// expandQueries generates query variants locally without LLM to improve keyword recall.
-// Uses simple techniques: word reordering, stopword removal, key phrase extraction.
-func (p *PluginSearch) expandQueries(ctx context.Context, chatManage *types.ChatManage) []string {
+// expandWeightedQueries combines non-invasive agronomic ontology variants
+// (weights strictly < 1.0) with local lexical variants.
+func (p *PluginSearch) expandWeightedQueries(ctx context.Context, chatManage *types.ChatManage) []taxonomy.WeightedQuery {
 	query := strings.TrimSpace(chatManage.RewriteQuery)
+	if query == "" {
+		query = strings.TrimSpace(chatManage.Query)
+	}
 	if query == "" {
 		return nil
 	}
 
+	seen := map[string]struct{}{
+		strings.ToLower(query): {},
+	}
+	if q := strings.ToLower(strings.TrimSpace(chatManage.Query)); q != "" {
+		seen[q] = struct{}{}
+	}
+
+	var out []taxonomy.WeightedQuery
+	taxPlan := taxonomy.DefaultCatalog().ExpandQuery(query, 5)
+	for _, v := range taxPlan.WeightedVariants {
+		key := strings.ToLower(strings.TrimSpace(v.Query))
+		if key == "" {
+			continue
+		}
+		if _, exists := seen[key]; exists {
+			continue
+		}
+		seen[key] = struct{}{}
+		out = append(out, v)
+	}
+
+	for _, plain := range p.expandLocalHeuristicQueries(query, chatManage.Query) {
+		key := strings.ToLower(strings.TrimSpace(plain))
+		if _, exists := seen[key]; exists {
+			continue
+		}
+		seen[key] = struct{}{}
+		out = append(out, taxonomy.WeightedQuery{
+			Query:   plain,
+			Weight:  localHeuristicExpansionWeight,
+			IsExact: false,
+		})
+	}
+
+	if len(out) > 8 {
+		out = out[:8]
+	}
+	pipelineInfo(ctx, "Search", "weighted_expansion_result", map[string]interface{}{
+		"variants":          len(out),
+		"taxonomy_variants": len(taxPlan.WeightedVariants),
+	})
+	return out
+}
+
+// expandQueries generates query variants locally without LLM to improve keyword recall.
+// Preserves backwards-compatible []string return while surfacing agronomic ontology variants first.
+func (p *PluginSearch) expandQueries(ctx context.Context, chatManage *types.ChatManage) []string {
+	weighted := p.expandWeightedQueries(ctx, chatManage)
+	if len(weighted) == 0 {
+		return nil
+	}
+	limit := min(6, len(weighted))
+	expansions := make([]string, 0, limit)
+	for i := 0; i < limit; i++ {
+		expansions = append(expansions, weighted[i].Query)
+	}
+	pipelineInfo(ctx, "Search", "local_expansion_result", map[string]interface{}{
+		"variants": len(expansions),
+	})
+	return expansions
+}
+
+func (p *PluginSearch) expandLocalHeuristicQueries(query, rawQuery string) []string {
 	expansions := make([]string, 0, 5)
 	seen := make(map[string]struct{})
 	seen[strings.ToLower(query)] = struct{}{}
-	if q := strings.ToLower(chatManage.Query); q != "" {
+	if q := strings.ToLower(strings.TrimSpace(rawQuery)); q != "" {
 		seen[q] = struct{}{}
 	}
 
@@ -174,14 +329,9 @@ func (p *PluginSearch) expandQueries(ctx context.Context, chatManage *types.Chat
 		addIfNew(cleaned)
 	}
 
-	// Limit to 5 expansions
 	if len(expansions) > 5 {
 		expansions = expansions[:5]
 	}
-
-	pipelineInfo(ctx, "Search", "local_expansion_result", map[string]interface{}{
-		"variants": len(expansions),
-	})
 	return expansions
 }
 
@@ -219,7 +369,6 @@ func extractKeywords(text string) []string {
 }
 
 func extractPhrases(text string) []string {
-	// Extract quoted content
 	var phrases []string
 	matches := quotedPhrasePattern.FindAllStringSubmatch(text, -1)
 	for _, m := range matches {
@@ -231,7 +380,6 @@ func extractPhrases(text string) []string {
 }
 
 func splitByDelimiters(text string) []string {
-	// Split by common delimiters
 	parts := delimiterPattern.Split(text, -1)
 	var result []string
 	for _, p := range parts {
@@ -258,7 +406,6 @@ func tokenize(text string) []string {
 		}
 
 		if currentIsHan {
-			// Use the existing search-mode dictionary for continuous Chinese text.
 			for _, word := range types.Jieba.CutForSearch(current.String(), true) {
 				word = strings.TrimSpace(word)
 				if word != "" {
