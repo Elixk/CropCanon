@@ -13,6 +13,7 @@ func TestReadOnlyEndpointToolsAreNotDestructive(t *testing.T) {
 		grepChunksTool(),
 		listDocumentsTool(),
 		readDocumentTool(),
+		cropcanonAgriStatsQueryTool(),
 		wikiSearchTool(),
 		wikiReadPageTool(),
 		wikiIndexTool(),

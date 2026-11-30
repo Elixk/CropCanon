@@ -209,6 +209,12 @@ type MemoryRecalledData struct {
 	Memories interface{} `json:"memories"`
 }
 
+// AgriStatsData carries a structured CropCanon agricultural statistics query
+// payload (*agristats.AgriStatsResult) without importing agristats into event.
+type AgriStatsData struct {
+	Result interface{} `json:"result"`
+}
+
 // AgentFinalAnswerData represents final answer streaming data
 type AgentFinalAnswerData struct {
 	// Replace retracts only this event ID after explicit provider protocol evidence.

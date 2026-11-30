@@ -2,7 +2,9 @@ package chatpipeline
 
 import (
 	"context"
+	"strings"
 
+	"github.com/Tencent/WeKnora/internal/cropcanon/agristats"
 	"github.com/Tencent/WeKnora/internal/types"
 	"github.com/Tencent/WeKnora/internal/types/interfaces"
 )
@@ -33,6 +35,20 @@ func (p *PluginChatCompletion) ActivationEvents() []types.EventType {
 func (p *PluginChatCompletion) OnEvent(
 	ctx context.Context, eventType types.EventType, chatManage *types.ChatManage, next func() *PluginError,
 ) *PluginError {
+	if agriRes, ok := chatManage.AgriStatsResult.(*agristats.AgriStatsResult); ok &&
+		agriRes != nil && agriRes.Matched && strings.TrimSpace(agriRes.SummaryMarkdown) != "" {
+		chatManage.ChatResponse = &types.ChatResponse{
+			Content:      agriRes.SummaryMarkdown,
+			FinishReason: "stop",
+		}
+		pipelineInfo(ctx, "Completion", "agristats_short_circuit", map[string]interface{}{
+			"session_id":  chatManage.SessionID,
+			"tables_used": agriRes.TablesUsed,
+			"row_count":   agriRes.RowCount,
+		})
+		return next()
+	}
+
 	pipelineInfo(ctx, "Completion", "input", map[string]interface{}{
 		"session_id":     chatManage.SessionID,
 		"user_question":  chatManage.UserContent,

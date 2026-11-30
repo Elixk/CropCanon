@@ -81,6 +81,10 @@ const (
 	// streams, so the UI can show which memories the answer saw.
 	EventMemoryRecalled EventType = "memory_recalled"
 
+	// EventAgriStats carries deterministic multi-table agricultural statistics
+	// results (rows, auditable SQL, provenance, and ChartSpec) before answer text.
+	EventAgriStats EventType = "agristats"
+
 	// EventContextCompacted is emitted when older conversation was summarized
 	// away to fit the context window.
 	EventContextCompacted EventType = "context_compacted"

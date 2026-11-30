@@ -204,3 +204,29 @@ func TestProtocolAnswerReplacementOnlyResetsMatchingSegment(t *testing.T) {
 	require.Equal(t, true, streams.events[2].Data["replace"])
 	require.Equal(t, "current", streams.events[2].Data["event_id"])
 }
+
+func TestAgentStreamHandlerEmitsAgriStatsEvent(t *testing.T) {
+	streams := &capturingStreamManager{}
+	bus := event.NewEventBus()
+	h := NewAgentStreamHandler(
+		context.Background(), "sess-stats", "msg-stats", "req-stats", 1, time.Now(),
+		&types.Message{}, streams, bus, nil, nil, nil,
+	)
+	h.Subscribe()
+
+	payload := map[string]any{
+		"matched":     true,
+		"scope":       "china_province",
+		"tables_used": []string{"china_prov_production", "china_prov_area"},
+		"sql":         `SELECT province, yield FROM "china_prov_production"`,
+	}
+	require.NoError(t, bus.Emit(context.Background(), event.Event{
+		ID:   "evt-agristats",
+		Type: event.EventAgriStats,
+		Data: event.AgriStatsData{Result: payload},
+	}))
+	require.Len(t, streams.events, 1)
+	require.Equal(t, types.ResponseTypeAgriStats, streams.events[0].Type)
+	require.Equal(t, false, streams.events[0].Done)
+	require.Equal(t, payload, streams.events[0].Data["agristats"])
+}

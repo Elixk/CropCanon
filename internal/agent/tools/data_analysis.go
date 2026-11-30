@@ -13,6 +13,7 @@ import (
 	"strings"
 
 	filesvc "github.com/Tencent/WeKnora/internal/application/service/file"
+	"github.com/Tencent/WeKnora/internal/cropcanon/agristats"
 
 	"github.com/Tencent/WeKnora/internal/logger"
 	"github.com/Tencent/WeKnora/internal/types"
@@ -176,8 +177,9 @@ func buildMissingColumnSuggestion(sqlErr error, schema *TableSchema) string {
 }
 
 type DataAnalysisInput struct {
-	KnowledgeID string `json:"knowledge_id" jsonschema:"doc://N document handle to query"`
-	SQL         string `json:"sql" jsonschema:"Read-only SELECT executed on the document. Reference the document as the table \"dataset\" (for example SELECT COUNT(*) FROM dataset); it is the only table available"` //nolint:lll // jsonschema tag
+	KnowledgeID string `json:"knowledge_id,omitempty" jsonschema:"doc://N document handle to query for ad-hoc uploaded CSV/Excel files"`
+	SQL         string `json:"sql,omitempty" jsonschema:"Read-only SELECT executed on the document. Reference the document as the table \"dataset\" (for example SELECT COUNT(*) FROM dataset); it is the only table available"` //nolint:lll // jsonschema tag
+	Query       string `json:"query,omitempty" jsonschema:"Optional natural-language agricultural statistics question routed first to CropCanon's deterministic multi-table DuckDB agristats engine"`                             //nolint:lll // jsonschema tag
 }
 
 type DataAnalysisTool struct {
@@ -197,9 +199,22 @@ type DataAnalysisTool struct {
 	// variable was not exported to the sub-process or was set programmatically
 	// after startup, causing GetFile to look in the wrong directory (#1040).
 	localBaseDir    string
-	storageResolver interfaces.StorageBackendResolver
-	searchTargets   types.SearchTargets
-	scopeEnforced   bool
+	storageResolver     interfaces.StorageBackendResolver
+	searchTargets       types.SearchTargets
+	scopeEnforced       bool
+	agristatsEngine     *agristats.Engine
+	ownsAgriStatsEngine bool
+}
+
+// WithAgriStatsEngine attaches a deterministic multi-table agricultural
+// statistics engine to DataAnalysisTool.
+func (t *DataAnalysisTool) WithAgriStatsEngine(engine *agristats.Engine) *DataAnalysisTool {
+	if t.ownsAgriStatsEngine && t.agristatsEngine != nil {
+		_ = t.agristatsEngine.Close()
+		t.ownsAgriStatsEngine = false
+	}
+	t.agristatsEngine = engine
+	return t
 }
 
 // WithSearchTargets enables the Agent-only authorization boundary. Other
@@ -222,6 +237,10 @@ func NewDataAnalysisTool(
 	sessionID string,
 	storageResolvers ...interfaces.StorageBackendResolver,
 ) *DataAnalysisTool {
+	agriEngine, err := agristats.LoadEngineFromEnv()
+	if err != nil {
+		logger.Warnf(context.Background(), "[Tool][DataAnalysis] Failed to load agristats catalog from env: %v", err)
+	}
 	tool := &DataAnalysisTool{
 		BaseTool:             dataAnalysisTool,
 		knowledgeBaseService: knowledgeBaseService,
@@ -234,7 +253,9 @@ func NewDataAnalysisTool(
 		// call to resolveFileServiceForKnowledge uses the same base path.  The
 		// env var is guaranteed to be set (or empty == "/data/files" fallback)
 		// when the application starts and the DI container is assembled.
-		localBaseDir: strings.TrimSpace(os.Getenv("LOCAL_STORAGE_BASE_DIR")),
+		localBaseDir:        strings.TrimSpace(os.Getenv("LOCAL_STORAGE_BASE_DIR")),
+		agristatsEngine:     agriEngine,
+		ownsAgriStatsEngine: agriEngine != nil,
 	}
 	if len(storageResolvers) > 0 {
 		tool.storageResolver = storageResolvers[0]
@@ -261,6 +282,11 @@ func (t *DataAnalysisTool) markTableLoaded(tableName string) {
 
 // Cleanup cleans up the session-specific schema
 func (t *DataAnalysisTool) Cleanup(ctx context.Context) {
+	if t.ownsAgriStatsEngine && t.agristatsEngine != nil {
+		_ = t.agristatsEngine.Close()
+		t.agristatsEngine = nil
+		t.ownsAgriStatsEngine = false
+	}
 	if len(t.createdTables) == 0 {
 		logger.Infof(ctx, "[Tool][DataAnalysis] No tables to clean up for session: %s", t.sessionID)
 		return
@@ -294,6 +320,42 @@ func (t *DataAnalysisTool) Execute(ctx context.Context, args json.RawMessage) (*
 			Error:   fmt.Sprintf("Failed to parse input args: %v", err),
 		}, err
 	}
+
+	// Prioritize CropCanon's deterministic multi-table agricultural statistics
+	// engine when a natural-language query matches registered canonical tables.
+	if t.agristatsEngine != nil && t.agristatsEngine.HasTables() && strings.TrimSpace(input.Query) != "" {
+		agriRes, err := t.agristatsEngine.Query(ctx, input.Query)
+		if err != nil {
+			logger.Warnf(ctx, "[Tool][DataAnalysis] agristats query failed (falling back if knowledge_id provided): %v", err)
+			if strings.TrimSpace(input.KnowledgeID) == "" {
+				return &types.ToolResult{
+					Success: false,
+					Error:   fmt.Sprintf("AgriStats query failed: %v", err),
+				}, err
+			}
+		} else if agriRes != nil && agriRes.Matched {
+			logger.Infof(ctx, "[Tool][DataAnalysis] Matched deterministic agristats query: scope=%s tables=%v rows=%d",
+				agriRes.Scope, agriRes.TablesUsed, agriRes.RowCount)
+			return &types.ToolResult{
+				Success: true,
+				Output:  agriRes.SummaryMarkdown,
+				Data: map[string]interface{}{
+					"display_type":     "agristats",
+					"agristats":        agriRes,
+					"rows":             agriRes.Rows,
+					"row_count":        agriRes.RowCount,
+					"query":            agriRes.SQL,
+					"tables_used":      agriRes.TablesUsed,
+					"source":           agriRes.Source,
+					"chart_spec":       agriRes.ChartSpec,
+					"units":            agriRes.Units,
+					"unit_conversions": agriRes.UnitConversions,
+					"session_id":       t.sessionID,
+				},
+			}, nil
+		}
+	}
+
 	if t.scopeEnforced {
 		if _, err := authorizeKnowledgeInSearchTargets(ctx, t.searchTargets, input.KnowledgeID, t.knowledgeService); err != nil {
 			return &types.ToolResult{Success: false, Error: err.Error()}, err
