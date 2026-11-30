@@ -2,9 +2,14 @@ import logging
 from typing import Any, Optional
 
 from docreader.models.document import Document
+from docreader.parser.preflight import PreflightConfig, preflight_file
 from docreader.parser.registry import registry
 from docreader.parser.stream import ParsedDocumentStream
-from docreader.parser.web_parser import WebParser
+
+try:
+    from docreader.parser.web_parser import WebParser
+except ImportError:  # pragma: no cover - optional dependency
+    WebParser = None  # type: ignore[assignment,misc]
 
 logger = logging.getLogger(__name__)
 
@@ -64,6 +69,14 @@ class Parser:
         )
 
         effective_file_type = detect_effective_file_type(file_type, content)
+        preflight_cfg = PreflightConfig.from_overrides(overrides)
+        preflight_file(
+            content,
+            file_name=file_name,
+            file_type=effective_file_type,
+            config=preflight_cfg,
+            raise_on_error=True,
+        )
         cls = self.registry.get_parser_class(engine, effective_file_type)
         logger.info(
             "Creating %s parser instance for %s file",
@@ -96,6 +109,14 @@ class Parser:
         engine = parser_engine or ""
         overrides = engine_overrides or {}
         effective_file_type = detect_effective_file_type(file_type, content)
+        preflight_cfg = PreflightConfig.from_overrides(overrides)
+        preflight_file(
+            content,
+            file_name=file_name,
+            file_type=effective_file_type,
+            config=preflight_cfg,
+            raise_on_error=True,
+        )
         cls = self.registry.get_parser_class(engine, effective_file_type)
         parser = cls(
             file_name=file_name,

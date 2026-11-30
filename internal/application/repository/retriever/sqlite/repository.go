@@ -894,6 +894,27 @@ func buildFilterWhere(params types.RetrieveParams, tableAlias string) []whereCla
 			args:   toInterfaceSlice(params.TagIDs),
 		})
 	}
+	if len(params.ExcludeKnowledgeIDs) > 0 {
+		parts = append(parts, whereClause{
+			clause: fmt.Sprintf("(%s.knowledge_id IS NULL OR %s.knowledge_id NOT IN (%s))",
+				tableAlias, tableAlias, placeholders(len(params.ExcludeKnowledgeIDs))),
+			args: toInterfaceSlice(params.ExcludeKnowledgeIDs),
+		})
+	}
+	if len(params.ExcludeTagIDs) > 0 {
+		parts = append(parts, whereClause{
+			clause: fmt.Sprintf("(%s.tag_id IS NULL OR %s.tag_id NOT IN (%s))",
+				tableAlias, tableAlias, placeholders(len(params.ExcludeTagIDs))),
+			args: toInterfaceSlice(params.ExcludeTagIDs),
+		})
+	}
+	if len(params.ExcludeChunkIDs) > 0 {
+		parts = append(parts, whereClause{
+			clause: fmt.Sprintf("(%s.chunk_id IS NULL OR %s.chunk_id NOT IN (%s))",
+				tableAlias, tableAlias, placeholders(len(params.ExcludeChunkIDs))),
+			args: toInterfaceSlice(params.ExcludeChunkIDs),
+		})
+	}
 	if len(params.ExcludeGeneratedQuestionKBIDs) > 0 {
 		parts = append(parts, whereClause{
 			clause: fmt.Sprintf(

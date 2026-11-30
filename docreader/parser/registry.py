@@ -2,14 +2,10 @@ import logging
 from typing import Callable, Dict, List, Optional, Tuple, Type
 
 from docreader.parser.base_parser import BaseParser
-from docreader.parser.doc_parser import DocParser
 from docreader.parser.docx2_parser import Docx2Parser
-from docreader.parser.epub_parser import EPUBParser
 from docreader.parser.excel_parser import ExcelParser
-from docreader.parser.html_parser import HTMLParser
 from docreader.parser.image_parser import ImageParser
 from docreader.parser.markdown_parser import MarkdownParser
-from docreader.parser.markitdown_parser import MarkitdownParser
 from docreader.parser.mhtml_parser import MHTMLParser
 from docreader.parser.opendataloader_parser import (
     OpenDataLoaderParser,
@@ -17,6 +13,26 @@ from docreader.parser.opendataloader_parser import (
 )
 from docreader.parser.pdf_parser import PDFParser
 from docreader.parser.xmind_parser import XMindParser
+
+try:
+    from docreader.parser.doc_parser import DocParser
+except ImportError:  # pragma: no cover - optional dependency (textract)
+    DocParser = None  # type: ignore[assignment,misc]
+
+try:
+    from docreader.parser.epub_parser import EPUBParser
+except ImportError:  # pragma: no cover - optional dependency (ebooklib)
+    EPUBParser = None  # type: ignore[assignment,misc]
+
+try:
+    from docreader.parser.html_parser import HTMLParser
+except ImportError:  # pragma: no cover - optional dependency (trafilatura)
+    HTMLParser = None  # type: ignore[assignment,misc]
+
+try:
+    from docreader.parser.markitdown_parser import MarkitdownParser
+except ImportError:  # pragma: no cover - optional dependency (markitdown)
+    MarkitdownParser = None  # type: ignore[assignment,misc]
 
 logger = logging.getLogger(__name__)
 
@@ -156,44 +172,46 @@ def _build_default_registry() -> ParserEngineRegistry:
         ext: ImageParser for ext in ("jpg", "jpeg", "png", "gif", "bmp", "tiff", "webp")
     }
 
+    builtin_types = {
+        "docx": Docx2Parser,
+        "doc": DocParser,
+        "pdf": PDFParser,
+        "md": MarkdownParser,
+        "markdown": MarkdownParser,
+        "xlsx": ExcelParser,
+        "xls": ExcelParser,
+        "pptx": MarkitdownParser,
+        "ppt": MarkitdownParser,
+        "epub": EPUBParser,
+        "html": HTMLParser,
+        "htm": HTMLParser,
+        "mhtml": MHTMLParser,
+        "xmind": XMindParser,
+        **_image_types,
+    }
     reg.register(
         BUILTIN_ENGINE,
-        {
-            "docx": Docx2Parser,
-            "doc": DocParser,
-            "pdf": PDFParser,
-            "md": MarkdownParser,
-            "markdown": MarkdownParser,
-            "xlsx": ExcelParser,
-            "xls": ExcelParser,
-            "pptx": MarkitdownParser,
-            "ppt": MarkitdownParser,
-            "epub": EPUBParser,
-            "html": HTMLParser,
-            "htm": HTMLParser,
-            "mhtml": MHTMLParser,
-            "xmind": XMindParser,
-            **_image_types,
-        },
+        {k: v for k, v in builtin_types.items() if v is not None},
         description="内置解析引擎",
     )
 
-    reg.register(
-        "markitdown",
-        {
-            "md": MarkitdownParser,
-            "markdown": MarkitdownParser,
-            "pdf": MarkitdownParser,
-            "docx": MarkitdownParser,
-            "doc": MarkitdownParser,
-            "pptx": MarkitdownParser,
-            "ppt": MarkitdownParser,
-            "xlsx": MarkitdownParser,
-            "xls": MarkitdownParser,
-            "csv": MarkitdownParser,
-        },
-        description="MarkItDown 解析引擎（微软 MarkItDown 库）",
-    )
+    if MarkitdownParser is not None:
+        reg.register(
+            "markitdown",
+            {
+                "md": MarkitdownParser,
+                "markdown": MarkitdownParser,
+                "pdf": MarkitdownParser,
+                "docx": MarkitdownParser,
+                "doc": MarkitdownParser,
+                "pptx": MarkitdownParser,
+                "ppt": MarkitdownParser,
+                "xlsx": MarkitdownParser,
+                "xls": MarkitdownParser,
+                "csv": MarkitdownParser,
+            },
+            description="MarkItDown 解析引擎（微软 MarkItDown 库）",
+        )
 
     reg.register(
         "opendataloader",

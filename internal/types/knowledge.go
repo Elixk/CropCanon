@@ -295,6 +295,13 @@ func (k *Knowledge) GetMetadata() map[string]string {
 		return nil
 	}
 	for k, v := range metadataMap {
+		switch typed := v.(type) {
+		case []interface{}, map[string]interface{}:
+			if b, marshalErr := json.Marshal(typed); marshalErr == nil {
+				metadata[k] = string(b)
+				continue
+			}
+		}
 		metadata[k] = fmt.Sprintf("%v", v)
 	}
 	return metadata

@@ -768,6 +768,7 @@ func (s *DataTableSummaryService) indexToVectorDB(
 			ChunkID:         chunk.ID,
 			KnowledgeID:     chunk.KnowledgeID,
 			KnowledgeBaseID: chunk.KnowledgeBaseID,
+			TagID:           chunk.TagID,
 			IsEnabled:       true,
 		})
 	}

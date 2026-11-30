@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"slices"
 
+	"github.com/Tencent/WeKnora/internal/cropcanon/quarantine"
 	"github.com/Tencent/WeKnora/internal/logger"
 	"github.com/Tencent/WeKnora/internal/searchutil"
 	"github.com/Tencent/WeKnora/internal/types"
@@ -340,7 +341,7 @@ func (s *knowledgeBaseService) buildSearchResult(chunk *types.Chunk,
 	matchType types.MatchType,
 	matchedContent string,
 ) *types.SearchResult {
-	return &types.SearchResult{
+	res := &types.SearchResult{
 		ID:                      chunk.ID,
 		Content:                 chunk.Content,
 		ContentRevision:         chunk.ContentRevision,
@@ -367,6 +368,8 @@ func (s *knowledgeBaseService) buildSearchResult(chunk *types.Chunk,
 		KnowledgeBaseID:         knowledge.KnowledgeBaseID,
 		SourceLocators:          chunk.SourceLocators,
 	}
+	quarantine.AnnotateSearchResult(res, knowledge)
+	return res
 }
 
 // isSearchableChunk checks if a chunk type should be included in search results.

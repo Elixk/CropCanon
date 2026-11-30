@@ -342,3 +342,79 @@ def page_blocks(
     if cursor < len(page_text) and page_text[cursor:].strip():
         blocks.append({"start": offset + cursor, "end": end, "locator": dict(page_only)})
     return blocks
+
+
+_REFERENCES_HEADING_RE = re.compile(
+    r"^(?:#{1,6}\s*)?(?:\d+(?:\.\d+)*\.?\s*)?"
+    r"(?:references|bibliography|works\s+cited|literature\s+cited|参考文献|引用文献)\s*$",
+    re.IGNORECASE,
+)
+_ABSTRACT_HEADING_RE = re.compile(
+    r"^(?:#{1,6}\s*)?(?:\d+(?:\.\d+)*\.?\s*)?(?:abstract|summary|摘\s*要)\s*$",
+    re.IGNORECASE,
+)
+_APPENDIX_HEADING_RE = re.compile(
+    r"^(?:#{1,6}\s*)?(?:appendix(?:\s+[A-Z0-9]+)?|supplementary\s+material|附\s*录)\b",
+    re.IGNORECASE,
+)
+_GENERIC_HEADING_RE = re.compile(
+    r"^(?:#{1,6}\s+\S|"
+    r"(?:\d+(?:\.\d+)*\.?\s+)(?:introduction|materials?|methods?|results?|discussion|conclusion|acknowledg)|"
+    r"第[一二三四五六七八九十百零\d]+[章节篇])",
+    re.IGNORECASE,
+)
+
+
+def detect_section_type(line: str, current: str = "body") -> str:
+    """Detect section type transitions (abstract/body/references/appendix) from a line."""
+    stripped = (line or "").strip()
+    if not stripped or len(stripped) > 120:
+        return current
+    if _REFERENCES_HEADING_RE.match(stripped):
+        return "references"
+    if _APPENDIX_HEADING_RE.match(stripped):
+        return "appendix"
+    if _ABSTRACT_HEADING_RE.match(stripped):
+        return "abstract"
+    if current in ("abstract",) and _GENERIC_HEADING_RE.match(stripped):
+        return "body"
+    return current
+
+
+def annotate_section_types(
+    content: str, source_blocks: List[dict]
+) -> dict[str, int]:
+    """Tag each source block locator with ``section_type`` (body/references/abstract/appendix).
+
+    Preserves all existing ``bbox`` / ``page`` / ``mapping`` fields untouched and
+    returns per-section block counts (``section_stats``).
+    """
+    if not content or not source_blocks:
+        return {}
+
+    # Pre-compute character offset -> section_type transitions line by line.
+    transitions: List[Tuple[int, str]] = [(0, "body")]
+    current = "body"
+    pos = 0
+    for line in content.splitlines(keepends=True):
+        nxt = detect_section_type(line, current)
+        if nxt != current:
+            current = nxt
+            transitions.append((pos, current))
+        pos += len(line)
+
+    stats: Counter[str] = Counter()
+    t_idx = 0
+    for block in source_blocks:
+        start = int(block.get("start", 0))
+        while t_idx + 1 < len(transitions) and transitions[t_idx + 1][0] <= start:
+            t_idx += 1
+        sec = transitions[t_idx][1]
+        locator = block.get("locator")
+        if isinstance(locator, dict):
+            locator["section_type"] = sec
+            if sec == "references":
+                locator["is_reference"] = True
+        stats[sec] += 1
+
+    return dict(stats)

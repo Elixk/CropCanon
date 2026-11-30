@@ -80,6 +80,12 @@ var toolHandlePolicies = map[string]toolHandlePolicy{
 		sourceIDKeys: map[string]struct{}{"id": {}},
 		sourceOutput: true,
 	},
+	// read_vision_page takes one id (doc://N or chunk://N) and inspects the
+	// visual rendering or OCR summary for a specific page on demand.
+	"read_vision_page": {
+		sourceIDKeys: map[string]struct{}{"id": {}},
+		sourceOutput: true,
+	},
 	"list_documents": {
 		sourceIDKeys: map[string]struct{}{"knowledge_base_id": {}},
 		sourceOutput: true,

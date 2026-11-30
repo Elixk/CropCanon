@@ -258,6 +258,20 @@ func (g *pgRepository) KeywordsRetrieve(ctx context.Context,
 			Values: common.ToInterfaceSlice(params.TagIDs),
 		})
 	}
+	// Database-level exclusion filters MUST execute in SQL WHERE before ORDER BY / LIMIT
+	// so excluded/quarantined rows never occupy TopK slots or leak into BM25 results.
+	if exclusion := nullableNotInClause("knowledge_id", params.ExcludeKnowledgeIDs); exclusion != nil {
+		logger.GetLogger(ctx).Debugf("[Postgres] Excluding knowledge IDs in keywords search: %v", params.ExcludeKnowledgeIDs)
+		conds = append(conds, exclusion)
+	}
+	if exclusion := nullableNotInClause("tag_id", params.ExcludeTagIDs); exclusion != nil {
+		logger.GetLogger(ctx).Debugf("[Postgres] Excluding tag IDs in keywords search: %v", params.ExcludeTagIDs)
+		conds = append(conds, exclusion)
+	}
+	if exclusion := nullableNotInClause("chunk_id", params.ExcludeChunkIDs); exclusion != nil {
+		logger.GetLogger(ctx).Debugf("[Postgres] Excluding chunk IDs in keywords search: %v", params.ExcludeChunkIDs)
+		conds = append(conds, exclusion)
+	}
 
 	// Use ParadeDB's ||| operator for matching any token
 	conds = append(conds, clause.Expr{
@@ -396,6 +410,57 @@ func (g *pgRepository) VectorRetrieve(ctx context.Context,
 		}
 		whereParts = append(whereParts, fmt.Sprintf("tag_id IN (%s)",
 			strings.Join(placeholders, ", ")))
+	}
+	// Database-level exclusion filters MUST execute inside the inner subquery
+	// WHERE before ORDER BY / LIMIT so excluded/quarantined rows never leak or
+	// consume HNSW TopK slots.
+	if len(params.ExcludeKnowledgeIDs) > 0 {
+		logger.GetLogger(ctx).Debugf(
+			"[Postgres] Excluding knowledge IDs in vector search: %v",
+			params.ExcludeKnowledgeIDs,
+		)
+		placeholders := make([]string, len(params.ExcludeKnowledgeIDs))
+		paramStart := len(allVars) + 1
+		for i, id := range params.ExcludeKnowledgeIDs {
+			placeholders[i] = fmt.Sprintf("$%d", paramStart+i)
+			allVars = append(allVars, id)
+		}
+		whereParts = append(whereParts, fmt.Sprintf(
+			"(knowledge_id IS NULL OR knowledge_id NOT IN (%s))",
+			strings.Join(placeholders, ", "),
+		))
+	}
+	if len(params.ExcludeTagIDs) > 0 {
+		logger.GetLogger(ctx).Debugf(
+			"[Postgres] Excluding tag IDs in vector search: %v",
+			params.ExcludeTagIDs,
+		)
+		placeholders := make([]string, len(params.ExcludeTagIDs))
+		paramStart := len(allVars) + 1
+		for i, id := range params.ExcludeTagIDs {
+			placeholders[i] = fmt.Sprintf("$%d", paramStart+i)
+			allVars = append(allVars, id)
+		}
+		whereParts = append(whereParts, fmt.Sprintf(
+			"(tag_id IS NULL OR tag_id NOT IN (%s))",
+			strings.Join(placeholders, ", "),
+		))
+	}
+	if len(params.ExcludeChunkIDs) > 0 {
+		logger.GetLogger(ctx).Debugf(
+			"[Postgres] Excluding chunk IDs in vector search: %v",
+			params.ExcludeChunkIDs,
+		)
+		placeholders := make([]string, len(params.ExcludeChunkIDs))
+		paramStart := len(allVars) + 1
+		for i, id := range params.ExcludeChunkIDs {
+			placeholders[i] = fmt.Sprintf("$%d", paramStart+i)
+			allVars = append(allVars, id)
+		}
+		whereParts = append(whereParts, fmt.Sprintf(
+			"(chunk_id IS NULL OR chunk_id NOT IN (%s))",
+			strings.Join(placeholders, ", "),
+		))
 	}
 
 	// is_enabled filter
@@ -806,6 +871,24 @@ func generatedQuestionExclusionClause(kbIDs []string) clause.Expression {
 			strings.Join(placeholders, ", "),
 			types.GeneratedQuestionRowPredicate(""),
 		),
+		Vars: vars,
+	}
+}
+
+// nullableNotInClause builds a NULL-safe SQL NOT IN predicate so untagged rows
+// (NULL) are preserved while explicitly excluded values are dropped before LIMIT.
+func nullableNotInClause(column string, values []string) clause.Expression {
+	if len(values) == 0 {
+		return nil
+	}
+	placeholders := make([]string, len(values))
+	vars := make([]interface{}, len(values))
+	for i, v := range values {
+		placeholders[i] = "?"
+		vars[i] = v
+	}
+	return clause.Expr{
+		SQL:  fmt.Sprintf("(%s IS NULL OR %s NOT IN (%s))", column, column, strings.Join(placeholders, ", ")),
 		Vars: vars,
 	}
 }

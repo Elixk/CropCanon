@@ -1444,6 +1444,8 @@ func (s *agentService) registerTools(
 			).WithContextImages(config.ChatModelSupportsVision)
 		case tools.ToolReadDocument:
 			toolToRegister = tools.NewReadDocumentTool(s.knowledgeService, s.chunkService, config.SearchTargets)
+		case tools.ToolReadVisionPage:
+			toolToRegister = tools.NewReadVisionPageTool(s.knowledgeService, s.chunkService, config.SearchTargets)
 		case tools.ToolListDocuments:
 			toolToRegister = tools.NewListDocumentsTool(s.knowledgeService, config.SearchTargets)
 		case tools.ToolQueryKnowledgeGraph:

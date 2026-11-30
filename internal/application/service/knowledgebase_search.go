@@ -5,6 +5,7 @@ import (
 	"fmt"
 
 	"github.com/Tencent/WeKnora/internal/application/service/retriever"
+	"github.com/Tencent/WeKnora/internal/cropcanon/quarantine"
 	apperrors "github.com/Tencent/WeKnora/internal/errors"
 	"github.com/Tencent/WeKnora/internal/logger"
 	"github.com/Tencent/WeKnora/internal/models/embedding"
@@ -486,7 +487,7 @@ func (s *knowledgeBaseService) buildRetrievalParams(
 		}
 
 		appendVectorParams := func(kbIDs []string, knowledgeType string) {
-			retrieveParams = append(retrieveParams, types.RetrieveParams{
+			rp := types.RetrieveParams{
 				Query:                         params.QueryText,
 				Embedding:                     queryEmbedding,
 				KnowledgeBaseIDs:              kbIDs,
@@ -494,10 +495,15 @@ func (s *knowledgeBaseService) buildRetrievalParams(
 				Threshold:                     params.VectorThreshold,
 				RetrieverType:                 types.VectorRetrieverType,
 				KnowledgeIDs:                  params.KnowledgeIDs,
+				ExcludeKnowledgeIDs:           params.ExcludeKnowledgeIDs,
 				TagIDs:                        params.TagIDs,
+				ExcludeTagIDs:                 append([]string(nil), params.ExcludeTagIDs...),
+				AuditMode:                     params.AuditMode,
 				KnowledgeType:                 knowledgeType,
 				ExcludeGeneratedQuestionKBIDs: generatedQuestionKBIDs(kbIDs, questionOffKBIDs),
-			})
+			}
+			quarantine.ApplyRetrievalFilter(&rp, params.AuditMode)
+			retrieveParams = append(retrieveParams, rp)
 		}
 
 		// Document KBs use the default vector index; FAQ KBs use the FAQ
@@ -517,16 +523,21 @@ func (s *knowledgeBaseService) buildRetrievalParams(
 	if retrieveEngine.SupportRetriever(types.KeywordsRetrieverType) && !params.DisableKeywordsMatch &&
 		len(docKeywordKBIDs) > 0 {
 		logger.Info(ctx, "Keyword retrieval supported, preparing keyword retrieval parameters")
-		retrieveParams = append(retrieveParams, types.RetrieveParams{
+		kwParams := types.RetrieveParams{
 			Query:                         params.QueryText,
 			KnowledgeBaseIDs:              docKeywordKBIDs,
 			TopK:                          matchCount,
 			Threshold:                     params.KeywordThreshold,
 			RetrieverType:                 types.KeywordsRetrieverType,
 			KnowledgeIDs:                  params.KnowledgeIDs,
+			ExcludeKnowledgeIDs:           params.ExcludeKnowledgeIDs,
 			TagIDs:                        params.TagIDs,
+			ExcludeTagIDs:                 append([]string(nil), params.ExcludeTagIDs...),
+			AuditMode:                     params.AuditMode,
 			ExcludeGeneratedQuestionKBIDs: generatedQuestionKBIDs(docKeywordKBIDs, questionOffKBIDs),
-		})
+		}
+		quarantine.ApplyRetrievalFilter(&kwParams, params.AuditMode)
+		retrieveParams = append(retrieveParams, kwParams)
 		logger.Info(ctx, "Keyword retrieval parameters setup completed")
 	}
 

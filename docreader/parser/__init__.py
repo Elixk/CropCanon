@@ -1,40 +1,45 @@
 """
-Parser module for WeKnora document processing system.
+Parser module for CropCanon / WeKnora document processing system.
 
-This module provides document parsers for various file formats including:
-- Microsoft Word documents (.doc, .docx)
-- PDF documents
-- Markdown files
-- Plain text files
-- Images with text content
-- Web pages
-
-The parsers extract content from documents and can split them into
-meaningful chunks for further processing and indexing.
+Uses PEP 562 lazy attribute loading so importing lightweight parser modules
+(e.g. ``preflight``, ``pdf_parser``, ``docx2_parser``, ``source_locator``)
+does not eagerly require optional third-party converters like ``textract`` or
+``trafilatura``.
 """
 
-from .doc_parser import DocParser
-from .docx2_parser import Docx2Parser
-from .excel_parser import ExcelParser
-from .html_parser import HTMLParser
-from .image_parser import ImageParser
-from .markdown_parser import MarkdownParser
-from .parser import Parser
-from .pdf_parser import PDFParser
-from .registry import ParserEngineRegistry, registry
-from .web_parser import WebParser
+from __future__ import annotations
 
-# Export public classes and modules
-__all__ = [
-    "Docx2Parser",
-    "DocParser",
-    "PDFParser",
-    "MarkdownParser",
-    "ImageParser",
-    "WebParser",
-    "Parser",
-    "ExcelParser",
-    "HTMLParser",
-    "ParserEngineRegistry",
-    "registry",
-]
+import importlib
+from typing import Any
+
+_LAZY_EXPORTS: dict[str, tuple[str, str]] = {
+    "DocParser": ("docreader.parser.doc_parser", "DocParser"),
+    "Docx2Parser": ("docreader.parser.docx2_parser", "Docx2Parser"),
+    "ExcelParser": ("docreader.parser.excel_parser", "ExcelParser"),
+    "HTMLParser": ("docreader.parser.html_parser", "HTMLParser"),
+    "ImageParser": ("docreader.parser.image_parser", "ImageParser"),
+    "MarkdownParser": ("docreader.parser.markdown_parser", "MarkdownParser"),
+    "Parser": ("docreader.parser.parser", "Parser"),
+    "PDFParser": ("docreader.parser.pdf_parser", "PDFParser"),
+    "ParserEngineRegistry": ("docreader.parser.registry", "ParserEngineRegistry"),
+    "registry": ("docreader.parser.registry", "registry"),
+    "WebParser": ("docreader.parser.web_parser", "WebParser"),
+    "PreflightConfig": ("docreader.parser.preflight", "PreflightConfig"),
+    "PreflightError": ("docreader.parser.preflight", "PreflightError"),
+    "preflight_file": ("docreader.parser.preflight", "preflight_file"),
+    "preflight_pdf": ("docreader.parser.preflight", "preflight_pdf"),
+    "scan_text_quality": ("docreader.parser.preflight", "scan_text_quality"),
+}
+
+__all__ = list(_LAZY_EXPORTS.keys())
+
+
+def __getattr__(name: str) -> Any:
+    target = _LAZY_EXPORTS.get(name)
+    if target is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    mod_name, attr_name = target
+    mod = importlib.import_module(mod_name)
+    value = getattr(mod, attr_name)
+    globals()[name] = value
+    return value

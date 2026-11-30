@@ -13,6 +13,7 @@ var parserOutboundURLKeys = []string{
 	"odl_hybrid_url",
 	"paddleocr_vl_endpoint",
 	"paddleocr_vl_cloud_base_url",
+	"grobid_endpoint",
 }
 
 // validateParserEngineOverrideURLs validates every parser override that can

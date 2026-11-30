@@ -47,6 +47,12 @@ from PIL import Image
 from docreader.config import CONFIG
 from docreader.models.document import Document as DocumentModel
 from docreader.parser.base_parser import BaseParser
+from docreader.parser.omml_converter import OMML_NS, format_omml_markdown
+from docreader.parser.symbol_fonts import (
+    decode_symbol_hex,
+    is_symbol_font,
+    normalize_symbol_pua_text,
+)
 from docreader.utils import endecode
 
 logger = logging.getLogger(__name__)
@@ -54,10 +60,19 @@ logger = logging.getLogger(__name__)
 _W_P = qn("w:p")
 _W_TBL = qn("w:tbl")
 _W_R = qn("w:r")
+_W_RPR = qn("w:rPr")
+_W_RFONTS = qn("w:rFonts")
+_W_SYM = qn("w:sym")
+_W_T = qn("w:t")
+_W_TAB = qn("w:tab")
+_W_BR = qn("w:br")
+_W_CR = qn("w:cr")
 _W_SDT = qn("w:sdt")
 _W_SDT_PR = qn("w:sdtPr")
 _W_SDT_CONTENT = qn("w:sdtContent")
 _W_CUSTOM_XML = qn("w:customXml")
+_M_OMATH = f"{OMML_NS}oMath"
+_M_OMATH_PARA = f"{OMML_NS}oMathPara"
 
 # Inline wrappers whose runs Word shows as part of the paragraph. python-docx's
 # Paragraph.text reads only w:r and w:hyperlink children, so the text of a
@@ -96,14 +111,63 @@ def _sdt_content(sdt: Any) -> Optional[Any]:
     return sdt.find(_W_SDT_CONTENT)
 
 
+def _run_is_symbol_font(r_element: Any) -> bool:
+    """Return True if a w:r run declares Adobe Symbol font in w:rPr/w:rFonts."""
+    rpr = r_element.find(_W_RPR)
+    if rpr is None:
+        return False
+    rfonts = rpr.find(_W_RFONTS)
+    if rfonts is None:
+        return False
+    for attr in ("w:ascii", "w:hAnsi", "w:cs", "w:eastAsia"):
+        if is_symbol_font(rfonts.get(qn(attr))):
+            return True
+    return False
+
+
+def _run_text(r_element: Any) -> str:
+    """Extract text from a w:r element, decoding Symbol font runs and w:sym glyphs."""
+    symbol_font = _run_is_symbol_font(r_element)
+    out: List[str] = []
+    for child in r_element:
+        tag = child.tag
+        if tag == _W_T:
+            if child.text:
+                out.append(
+                    normalize_symbol_pua_text(child.text, in_symbol_font=symbol_font)
+                )
+        elif tag == _W_SYM:
+            font = child.get(qn("w:font")) or ("Symbol" if symbol_font else None)
+            char_hex = child.get(qn("w:char"))
+            decoded = decode_symbol_hex(char_hex, font_name=font)
+            if decoded:
+                out.append(decoded)
+        elif tag == _W_TAB:
+            out.append("\t")
+        elif tag in (_W_BR, _W_CR):
+            out.append("\n")
+    if out:
+        return "".join(out)
+    # Fallback to python-docx Run.text for any exotic run children
+    return normalize_symbol_pua_text(Run(r_element, None).text, in_symbol_font=symbol_font)
+
+
 def _paragraph_text(p_element: Any) -> str:
-    """The text of a w:p as Word shows it, wrapped runs included."""
+    """The text of a w:p as Word shows it, including OMML equations and Symbol runs."""
     parts: List[str] = []
 
     def walk(parent: Any) -> None:
         for child in parent:
             if child.tag == _W_R:
-                parts.append(Run(child, None).text)
+                parts.append(_run_text(child))
+            elif child.tag == _M_OMATH_PARA:
+                formula = format_omml_markdown(child, display=True)
+                if formula:
+                    parts.append(formula)
+            elif child.tag == _M_OMATH:
+                formula = format_omml_markdown(child, display=False)
+                if formula:
+                    parts.append(formula)
             elif child.tag == _W_SDT:
                 content = _sdt_content(child)
                 if content is not None:
@@ -366,8 +430,9 @@ class DocxParser(BaseParser):
             for i, para in enumerate(doc.paragraphs):
                 if i % 100 == 0:
                     logger.info(f"Processing paragraph {i + 1}/{para_count}")
-                if para.text.strip():
-                    text_parts.append(para.text.strip())
+                p_text = _paragraph_text(para._element).strip()
+                if p_text:
+                    text_parts.append(p_text)
                     para_with_text += 1
 
             logger.info(f"Extracted text from {para_with_text}/{para_count} paragraphs")
@@ -385,7 +450,11 @@ class DocxParser(BaseParser):
                 for row in table.rows:
                     rows_processed += 1
                     row_text = " | ".join(
-                        [cell.text.strip() for cell in row.cells if cell.text.strip()]
+                        [
+                            _cell_text(cell).strip()
+                            for cell in row.cells
+                            if _cell_text(cell).strip()
+                        ]
                     )
                     if row_text:
                         text_parts.append(row_text)

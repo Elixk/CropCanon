@@ -1,3 +1,4 @@
+import json
 import logging
 import os
 import re
@@ -41,6 +42,15 @@ def to_valid_utf8_text(s: Optional[str]) -> str:
         return ""
     s = _SURROGATE_RE.sub("\ufffd", s)
     return s.encode("utf-8", errors="replace").decode("utf-8")
+
+
+def _serialize_metadata_value(value) -> str:
+    """Encode Document.metadata values into valid UTF-8 strings for gRPC maps."""
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, (list, dict)):
+        return to_valid_utf8_text(json.dumps(value, ensure_ascii=False))
+    return to_valid_utf8_text(str(value))
 
 
 for handler in logging.root.handlers[:]:
@@ -242,7 +252,10 @@ class DocReaderServicer(docreader_pb2_grpc.DocReaderServicer):
                     markdown_content=_c(result.content),
                     image_refs=image_refs,
                     image_dir_path=image_dir,
-                    metadata={k: _c(str(v)) for k, v in result.metadata.items()}
+                    metadata={
+                        k: _serialize_metadata_value(v)
+                        for k, v in result.metadata.items()
+                    }
                     if result.metadata
                     else {},
                     source_blocks=source_blocks_to_proto(result),
@@ -333,7 +346,10 @@ class DocReaderServicer(docreader_pb2_grpc.DocReaderServicer):
                     meta=ReadStreamMeta(
                         markdown_content=_c(result.content),
                         image_dir_path="",
-                        metadata={k: _c(str(v)) for k, v in result.metadata.items()}
+                        metadata={
+                            k: _serialize_metadata_value(v)
+                            for k, v in result.metadata.items()
+                        }
                         if result.metadata
                         else {},
                         image_count=parsed_stream.image_count,
