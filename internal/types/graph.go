@@ -24,6 +24,7 @@ type Relationship struct {
 	Weight         float64  `json:"-"`                                                                          // Strength of the relationship based on textual evidence
 	Source         string   `json:"source" jsonschema:"ID of the entity where the relationship starts"`         // ID of the entity where the relationship starts
 	Target         string   `json:"target" jsonschema:"ID of the entity where the relationship ends"`           // ID of the entity where the relationship ends
+	Type           string   `json:"type,omitempty" jsonschema:"directed agronomic relation type"`               // Directed relation edge type in the agronomic ontology
 	Description    string   `json:"description" jsonschema:"description of how these entities are related"`     // Description of how these entities are related
 	Strength       int      `json:"strength" jsonschema:"normalized measure of relationship importance (1-10)"` // Normalized measure of relationship importance (1-10)
 }

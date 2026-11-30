@@ -1379,10 +1379,18 @@ func (s *wikiIngestService) mapOneDocument(
 		chunks,
 	)
 	rawRuneCount := len([]rune(content))
-	if len([]rune(content)) > maxContentForWiki {
-		content = string([]rune(content)[:maxContentForWiki])
+	foldRes, foldedContent := s.foldDocumentForIngest(knowledgeID, content, maxContentForWiki)
+	content = foldedContent
+	foldSections := 0
+	foldCacheHit := false
+	foldSHA256 := ""
+	if foldRes != nil {
+		foldSections = len(foldRes.Sections)
+		foldCacheHit = foldRes.CacheHit
+		foldSHA256 = foldRes.ContentSHA256
 	}
-	logger.Infof(ctx, "wiki ingest: doc %s chunks=%d content_len(raw=%d,truncated=%d)", knowledgeID, len(chunks), rawRuneCount, len([]rune(content)))
+	logger.Infof(ctx, "wiki ingest: doc %s chunks=%d content_len(raw=%d,folded=%d) fold_sections=%d fold_cache_hit=%v",
+		knowledgeID, len(chunks), rawRuneCount, len([]rune(content)), foldSections, foldCacheHit)
 
 	// Refuse to run LLM-based extraction when the document carries no real
 	// text — e.g. a scanned PDF whose pages were converted to images but where
@@ -1430,8 +1438,11 @@ func (s *wikiIngestService) mapOneDocument(
 	)
 	logger.Infof(ctx, "wiki ingest: pass 0 — extracting candidate slugs for %s", knowledgeID)
 	extractSpan := s.tracker().BeginSubSpan(ctx, wikiSpan, "postprocess.wiki.extract", types.SpanKindSubSpan, types.JSONMap{
-		"content_chars": utf8.RuneCountInString(content),
-		"old_pages":     len(oldPageSlugs),
+		"content_chars":  utf8.RuneCountInString(content),
+		"old_pages":      len(oldPageSlugs),
+		"content_sha256": foldSHA256,
+		"fold_sections":  foldSections,
+		"fold_cache_hit": foldCacheHit,
 	})
 	extractedEntities, extractedConcepts, slugItems, err = s.extractCandidateSlugs(ctx, chatModel, payload.KnowledgeBaseID, content, lang, oldPageSlugs, batchCtx)
 	if err != nil {

@@ -318,6 +318,14 @@ var ConnectorMetadataRegistry = map[string]ConnectorMetadata{
 		AuthType:     "token",
 		Capabilities: []string{"incremental", "hierarchical", "deletion_sync"},
 	},
+	types.ConnectorTypeAcademic: {
+		Type:         types.ConnectorTypeAcademic,
+		Name:         "Open Academic Literature (OpenAlex / CrossRef / Europe PMC / arXiv)",
+		Description:  "Sync compliant open-access academic literature metadata and verified OA full-text PDFs",
+		Priority:     14,
+		AuthType:     "none",
+		Capabilities: []string{"incremental"},
+	},
 }
 
 // ListAvailableConnectors returns all available connector metadata

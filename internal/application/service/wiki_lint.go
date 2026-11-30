@@ -3,8 +3,14 @@ package service
 import (
 	"context"
 	"fmt"
+	"math"
+	"regexp"
+	"sort"
+	"strconv"
 	"strings"
+	"unicode"
 
+	"github.com/Tencent/WeKnora/internal/cropcanon/taxonomy"
 	"github.com/Tencent/WeKnora/internal/logger"
 	"github.com/Tencent/WeKnora/internal/types"
 	"github.com/Tencent/WeKnora/internal/types/interfaces"
@@ -14,12 +20,14 @@ import (
 type WikiLintIssueType string
 
 const (
-	LintIssueOrphanPage      WikiLintIssueType = "orphan_page"
-	LintIssueBrokenLink      WikiLintIssueType = "broken_link"
-	LintIssueStaleRef        WikiLintIssueType = "stale_ref"
-	LintIssueMissingCrossRef WikiLintIssueType = "missing_cross_ref"
-	LintIssueEmptyContent    WikiLintIssueType = "empty_content"
-	LintIssueDuplicateSlug   WikiLintIssueType = "duplicate_slug"
+	LintIssueOrphanPage       WikiLintIssueType = "orphan_page"
+	LintIssueBrokenLink       WikiLintIssueType = "broken_link"
+	LintIssueStaleRef         WikiLintIssueType = "stale_ref"
+	LintIssueMissingCrossRef  WikiLintIssueType = "missing_cross_ref"
+	LintIssueEmptyContent     WikiLintIssueType = "empty_content"
+	LintIssueDuplicateSlug    WikiLintIssueType = "duplicate_slug"
+	LintIssueContradiction    WikiLintIssueType = "contradiction"
+	LintIssueOutdatedStandard WikiLintIssueType = "outdated_standard"
 )
 
 // WikiLintIssueSeverity defines the severity of a lint issue
@@ -39,9 +47,10 @@ type WikiLintIssue struct {
 	// TargetSlug identifies the other page involved in the issue (e.g. the
 	// broken link target, or the entity slug for a missing cross-ref). It is
 	// the structured field used by AutoFix instead of parsing Description.
-	TargetSlug  string `json:"target_slug,omitempty" extensions:"x-agent"`
-	Description string `json:"description" extensions:"x-agent"`
-	AutoFixable bool   `json:"auto_fixable" extensions:"x-agent"`
+	TargetSlug       string   `json:"target_slug,omitempty" extensions:"x-agent"`
+	RepairCandidates []string `json:"repair_candidates,omitempty" extensions:"x-agent"`
+	Description      string   `json:"description" extensions:"x-agent"`
+	AutoFixable      bool     `json:"auto_fixable" extensions:"x-agent"`
 }
 
 // WikiLintReport is the complete lint report for a wiki KB
@@ -133,6 +142,8 @@ func (s *WikiLintService) RunLint(ctx context.Context, kbID string) (*WikiLintRe
 	// candidates. The check itself runs in a second walk because it
 	// needs the full entity-title set to compare against any page.
 	entitySlugs := make(map[string]string) // slug -> title
+	allPageTitles := make(map[string]string)
+	var allClaims []wikiNumericClaim
 
 	cursor := ""
 	for {
@@ -144,9 +155,16 @@ func (s *WikiLintService) RunLint(ctx context.Context, kbID string) (*WikiLintRe
 			break
 		}
 		for _, page := range pages {
+			allPageTitles[page.Slug] = page.Title
 			// Track entity/concept titles for the second pass.
 			if page.PageType == types.WikiPageTypeEntity || page.PageType == types.WikiPageTypeConcept {
 				entitySlugs[page.Slug] = page.Title
+			}
+
+			// Extract agronomic numeric claims and check for outdated standards.
+			if page.PageType != types.WikiPageTypeIndex {
+				allClaims = append(allClaims, extractAgronomicNumericClaims(page.Slug, page.Title, page.Content)...)
+				issues = append(issues, detectOutdatedStandardIssues(page.Slug, page.Title, page.Content)...)
 			}
 
 			// Check 1: Orphan pages (no inbound links, excluding system pages).
@@ -224,6 +242,25 @@ func (s *WikiLintService) RunLint(ctx context.Context, kbID string) (*WikiLintRe
 		cursor = next
 	}
 
+	// Populate fuzzy Levenshtein + CJK repair candidates for broken links.
+	for i := range issues {
+		if issues[i].Type == LintIssueBrokenLink && issues[i].TargetSlug != "" {
+			cands := RankBrokenLinkRepairCandidates(issues[i].TargetSlug, liveSlugs, allPageTitles, 3)
+			if len(cands) > 0 {
+				issues[i].RepairCandidates = cands
+				issues[i].Description = fmt.Sprintf(
+					"%s (repair candidates: %s)",
+					issues[i].Description,
+					strings.Join(cands, ", "),
+				)
+			}
+		}
+	}
+
+	// Detect cross-page numeric/claim contradictions for the same crop/cultivar + metric.
+	contradictionIssues := detectContradictionIssues(allClaims)
+	issues = append(issues, contradictionIssues...)
+
 	// Second-pass walk: missing-cross-ref check. This needs the full
 	// entitySlugs map (built in pass 1), so it has to be a separate
 	// pass — but it's still streaming.
@@ -294,12 +331,21 @@ func (s *WikiLintService) RunLint(ctx context.Context, kbID string) (*WikiLintRe
 
 		// Penalize for empty pages
 		emptyCount := 0
+		contradictionCount := 0
+		outdatedStdCount := 0
 		for _, issue := range issues {
-			if issue.Type == LintIssueEmptyContent {
+			switch issue.Type {
+			case LintIssueEmptyContent:
 				emptyCount++
+			case LintIssueContradiction:
+				contradictionCount++
+			case LintIssueOutdatedStandard:
+				outdatedStdCount++
 			}
 		}
 		healthScore -= emptyCount * 3
+		healthScore -= contradictionCount * 8
+		healthScore -= outdatedStdCount * 4
 	}
 
 	if healthScore < 0 {
@@ -425,3 +471,447 @@ func (s *WikiLintService) AutoFix(ctx context.Context, kbID string) (int, error)
 	logger.Infof(ctx, "wiki auto-fix: KB %s — fixed %d issues", kbID, fixed)
 	return fixed, nil
 }
+
+type wikiNumericClaim struct {
+	PageSlug  string
+	PageTitle string
+	Subject   string
+	Metric    string
+	Value     float64
+	RawValue  string
+	Unit      string
+}
+
+var (
+	agronomicMetricPatterns = []struct {
+		canonical string
+		keywords  []string
+	}{
+		{"sucrose_content", []string{"蔗糖分", "含糖量", "糖度", "sucrose content", "sucrose", "sugar content"}},
+		{"brix", []string{"锤度", "田间锤度", "brix"}},
+		{"yield", []string{"亩产", "单产", "公顷产量", "cane yield", "grain yield", "yield"}},
+		{"growth_period", []string{"生育期", "全生育期", "成熟期", "growth period", "maturity days"}},
+		{"plant_height", []string{"株高", "茎高", "plant height", "stalk height"}},
+		{"germination_rate", []string{"出苗率", "发芽率", "萌发率", "germination rate"}},
+		{"smut_incidence", []string{"黑穗病发病率", "黑穗病率", "发病率", "smut incidence"}},
+	}
+
+	numericValueUnitRe = regexp.MustCompile(`([0-9]+(?:\.[0-9]+)?)\s*(%|％|吨/亩|t/ha|t/hm2|kg/亩|公斤/亩|天|d|days|cm|厘米|吨)`)
+	standardCodeRe     = regexp.MustCompile(`(?i)\b(GB/T|GB|NY/T|NY|LY/T|DB\d{2}/T)\s*([0-9]+(?:\.[0-9]+)?)\s*[-—–]\s*(19[0-9]{2}|20[0-2][0-9])\b`)
+)
+
+func extractAgronomicNumericClaims(pageSlug, pageTitle, content string) []wikiNumericClaim {
+	if strings.TrimSpace(content) == "" {
+		return nil
+	}
+	cat := taxonomy.DefaultCatalog()
+	defaultSubject := detectPrimarySubject(pageTitle, cat)
+
+	sentences := splitSentencesForFold(pageTitle + "。 " + content)
+	var claims []wikiNumericClaim
+
+	for _, sent := range sentences {
+		lowerSent := strings.ToLower(sent)
+		var metricKey string
+		var metricIdx int = -1
+		for _, mp := range agronomicMetricPatterns {
+			for _, kw := range mp.keywords {
+				if idx := strings.Index(lowerSent, strings.ToLower(kw)); idx >= 0 {
+					metricKey = mp.canonical
+					metricIdx = idx
+					break
+				}
+			}
+			if metricKey != "" {
+				break
+			}
+		}
+		if metricKey == "" {
+			continue
+		}
+
+		subj := detectPrimarySubject(sent, cat)
+		if subj == "" {
+			subj = defaultSubject
+		}
+		if subj == "" {
+			continue
+		}
+
+		// Search for numeric value + unit starting near the metric keyword.
+		tail := sent
+		if metricIdx >= 0 && metricIdx < len(sent) {
+			tail = sent[metricIdx:]
+		}
+		matches := numericValueUnitRe.FindStringSubmatch(tail)
+		if len(matches) < 3 {
+			matches = numericValueUnitRe.FindStringSubmatch(sent)
+		}
+		if len(matches) < 3 {
+			continue
+		}
+		val, err := strconv.ParseFloat(matches[1], 64)
+		if err != nil || val <= 0 {
+			continue
+		}
+		unit := normalizeClaimUnit(matches[2])
+		claims = append(claims, wikiNumericClaim{
+			PageSlug:  pageSlug,
+			PageTitle: pageTitle,
+			Subject:   subj,
+			Metric:    metricKey,
+			Value:     val,
+			RawValue:  matches[1] + matches[2],
+			Unit:      unit,
+		})
+	}
+	return claims
+}
+
+func detectPrimarySubject(text string, cat *taxonomy.Catalog) string {
+	if cat != nil {
+		entries, _ := cat.MatchText(text)
+		for _, e := range entries {
+			if e.Category == taxonomy.CategoryCultivar {
+				return strings.ToLower(e.Canonical)
+			}
+		}
+		for _, e := range entries {
+			if e.Category == taxonomy.CategoryCrop {
+				return strings.ToLower(e.Canonical)
+			}
+		}
+	}
+	lower := strings.ToLower(text)
+	knownSubjects := []struct {
+		canon    string
+		variants []string
+	}{
+		{"roc22", []string{"roc22", "roc-22", "新台糖22号", "新台糖22"}},
+		{"gt42", []string{"gt42", "gt-42", "桂糖42号", "桂糖42"}},
+		{"yt93-159", []string{"yt93-159", "粤糖93-159"}},
+		{"sugarcane", []string{"sugarcane", "saccharum", "甘蔗"}},
+		{"rice", []string{"rice", "oryza", "水稻"}},
+		{"wheat", []string{"wheat", "triticum", "小麦"}},
+	}
+	for _, ks := range knownSubjects {
+		for _, v := range ks.variants {
+			if strings.Contains(lower, v) {
+				return ks.canon
+			}
+		}
+	}
+	return ""
+}
+
+func normalizeClaimUnit(raw string) string {
+	u := strings.ToLower(strings.TrimSpace(raw))
+	switch u {
+	case "%", "％":
+		return "%"
+	case "吨/亩", "吨":
+		return "t/mu"
+	case "t/ha", "t/hm2":
+		return "t/ha"
+	case "kg/亩", "公斤/亩":
+		return "kg/mu"
+	case "天", "d", "days":
+		return "days"
+	case "cm", "厘米":
+		return "cm"
+	default:
+		return u
+	}
+}
+
+func detectContradictionIssues(claims []wikiNumericClaim) []WikiLintIssue {
+	if len(claims) < 2 {
+		return nil
+	}
+	type key struct {
+		subject string
+		metric  string
+		unit    string
+	}
+	grouped := make(map[key][]wikiNumericClaim)
+	for _, c := range claims {
+		k := key{subject: c.Subject, metric: c.Metric, unit: c.Unit}
+		grouped[k] = append(grouped[k], c)
+	}
+
+	var issues []WikiLintIssue
+	seenPairs := make(map[string]struct{})
+
+	for k, list := range grouped {
+		if len(list) < 2 {
+			continue
+		}
+		for i := 0; i < len(list); i++ {
+			for j := i + 1; j < len(list); j++ {
+				a := list[i]
+				b := list[j]
+				if a.PageSlug == b.PageSlug {
+					continue
+				}
+				minV := math.Min(a.Value, b.Value)
+				maxV := math.Max(a.Value, b.Value)
+				if minV <= 0 {
+					continue
+				}
+				relDiff := (maxV - minV) / minV
+				// Flag contradiction when relative difference exceeds 12% (or >1.5 percentage points for %)
+				if relDiff < 0.12 && !(k.unit == "%" && (maxV-minV) >= 1.5) {
+					continue
+				}
+				pairKey := a.PageSlug + "|" + b.PageSlug + "|" + k.subject + "|" + k.metric
+				if a.PageSlug > b.PageSlug {
+					pairKey = b.PageSlug + "|" + a.PageSlug + "|" + k.subject + "|" + k.metric
+				}
+				if _, ok := seenPairs[pairKey]; ok {
+					continue
+				}
+				seenPairs[pairKey] = struct{}{}
+
+				issues = append(issues, WikiLintIssue{
+					Type:       LintIssueContradiction,
+					Severity:   SeverityError,
+					PageSlug:   a.PageSlug,
+					TargetSlug: b.PageSlug,
+					Description: fmt.Sprintf(
+						"Conflicting %s value for '%s': page '%s' states %s whereas page '%s' ([[%s]]) states %s",
+						k.metric, k.subject, a.PageTitle, a.RawValue, b.PageTitle, b.PageSlug, b.RawValue,
+					),
+					AutoFixable: false,
+				})
+			}
+		}
+	}
+	return issues
+}
+
+func detectOutdatedStandardIssues(pageSlug, pageTitle, content string) []WikiLintIssue {
+	if strings.TrimSpace(content) == "" {
+		return nil
+	}
+	var issues []WikiLintIssue
+	seenStd := make(map[string]struct{})
+
+	matches := standardCodeRe.FindAllStringSubmatch(content, -1)
+	lowerContent := strings.ToLower(content)
+	hasObsoleteMarker := strings.Contains(lowerContent, "废止") ||
+		strings.Contains(lowerContent, "旧版") ||
+		strings.Contains(lowerContent, "已替代") ||
+		strings.Contains(lowerContent, "superseded") ||
+		strings.Contains(lowerContent, "obsolete")
+
+	for _, m := range matches {
+		if len(m) < 4 {
+			continue
+		}
+		fullStd := strings.TrimSpace(m[0])
+		year, err := strconv.Atoi(m[3])
+		if err != nil {
+			continue
+		}
+		if year <= 2012 || hasObsoleteMarker {
+			if _, exists := seenStd[fullStd]; exists {
+				continue
+			}
+			seenStd[fullStd] = struct{}{}
+			issues = append(issues, WikiLintIssue{
+				Type:       LintIssueOutdatedStandard,
+				Severity:   SeverityWarning,
+				PageSlug:   pageSlug,
+				TargetSlug: fullStd,
+				Description: fmt.Sprintf(
+					"Page '%s' cites outdated or superseded standard '%s' (year %d); verify current national/agricultural revision",
+					pageTitle, fullStd, year,
+				),
+				AutoFixable: false,
+			})
+		}
+	}
+	return issues
+}
+
+// RankBrokenLinkRepairCandidates ranks live wiki slugs by a combined similarity
+// score of normalized Levenshtein edit similarity and CJK character/bigram
+// overlap so dangling links receive actionable repair suggestions.
+func RankBrokenLinkRepairCandidates(
+	brokenSlug string,
+	liveSlugs []string,
+	slugTitles map[string]string,
+	maxCandidates int,
+) []string {
+	broken := strings.TrimSpace(brokenSlug)
+	if broken == "" || len(liveSlugs) == 0 {
+		return nil
+	}
+	if maxCandidates <= 0 {
+		maxCandidates = 3
+	}
+
+	brokenBase := stripSlugPrefix(broken)
+	type scoredSlug struct {
+		slug  string
+		score float64
+	}
+	var candidates []scoredSlug
+
+	for _, live := range liveSlugs {
+		if live == broken {
+			continue
+		}
+		liveBase := stripSlugPrefix(live)
+		simSlug := combinedLevenshteinCJKSimilarity(brokenBase, liveBase)
+		simFull := combinedLevenshteinCJKSimilarity(broken, live)
+		best := math.Max(simSlug, simFull)
+
+		if title, ok := slugTitles[live]; ok && strings.TrimSpace(title) != "" {
+			simTitle := combinedLevenshteinCJKSimilarity(brokenBase, title)
+			if simTitle > best {
+				best = simTitle
+			}
+		}
+
+		// Boost prefix/substring overlap for common slug truncation/typo patterns.
+		if strings.Contains(liveBase, brokenBase) || strings.Contains(brokenBase, liveBase) {
+			best = math.Min(1.0, best+0.18)
+		}
+
+		if best >= 0.30 {
+			candidates = append(candidates, scoredSlug{slug: live, score: best})
+		}
+	}
+
+	sort.Slice(candidates, func(i, j int) bool {
+		if math.Abs(candidates[i].score-candidates[j].score) > 1e-6 {
+			return candidates[i].score > candidates[j].score
+		}
+		return candidates[i].slug < candidates[j].slug
+	})
+
+	if len(candidates) > maxCandidates {
+		candidates = candidates[:maxCandidates]
+	}
+	out := make([]string, 0, len(candidates))
+	for _, c := range candidates {
+		out = append(out, c.slug)
+	}
+	return out
+}
+
+func stripSlugPrefix(slug string) string {
+	s := strings.ToLower(strings.TrimSpace(slug))
+	if idx := strings.LastIndexByte(s, '/'); idx >= 0 && idx+1 < len(s) {
+		return s[idx+1:]
+	}
+	return s
+}
+
+func combinedLevenshteinCJKSimilarity(a, b string) float64 {
+	na := strings.ToLower(strings.TrimSpace(a))
+	nb := strings.ToLower(strings.TrimSpace(b))
+	if na == "" || nb == "" {
+		return 0
+	}
+	if na == nb {
+		return 1.0
+	}
+	ra := []rune(na)
+	rb := []rune(nb)
+	dist := runeLevenshteinDistance(ra, rb)
+	maxLen := len(ra)
+	if len(rb) > maxLen {
+		maxLen = len(rb)
+	}
+	levSim := 1.0 - float64(dist)/float64(maxLen)
+
+	cjkSim := cjkAndTokenOverlapSimilarity(ra, rb)
+	if hasHanRunes(ra) || hasHanRunes(rb) {
+		return 0.45*levSim + 0.55*cjkSim
+	}
+	return 0.65*levSim + 0.35*cjkSim
+}
+
+func runeLevenshteinDistance(a, b []rune) int {
+	la, lb := len(a), len(b)
+	if la == 0 {
+		return lb
+	}
+	if lb == 0 {
+		return la
+	}
+	prev := make([]int, lb+1)
+	curr := make([]int, lb+1)
+	for j := 0; j <= lb; j++ {
+		prev[j] = j
+	}
+	for i := 1; i <= la; i++ {
+		curr[0] = i
+		for j := 1; j <= lb; j++ {
+			cost := 0
+			if a[i-1] != b[j-1] {
+				cost = 1
+			}
+			del := prev[j] + 1
+			ins := curr[j-1] + 1
+			sub := prev[j-1] + cost
+			m := del
+			if ins < m {
+				m = ins
+			}
+			if sub < m {
+				m = sub
+			}
+			curr[j] = m
+		}
+		prev, curr = curr, prev
+	}
+	return prev[lb]
+}
+
+func hasHanRunes(rs []rune) bool {
+	for _, r := range rs {
+		if unicode.Is(unicode.Han, r) {
+			return true
+		}
+	}
+	return false
+}
+
+func cjkAndTokenOverlapSimilarity(a, b []rune) float64 {
+	gramsA := buildRuneAndBigramSet(a)
+	gramsB := buildRuneAndBigramSet(b)
+	if len(gramsA) == 0 || len(gramsB) == 0 {
+		return 0
+	}
+	inter := 0
+	for g := range gramsA {
+		if _, ok := gramsB[g]; ok {
+			inter++
+		}
+	}
+	union := len(gramsA) + len(gramsB) - inter
+	if union <= 0 {
+		return 0
+	}
+	return float64(inter) / float64(union)
+}
+
+func buildRuneAndBigramSet(rs []rune) map[string]struct{} {
+	out := make(map[string]struct{}, len(rs)*2)
+	filtered := make([]rune, 0, len(rs))
+	for _, r := range rs {
+		if r == '-' || r == '_' || unicode.IsSpace(r) {
+			continue
+		}
+		filtered = append(filtered, r)
+		out[string(r)] = struct{}{}
+	}
+	for i := 0; i+1 < len(filtered); i++ {
+		out[string(filtered[i:i+2])] = struct{}{}
+	}
+	return out
+}
+

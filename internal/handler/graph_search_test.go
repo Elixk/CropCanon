@@ -196,3 +196,57 @@ func TestGraphSearchHandlerSharedAgentScope(t *testing.T) {
 		})
 	}
 }
+
+func TestGraphSearchHandler_AnalyzeAgronomicInsightsAndPPR(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	r := gin.New()
+	h := NewGraphSearchHandler(nil, nil)
+	r.POST("/api/v1/graph-insights", h.AnalyzeAgronomicInsights)
+
+	payload := `{
+		"nodes": [
+			{"title": "甘蔗", "type": "Crop"},
+			{"title": "新台糖22号", "type": "Cultivar"},
+			{"title": "蔗糖分", "type": "Trait"},
+			{"title": "ScSPS1", "type": "GeneQTL"},
+			{"title": "水肥一体化滴灌", "type": "AgronomyPractice"},
+			{"title": "广西崇左蔗区", "type": "RegionPolicy"},
+			{"title": "InvalidPerson", "type": "Person"}
+		],
+		"edges": [
+			{"source": "新台糖22号", "target": "蔗糖分", "type": "HAS_TRAIT", "weight": 3.0},
+			{"source": "新台糖22号", "target": "ScSPS1", "type": "ASSOCIATED_WITH_GENE", "weight": 2.5},
+			{"source": "水肥一体化滴灌", "target": "广西崇左蔗区", "type": "APPLIED_TO", "weight": 2.5},
+			{"source": "新台糖22号", "target": "甘蔗", "type": "INVALID_REL", "weight": 1.0}
+		],
+		"passages": [
+			{
+				"passage_id": "p1",
+				"document_id": "d1",
+				"content": "新台糖22号（ROC22）蔗糖分受 ScSPS1 调控。",
+				"entities": [{"title": "新台糖22号", "type": "Cultivar"}, {"title": "ScSPS1", "type": "GeneQTL"}],
+				"relations": [{"source": "新台糖22号", "target": "ScSPS1", "type": "ASSOCIATED_WITH_GENE", "weight": 2.0}]
+			},
+			{
+				"passage_id": "p2",
+				"document_id": "d2",
+				"content": "In ROC22, drip fertigation (水肥一体化滴灌) enhances ScSPS1 expression.",
+				"entities": [{"title": "ROC22", "type": "Cultivar"}, {"title": "水肥一体化滴灌", "type": "AgronomyPractice"}],
+				"relations": [{"source": "水肥一体化滴灌", "target": "ROC22", "type": "APPLIED_TO", "weight": 2.2}]
+			}
+		],
+		"query": "新台糖22号 滴灌调控",
+		"top_k": 5
+	}`
+
+	w := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/graph-insights", strings.NewReader(payload))
+	req.Header.Set("Content-Type", "application/json")
+	r.ServeHTTP(w, req)
+
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	require.Contains(t, w.Body.String(), `"dropped_nodes":1`)
+	require.Contains(t, w.Body.String(), `"dropped_edges":1`)
+	require.Contains(t, w.Body.String(), `"research_gaps"`)
+	require.Contains(t, w.Body.String(), `"passage_id":"p2"`)
+}
