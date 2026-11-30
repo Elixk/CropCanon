@@ -51,9 +51,32 @@ func (r *Resolved) Endpoint(kind types.ModelType, c Connection) (api.Endpoint, e
 	for k, val := range c.Headers {
 		headers[k] = val
 	}
+	authFn := v.AuthFunc(protocol, creds)
+	if v.AuthExtra != nil && len(c.Extra) > 0 {
+		baseAuth := authFn
+		extraCopy := make(map[string]string, len(c.Extra))
+		for k, val := range c.Extra {
+			extraCopy[k] = val
+		}
+		authFn = func(req *http.Request, body []byte) {
+			if baseAuth != nil {
+				baseAuth(req, body)
+			}
+			v.AuthExtra(req, extraCopy)
+		}
+	}
 	ep := api.Endpoint{
 		BaseURL: r.BaseURL, Model: r.RemoteModel, ModelID: c.ModelID,
-		Auth: v.AuthFunc(protocol, creds), Headers: headers, Client: c.Client,
+		Auth: authFn, Headers: headers, Client: c.Client,
+	}
+	if v.UserAgent != nil {
+		ep.UserAgent = strings.TrimSpace(v.UserAgent(c.Extra, c.Headers))
+	}
+	if strings.TrimSpace(v.SessionHeader) != "" {
+		ep.SessionHeader = strings.TrimSpace(v.SessionHeader)
+		if v.DefaultSessionID != nil {
+			ep.DefaultSessionID = strings.TrimSpace(v.DefaultSessionID(c.Extra, c.ModelID, r.RemoteModel))
+		}
 	}
 	if v.Endpoint != nil {
 		req := providers.EndpointRequest{

@@ -1,0 +1,137 @@
+# CropCanon distribution configuration (based on WeKnora v0.9.0)
+# All runtime endpoints and credentials MUST be supplied via environment variables.
+
+edition: cropcanon
+
+server:
+  port: 8080
+  host: "0.0.0.0"
+
+vector_database:
+  driver: "${RETRIEVE_DRIVER:-postgres}"
+
+docreader:
+  addr: "${DOCREADER_ADDR:-docreader:50051}"
+  transport: "${DOCREADER_TRANSPORT:-grpc}"
+
+# Agronomy-tuned conversation and retrieval defaults
+conversation:
+  max_rounds: 6
+  keyword_threshold: 0.25
+  embedding_top_k: 30
+  vector_threshold: 0.2
+  rerank_threshold: 0.3
+  rerank_top_k: 12
+  fallback_strategy: "fixed"
+  fallback_response: "当前知识库中未检索到足以支撑该农学问题的可靠文献证据，请补充相关作物或试验文献后重试。"
+  fallback_prompt_id: "default_fallback_prompt"
+  enable_rewrite: true
+  enable_query_expansion: true
+  enable_rerank: true
+  rewrite_prompt_id: "default_rewrite"
+  generate_summary_prompt_id: "default_summary"
+  generate_kb_description_prompt_id: "default_kb_description"
+  generate_session_title_prompt_id: "default_session_title"
+  summary:
+    max_input_chars: 8192
+    repeat_penalty: 1.0
+    temperature: 0.2
+    max_completion_tokens: 1024
+    no_match_prefix: |-
+      <think>
+      </think>
+      NO_MATCH
+    prompt_id: "default_kb"
+    context_template_id: "default_context"
+  extract_entities_prompt_id: "default_extract_entities"
+  extract_relationships_prompt_id: "default_extract_relationships"
+  generate_questions_prompt_id: "default_generate_questions"
+
+# Agronomy knowledge base chunking & multimodal defaults
+knowledge_base:
+  chunk_size: 512
+  chunk_overlap: 64
+  split_markers: ["\n\n", "\n", "。", "；"]
+  document_process_timeout: 2h
+  image_processing:
+    enable_multimodal: true
+
+# Native model gateway templates (all endpoints and secrets sourced from env vars)
+models:
+  - model_name: "${CROPCANON_CHAT_MODEL:-glm-5}"
+    type: "KnowledgeQA"
+    source: "remote"
+    parameters:
+      provider: "opencode_go"
+      base_url: "${CROPCANON_OPENCODE_BASE_URL:-https://opencode.ai/zen/go/v1}"
+      api_key: "${CROPCANON_OPENCODE_API_KEY:-}"
+      extra_config:
+        user_agent: "${CROPCANON_OPENCODE_USER_AGENT:-opencode/1.0}"
+        session_id: "${CROPCANON_OPENCODE_SESSION_ID:-cropcanon-default}"
+  - model_name: "${CROPCANON_EMBEDDING_MODEL:-Qwen3-Embedding-8B}"
+    type: "Embedding"
+    source: "remote"
+    parameters:
+      provider: "local_crop_inference"
+      base_url: "${CROPCANON_LOCAL_EMBEDDING_BASE_URL:-http://local-crop-inference:8000/v1}"
+      api_key: "${CROPCANON_LOCAL_INFERENCE_API_KEY:-}"
+  - model_name: "${CROPCANON_RERANK_MODEL:-Qwen3-Reranker-4B}"
+    type: "Rerank"
+    source: "remote"
+    parameters:
+      provider: "local_crop_inference"
+      base_url: "${CROPCANON_LOCAL_RERANK_BASE_URL:-http://local-crop-inference:8001/v1}"
+      api_key: "${CROPCANON_LOCAL_INFERENCE_API_KEY:-}"
+
+extract:
+  extract_graph:
+    description: |
+      Extract structured agronomic entities and directional relationships strictly grounded in the text.
+      Focus on crops, cultivars, traits, genes/QTLs, pathogens, regions, treatments, and quantitative outcomes.
+      Allowed relationship types are: %s.
+    tags:
+      - "CultivarOf"
+      - "ExhibitsTrait"
+      - "RegulatesTrait"
+      - "ResistantTo"
+      - "SusceptibleTo"
+      - "CultivatedIn"
+      - "MeasuredUnder"
+    examples:
+      - text: |
+          Cultivar ROC22 of sugarcane (Saccharum spp. hybrid) exhibits high sucrose content (14.6%) and strong resistance to smut (Sporisorium scitamineum) in Guangxi field trials.
+        node:
+          - name: "ROC22"
+            attributes:
+              - "Sugarcane cultivar (Saccharum spp. hybrid)"
+              - "Sucrose content 14.6%"
+          - name: "Sporisorium scitamineum"
+            attributes:
+              - "Sugarcane smut pathogen"
+          - name: "Guangxi"
+            attributes:
+              - "Field trial region"
+        relation:
+          - node1: "ROC22"
+            node2: "Sporisorium scitamineum"
+            type: "ResistantTo"
+          - node1: "ROC22"
+            node2: "Guangxi"
+            type: "CultivatedIn"
+  extract_entity:
+    description: |
+      Extract key agronomic entities (crop species, cultivars, traits, genes/QTLs, pathogens, regions, and statistical indicators) from the query.
+    examples:
+      - text: "ROC22 sugarcane sucrose content and smut resistance in Guangxi."
+        node:
+          - name: "ROC22"
+          - name: "sugarcane"
+          - name: "sucrose content"
+          - name: "smut resistance"
+          - name: "Guangxi"
+
+tenant:
+  enable_cross_tenant_access: false
+
+audit:
+  retention_days: 180

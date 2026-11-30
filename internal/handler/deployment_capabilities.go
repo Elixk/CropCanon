@@ -2,11 +2,46 @@ package handler
 
 import (
 	"net/http"
+	"os"
 	"strings"
 
 	"github.com/Tencent/WeKnora/internal/sandbox"
 	"github.com/gin-gonic/gin"
 )
+
+const (
+	// EditionCropCanon identifies the CropCanon agronomy distribution mode.
+	EditionCropCanon = "cropcanon"
+	// CropCanonDisabledReason marks enterprise capabilities gated off in CropCanon edition.
+	CropCanonDisabledReason = "not_supported_in_cropcanon"
+)
+
+// ResolveEdition resolves the effective deployment edition with precedence:
+// CROPCANON_EDITION env > WEKNORA_EDITION env > optional config edition > compile-time Edition.
+func ResolveEdition(configEdition ...string) string {
+	for _, envKey := range []string{"CROPCANON_EDITION", "WEKNORA_EDITION"} {
+		if v := strings.TrimSpace(os.Getenv(envKey)); v != "" {
+			return normalizeEditionName(v)
+		}
+	}
+	for _, candidate := range configEdition {
+		if v := strings.TrimSpace(candidate); v != "" {
+			return normalizeEditionName(v)
+		}
+	}
+	if v := strings.TrimSpace(Edition); v != "" {
+		return normalizeEditionName(v)
+	}
+	return "standard"
+}
+
+func normalizeEditionName(edition string) string {
+	trimmed := strings.TrimSpace(edition)
+	if strings.EqualFold(trimmed, EditionCropCanon) {
+		return EditionCropCanon
+	}
+	return trimmed
+}
 
 // DeploymentCapabilityKeys is the canonical capability key list shared with
 // frontend/src/config/deploymentCapabilities.ts — keep both in sync.
@@ -71,11 +106,23 @@ func BuildDeploymentCapabilities(
 	edition string,
 	available DeploymentFeatureAvailability,
 ) DeploymentCapabilitiesData {
-	isLite := strings.EqualFold(strings.TrimSpace(edition), "lite")
-	organizations := supportedDeploymentCapability(available.Organizations && !isLite)
-	if isLite {
+	trimmedEdition := strings.TrimSpace(edition)
+	isLite := strings.EqualFold(trimmedEdition, "lite")
+	isCropCanon := strings.EqualFold(trimmedEdition, EditionCropCanon)
+	if isCropCanon {
+		edition = EditionCropCanon
+	}
+
+	organizations := supportedDeploymentCapability(available.Organizations && !isLite && !isCropCanon)
+	if isCropCanon {
+		organizations = DeploymentCapability{Supported: false, Reason: CropCanonDisabledReason}
+	} else if isLite {
 		organizations.Reason = "not_supported_in_lite"
 	}
+
+	imCap := supportedDeploymentCapability(available.IM)
+	embedCap := supportedDeploymentCapability(available.Embed)
+	sandboxCap := supportedDeploymentCapability(available.Sandbox)
 
 	sandboxDocker := DeploymentCapability{
 		Supported: available.Sandbox && available.SandboxDocker,
@@ -113,20 +160,31 @@ func BuildDeploymentCapabilities(
 		}
 	}
 
+	if isCropCanon {
+		disabled := DeploymentCapability{Supported: false, Reason: CropCanonDisabledReason}
+		imCap = disabled
+		embedCap = disabled
+		sandboxCap = disabled
+		sandboxDocker = disabled
+		sandboxHost = disabled
+		sandboxRemote = disabled
+		sandboxUserAllocation = disabled
+	}
+
 	return DeploymentCapabilitiesData{
 		Edition: edition,
 		Capabilities: map[string]DeploymentCapability{
 			"organizations":                    organizations,
 			"agents":                           supportedDeploymentCapability(available.Agents),
-			"integrations.im":                  supportedDeploymentCapability(available.IM),
-			"integrations.embed":               supportedDeploymentCapability(available.Embed),
+			"integrations.im":                  imCap,
+			"integrations.embed":               embedCap,
 			"integrations.api":                 supportedDeploymentCapability(available.API),
 			"integrations.mcpserver":           supportedDeploymentCapability(available.MCPServer),
 			"settings.mcp":                     supportedDeploymentCapability(available.MCP),
 			"settings.websearch":               supportedDeploymentCapability(available.WebSearch),
 			"settings.vectorstore":             supportedDeploymentCapability(available.VectorStore),
 			"settings.storage":                 supportedDeploymentCapability(available.Storage),
-			"settings.sandbox":                 supportedDeploymentCapability(available.Sandbox),
+			"settings.sandbox":                 sandboxCap,
 			"settings.sandbox.docker":          sandboxDocker,
 			"settings.sandbox.host":            sandboxHost,
 			"settings.sandbox.remote":          sandboxRemote,
@@ -162,6 +220,24 @@ func overlayLiveDockerSandboxCapability(data DeploymentCapabilitiesData) Deploym
 	caps := make(map[string]DeploymentCapability, len(data.Capabilities))
 	for key, capability := range data.Capabilities {
 		caps[key] = capability
+	}
+	if strings.EqualFold(strings.TrimSpace(data.Edition), EditionCropCanon) {
+		data.Edition = EditionCropCanon
+		disabled := DeploymentCapability{Supported: false, Reason: CropCanonDisabledReason}
+		for _, key := range []string{
+			"organizations",
+			"integrations.im",
+			"integrations.embed",
+			"settings.sandbox",
+			"settings.sandbox.docker",
+			"settings.sandbox.host",
+			"settings.sandbox.remote",
+			"settings.sandbox.user_allocation",
+		} {
+			caps[key] = disabled
+		}
+		data.Capabilities = caps
+		return data
 	}
 	sandboxCap := caps["settings.sandbox"]
 	docker := DeploymentCapability{

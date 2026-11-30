@@ -45,6 +45,177 @@ var (
 	builtinAgentEntriesOnce sync.Once
 )
 
+func init() {
+	builtinAgentEntriesMu.Lock()
+	defer builtinAgentEntriesMu.Unlock()
+	builtinAgentEntries = CropCanonBuiltinAgentEntries()
+	rebuildRegistryFromConfig()
+}
+
+func builtinBoolPtr(v bool) *bool { return &v }
+
+// CropCanonBuiltinAgentEntries returns the canonical CropCanon agronomy built-in
+// agent definitions with distinct role-scoped retrieval and tool permissions.
+func CropCanonBuiltinAgentEntries() map[string]*BuiltinAgentEntry {
+	entries := []*BuiltinAgentEntry{
+		{
+			ID:        BuiltinCropCanonResearchQAID,
+			Avatar:    "🌾",
+			IsBuiltin: true,
+			I18n: map[string]BuiltinAgentI18n{
+				"default": {
+					Name:        "Agronomy Research QA",
+					Description: "Evidence-grounded agronomic literature Q&A with strict retrieval and citation focus",
+				},
+				"zh-CN": {
+					Name:        "农学科研问答",
+					Description: "面向作物科学文献与育种试验数据的循证检索问答，严格绑定来源引用",
+				},
+			},
+			Config: CustomAgentConfig{
+				AgentMode:            AgentModeSmartReasoning,
+				AgentType:            "rag-qa",
+				SystemPrompt:         "你是 CropCanon 农学科研问答专家。所有农艺性状、品种参数、病虫害机理与试验结论均须基于知识库检索到的文献证据作答，并保留准确出处引用；证据不足时明确声明缺口，禁止编造数据或跨作物混用结论。",
+				Temperature:          0.2,
+				MaxCompletionTokens:  0,
+				MaxIterations:        25,
+				KBSelectionMode:      "all",
+				CitationEnabled:      builtinBoolPtr(true),
+				WebSearchEnabled:     false,
+				MultiTurnEnabled:     true,
+				HistoryTurns:         5,
+				EmbeddingTopK:        15,
+				KeywordThreshold:     0.25,
+				VectorThreshold:      0.45,
+				RerankTopK:           10,
+				RerankThreshold:      0.35,
+				EnableQueryExpansion: true,
+				EnableRewrite:        true,
+				FallbackStrategy:     "fixed",
+				FallbackResponse:     "当前知识库中未检索到足以支撑该农学问题的可靠文献证据，请补充相关作物或试验文献后重试。",
+				AllowedTools: []string{
+					"search_knowledge",
+					"read_document",
+					"list_documents",
+					"query_knowledge_graph",
+					"wiki_search",
+					"wiki_read_page",
+					"ask_user",
+				},
+			},
+		},
+		{
+			ID:        BuiltinCropCanonAgriStatsID,
+			Avatar:    "📊",
+			IsBuiltin: true,
+			I18n: map[string]BuiltinAgentI18n{
+				"default": {
+					Name:        "Agricultural Statistics Analyst",
+					Description: "Structured statistical and tabular agricultural data analysis over CSV/Excel datasets",
+				},
+				"zh-CN": {
+					Name:        "农业统计分析",
+					Description: "面向作物产量、种植面积与区域统计年鉴（CSV/Excel）的结构化表格与统计口径分析",
+				},
+			},
+			Config: CustomAgentConfig{
+				AgentMode:            AgentModeSmartReasoning,
+				AgentType:            "data-analysis",
+				SystemPrompt:         "你是 CropCanon 农业统计分析专家。优先校验表结构、指标口径、时间区间与计量单位，通过结构化 SQL/表格工具执行确定性统计计算，并输出可复核的数据明细与来源标注。",
+				Temperature:          0.1,
+				MaxCompletionTokens:  0,
+				MaxIterations:        30,
+				KBSelectionMode:      "all",
+				SupportedFileTypes:   []string{"csv", "xlsx"},
+				CitationEnabled:      builtinBoolPtr(true),
+				WebSearchEnabled:     false,
+				MultiTurnEnabled:     true,
+				HistoryTurns:         5,
+				EmbeddingTopK:        10,
+				KeywordThreshold:     0.3,
+				VectorThreshold:      0.5,
+				RerankTopK:           8,
+				RerankThreshold:      0.3,
+				EnableQueryExpansion: false,
+				EnableRewrite:        true,
+				FallbackStrategy:     "fixed",
+				FallbackResponse:     "当前未匹配到可校验的农业统计数据表，请确认已上传 CSV/Excel 统计表并指明指标与年份。",
+				AllowedTools: []string{
+					"data_schema",
+					"data_analysis",
+					"list_documents",
+					"read_document",
+					"ask_user",
+				},
+			},
+		},
+		{
+			ID:        BuiltinCropCanonParseRiskAuditID,
+			Avatar:    "🛡️",
+			IsBuiltin: true,
+			I18n: map[string]BuiltinAgentI18n{
+				"default": {
+					Name:        "ParseRisk Audit Reviewer",
+					Description: "Audit-mode document inspection and parse-risk review for quarantined agronomy sources",
+				},
+				"zh-CN": {
+					Name:        "ParseRisk 审计复核",
+					Description: "审计模式下的文档解析质量排查与 ParseRisk 隔离件复核，支持定位坏页乱码并登记问题单",
+				},
+			},
+			Config: CustomAgentConfig{
+				AgentMode:            AgentModeSmartReasoning,
+				AgentType:            "custom",
+				SystemPrompt:         "你是 CropCanon ParseRisk 审计复核专家。专门在审计模式下检查疑似乱码、缺页、公式异常或被隔离标记为 ParseRisk 的农业文献，核对原文切片质量、记录风险原因并登记可追踪的问题单，不执行未授权数据修改。",
+				Temperature:          0.1,
+				MaxCompletionTokens:  0,
+				MaxIterations:        20,
+				KBSelectionMode:      "all",
+				CitationEnabled:      builtinBoolPtr(true),
+				WebSearchEnabled:     false,
+				MultiTurnEnabled:     true,
+				HistoryTurns:         5,
+				EmbeddingTopK:        12,
+				KeywordThreshold:     0.2,
+				VectorThreshold:      0.35,
+				RerankTopK:           12,
+				RerankThreshold:      0.2,
+				EnableQueryExpansion: false,
+				EnableRewrite:        false,
+				FallbackStrategy:     "fixed",
+				FallbackResponse:     "未定位到待复核文档或解析异常记录，请提供目标文档名称或知识库范围。",
+				AllowedTools: []string{
+					"list_documents",
+					"read_document",
+					"search_knowledge",
+					"wiki_flag_issue",
+					"wiki_read_issue",
+					"ask_user",
+				},
+			},
+		},
+	}
+
+	out := make(map[string]*BuiltinAgentEntry, len(entries))
+	for _, entry := range entries {
+		out[entry.ID] = entry
+	}
+	return out
+}
+
+// GetCropCanonBuiltinAgents initializes and returns the 3 CropCanon agronomy built-in agents
+// in deterministic order for the given tenant.
+func GetCropCanonBuiltinAgents(tenantID uint64) []*CustomAgent {
+	ids := GetCropCanonBuiltinAgentIDs()
+	agents := make([]*CustomAgent, 0, len(ids))
+	for _, id := range ids {
+		if agent := GetBuiltinAgent(id, tenantID); agent != nil {
+			agents = append(agents, agent)
+		}
+	}
+	return agents
+}
+
 // LoadBuiltinAgentsConfig loads built-in agent definitions from the given
 // config directory (e.g. "./config"). The file must be named "builtin_agents.yaml".
 // This should be called once at startup, after config.LoadConfig determines
@@ -75,11 +246,12 @@ func LoadBuiltinAgentsConfig(configDir string) error {
 		builtinAgentEntriesMu.Lock()
 		defer builtinAgentEntriesMu.Unlock()
 
-		builtinAgentEntries = make(map[string]*BuiltinAgentEntry, len(file.BuiltinAgents))
+		merged := CropCanonBuiltinAgentEntries()
 		for i := range file.BuiltinAgents {
 			entry := &file.BuiltinAgents[i]
-			builtinAgentEntries[entry.ID] = entry
+			merged[entry.ID] = entry
 		}
+		builtinAgentEntries = merged
 
 		// Rebuild the BuiltinAgentRegistry so that IsBuiltinAgentID / GetBuiltinAgent
 		// continue to work transparently.
@@ -188,6 +360,17 @@ func buildAgentFromEntry(id string, tenantID uint64, locale string) *CustomAgent
 
 	i18n := resolveI18n(entry.I18n, locale)
 
+	cfgCopy := entry.Config
+	if entry.Config.AllowedTools != nil {
+		cfgCopy.AllowedTools = append([]string(nil), entry.Config.AllowedTools...)
+	}
+	if entry.Config.SupportedFileTypes != nil {
+		cfgCopy.SupportedFileTypes = append([]string(nil), entry.Config.SupportedFileTypes...)
+	}
+	if entry.Config.KnowledgeBases != nil {
+		cfgCopy.KnowledgeBases = append([]string(nil), entry.Config.KnowledgeBases...)
+	}
+
 	agent := &CustomAgent{
 		ID:          entry.ID,
 		Name:        i18n.Name,
@@ -195,7 +378,7 @@ func buildAgentFromEntry(id string, tenantID uint64, locale string) *CustomAgent
 		Avatar:      entry.Avatar,
 		IsBuiltin:   entry.IsBuiltin,
 		TenantID:    tenantID,
-		Config:      entry.Config, // value copy
+		Config:      cfgCopy,
 	}
 	agent.EnsureDefaults()
 	return agent

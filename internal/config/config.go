@@ -18,6 +18,7 @@ import (
 
 // Config 应用程序总配置
 type Config struct {
+	Edition         string                 `yaml:"edition"          json:"edition"`
 	Conversation    *ConversationConfig    `yaml:"conversation"     json:"conversation"`
 	Server          *ServerConfig          `yaml:"server"           json:"server"`
 	KnowledgeBase   *KnowledgeBaseConfig   `yaml:"knowledge_base"   json:"knowledge_base"`
@@ -542,6 +543,12 @@ func ConfigDir() string {
 
 // LoadConfig 从配置文件加载配置
 func LoadConfig() (*Config, error) {
+	for _, envKey := range []string{"CROPCANON_CONFIG_FILE", "WEKNORA_CONFIG_FILE"} {
+		if path := strings.TrimSpace(os.Getenv(envKey)); path != "" {
+			return LoadConfigFile(path)
+		}
+	}
+
 	// 设置配置文件名和路径
 	viper.SetConfigName("config")         // 配置文件名称(不带扩展名)
 	viper.SetConfigType("yaml")           // 配置文件类型
@@ -559,40 +566,54 @@ func LoadConfig() (*Config, error) {
 		return nil, fmt.Errorf("error reading config file: %w", err)
 	}
 
+	return LoadConfigFile(viper.ConfigFileUsed())
+}
+
+// LoadConfigFile loads and validates a specific YAML configuration file
+// (for example config/cropcanon.yaml) using an isolated viper instance so
+// callers and tests never mutate global viper state.
+func LoadConfigFile(configPath string) (*Config, error) {
 	// 替换配置中的环境变量引用
-	configFileContent, err := os.ReadFile(viper.ConfigFileUsed())
+	configFileContent, err := os.ReadFile(configPath)
 	if err != nil {
 		return nil, fmt.Errorf("error reading config file content: %w", err)
 	}
 
-	// 替换${ENV_VAR}格式的环境变量引用
+	// 替换${ENV_VAR}格式的环境变量引用（兼容 ${ENV_VAR:-default} 语法）
 	re := regexp.MustCompile(`\${([^}]+)}`)
 	result := re.ReplaceAllStringFunc(string(configFileContent), func(match string) string {
-		// 提取环境变量名称（去掉${}部分）
-		envVar := match[2 : len(match)-1]
-		// 获取环境变量值，如果不存在则保持原样
+		expr := match[2 : len(match)-1]
+		envVar, defaultVal, hasDefault := strings.Cut(expr, ":-")
 		if value := os.Getenv(envVar); value != "" {
 			return value
+		}
+		if hasDefault {
+			return defaultVal
 		}
 		return match
 	})
 
+	v := viper.New()
+	v.SetConfigType("yaml")
+	v.AutomaticEnv()
+	v.SetEnvKeyReplacer(strings.NewReplacer(".", "_"))
+
 	// 使用处理后的配置内容
-	if err := viper.ReadConfig(strings.NewReader(result)); err != nil {
+	if err := v.ReadConfig(strings.NewReader(result)); err != nil {
 		return nil, fmt.Errorf("error parsing expanded config: %w", err)
 	}
 
 	// 解析配置到结构体
 	var cfg Config
-	if err := viper.Unmarshal(&cfg, func(dc *mapstructure.DecoderConfig) {
+	if err := v.Unmarshal(&cfg, func(dc *mapstructure.DecoderConfig) {
 		dc.TagName = "yaml"
 	}); err != nil {
 		return nil, fmt.Errorf("unable to decode config into struct: %w", err)
 	}
-	fmt.Printf("Using configuration file: %s\n", viper.ConfigFileUsed())
+	fmt.Printf("Using configuration file: %s\n", configPath)
 
 	// 加载提示词模板（从目录或配置文件）
-	configDir := filepath.Dir(viper.ConfigFileUsed())
+	configDir := filepath.Dir(configPath)
 	resolvedConfigDir = configDir
 	promptTemplates, err := loadPromptTemplates(configDir)
 	if err != nil {
@@ -632,6 +653,7 @@ func LoadConfig() (*Config, error) {
 	}
 
 	// Validate configuration values
+	applyEditionEnvOverrides(&cfg)
 	applyOIDCEnvOverrides(&cfg)
 	applyAgentEnvOverrides(&cfg)
 	applyKnowledgeBaseEnvOverrides(&cfg)
@@ -736,10 +758,33 @@ func ValidateConfig(cfg *Config) error {
 		}
 	}
 
+	if edition := strings.TrimSpace(cfg.Edition); edition != "" {
+		switch strings.ToLower(edition) {
+		case "standard", "lite", "cropcanon":
+		default:
+			errs = append(errs, fmt.Sprintf("edition must be \"standard\", \"lite\", or \"cropcanon\", got %q", edition))
+		}
+	}
+
 	if len(errs) > 0 {
 		return fmt.Errorf("config validation errors: %s", strings.Join(errs, "; "))
 	}
 	return nil
+}
+
+func applyEditionEnvOverrides(cfg *Config) {
+	if cfg == nil {
+		return
+	}
+	for _, envKey := range []string{"CROPCANON_EDITION", "WEKNORA_EDITION"} {
+		if value := strings.TrimSpace(os.Getenv(envKey)); value != "" {
+			cfg.Edition = strings.ToLower(value)
+			return
+		}
+	}
+	if cfg.Edition != "" {
+		cfg.Edition = strings.ToLower(strings.TrimSpace(cfg.Edition))
+	}
 }
 
 func applyOIDCEnvOverrides(cfg *Config) {

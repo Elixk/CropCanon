@@ -1,0 +1,232 @@
+# CropCanon isolated Linux amd64 container topology.
+# Uses a dedicated bridge subnet (172.30.0.0/24) and isolated host port range
+# (15051 / 15432 / 16379 / 17474 / 17687 / 18070 / 18071 / 18080 / 18081 / 19000 / 19001)
+# so it never collides with default WeKnora (80/8080/5432/6379/7474/7687/9000/50051)
+# or RAGFlow (80/443/9380/3306/5455/9200) deployments.
+
+name: cropcanon
+
+services:
+  frontend:
+    platform: linux/amd64
+    build:
+      context: ../frontend
+      dockerfile: Dockerfile
+    container_name: cropcanon-frontend
+    ports:
+      - "${CROPCANON_FRONTEND_PORT:-18080}:80"
+    depends_on:
+      app:
+        condition: service_healthy
+    networks:
+      - cropcanon-network
+    restart: unless-stopped
+
+  app:
+    platform: linux/amd64
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile.app
+    container_name: cropcanon-app
+    ports:
+      - "${CROPCANON_APP_PORT:-18081}:8080"
+    volumes:
+      - ../config/cropcanon.yaml:/app/config/cropcanon.yaml:ro
+      - ../config/builtin_agents.yaml:/app/config/builtin_agents.yaml:ro
+      - cropcanon-data-files:/data/files
+    environment:
+      - GIN_MODE=${GIN_MODE:-release}
+      - LOG_LEVEL=${LOG_LEVEL:-info}
+      - TZ=${TZ:-Asia/Shanghai}
+      - CROPCANON_EDITION=cropcanon
+      - WEKNORA_EDITION=cropcanon
+      - CROPCANON_CONFIG_FILE=/app/config/cropcanon.yaml
+      - WEKNORA_CONFIG_FILE=/app/config/cropcanon.yaml
+      - WEKNORA_SANDBOX_DOCKER_ENABLED=false
+      - AUTO_MIGRATE=${AUTO_MIGRATE:-true}
+      - DB_DRIVER=postgres
+      - DB_HOST=postgres
+      - DB_PORT=5432
+      - DB_USER=${CROPCANON_DB_USER:-cropcanon}
+      - DB_PASSWORD=${CROPCANON_DB_PASSWORD:-change_me_db_password}
+      - DB_NAME=${CROPCANON_DB_NAME:-cropcanon}
+      - RETRIEVE_DRIVER=${RETRIEVE_DRIVER:-postgres}
+      - REDIS_ADDR=redis:6379
+      - REDIS_PASSWORD=${CROPCANON_REDIS_PASSWORD:-change_me_redis_password}
+      - REDIS_DB=${CROPCANON_REDIS_DB:-0}
+      - STORAGE_TYPE=${CROPCANON_STORAGE_TYPE:-minio}
+      - MINIO_ENDPOINT=minio:9000
+      - MINIO_ACCESS_KEY_ID=${CROPCANON_MINIO_ROOT_USER:-cropcanonminio}
+      - MINIO_SECRET_ACCESS_KEY=${CROPCANON_MINIO_ROOT_PASSWORD:-change_me_minio_password}
+      - MINIO_BUCKET_NAME=${CROPCANON_MINIO_BUCKET:-cropcanon}
+      - MINIO_USE_SSL=${CROPCANON_MINIO_USE_SSL:-false}
+      - DOCREADER_ADDR=docreader:50051
+      - DOCREADER_TRANSPORT=${DOCREADER_TRANSPORT:-grpc}
+      - NEO4J_ENABLE=${CROPCANON_NEO4J_ENABLE:-true}
+      - NEO4J_URI=bolt://neo4j:7687
+      - NEO4J_USERNAME=${CROPCANON_NEO4J_USER:-neo4j}
+      - NEO4J_PASSWORD=${CROPCANON_NEO4J_PASSWORD:-change_me_neo4j_password}
+      - CROPCANON_OPENCODE_BASE_URL=${CROPCANON_OPENCODE_BASE_URL:-https://opencode.ai/zen/go/v1}
+      - CROPCANON_OPENCODE_API_KEY=${CROPCANON_OPENCODE_API_KEY:-}
+      - CROPCANON_OPENCODE_USER_AGENT=${CROPCANON_OPENCODE_USER_AGENT:-opencode/1.0}
+      - CROPCANON_OPENCODE_SESSION_ID=${CROPCANON_OPENCODE_SESSION_ID:-cropcanon-default}
+      - CROPCANON_LOCAL_EMBEDDING_BASE_URL=${CROPCANON_LOCAL_EMBEDDING_BASE_URL:-http://local-crop-inference:8000/v1}
+      - CROPCANON_LOCAL_RERANK_BASE_URL=${CROPCANON_LOCAL_RERANK_BASE_URL:-http://local-crop-inference:8001/v1}
+      - CROPCANON_LOCAL_INFERENCE_API_KEY=${CROPCANON_LOCAL_INFERENCE_API_KEY:-}
+      - CROPCANON_GROBID_URL=${CROPCANON_GROBID_URL:-http://grobid:8070}
+      - CROPCANON_MINERU_URL=${CROPCANON_MINERU_URL:-http://mineru:8000}
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      minio:
+        condition: service_healthy
+      docreader:
+        condition: service_started
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8080/health"]
+      interval: 15s
+      timeout: 5s
+      retries: 10
+      start_period: 30s
+    networks:
+      - cropcanon-network
+    restart: unless-stopped
+
+  docreader:
+    platform: linux/amd64
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile.docreader
+    container_name: cropcanon-docreader
+    ports:
+      - "${CROPCANON_DOCREADER_PORT:-15051}:50051"
+    volumes:
+      - cropcanon-docreader-tmp:/tmp/docreader
+    environment:
+      - TZ=${TZ:-Asia/Shanghai}
+      - DOCREADER_PORT=50051
+      - CROPCANON_GROBID_URL=${CROPCANON_GROBID_URL:-http://grobid:8070}
+      - CROPCANON_MINERU_URL=${CROPCANON_MINERU_URL:-http://mineru:8000}
+    networks:
+      - cropcanon-network
+    restart: unless-stopped
+
+  postgres:
+    platform: linux/amd64
+    image: paradedb/paradedb:v0.25.11-pg17
+    container_name: cropcanon-postgres
+    ports:
+      - "${CROPCANON_DB_PORT:-15432}:5432"
+    environment:
+      - POSTGRES_USER=${CROPCANON_DB_USER:-cropcanon}
+      - POSTGRES_PASSWORD=${CROPCANON_DB_PASSWORD:-change_me_db_password}
+      - POSTGRES_DB=${CROPCANON_DB_NAME:-cropcanon}
+      - TZ=${TZ:-Asia/Shanghai}
+    volumes:
+      - cropcanon-postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${CROPCANON_DB_USER:-cropcanon} -d ${CROPCANON_DB_NAME:-cropcanon}"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+    networks:
+      - cropcanon-network
+    restart: unless-stopped
+
+  redis:
+    platform: linux/amd64
+    image: redis:7-alpine
+    container_name: cropcanon-redis
+    command: ["redis-server", "--appendonly", "yes", "--requirepass", "${CROPCANON_REDIS_PASSWORD:-change_me_redis_password}"]
+    ports:
+      - "${CROPCANON_REDIS_PORT:-16379}:6379"
+    volumes:
+      - cropcanon-redis-data:/data
+    healthcheck:
+      test: ["CMD-SHELL", "redis-cli -a \"${CROPCANON_REDIS_PASSWORD:-change_me_redis_password}\" ping | grep -q PONG"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+    networks:
+      - cropcanon-network
+    restart: unless-stopped
+
+  minio:
+    platform: linux/amd64
+    image: pgsty/minio:RELEASE.2026-08-04T00-00-00Z
+    container_name: cropcanon-minio
+    command: server /data --console-address ":9001"
+    ports:
+      - "${CROPCANON_MINIO_PORT:-19000}:9000"
+      - "${CROPCANON_MINIO_CONSOLE_PORT:-19001}:9001"
+    environment:
+      - MINIO_ROOT_USER=${CROPCANON_MINIO_ROOT_USER:-cropcanonminio}
+      - MINIO_ROOT_PASSWORD=${CROPCANON_MINIO_ROOT_PASSWORD:-change_me_minio_password}
+    volumes:
+      - cropcanon-minio-data:/data
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:9000/minio/health/live || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 10
+    networks:
+      - cropcanon-network
+    restart: unless-stopped
+
+  neo4j:
+    platform: linux/amd64
+    image: neo4j:5-community
+    container_name: cropcanon-neo4j
+    ports:
+      - "${CROPCANON_NEO4J_HTTP_PORT:-17474}:7474"
+      - "${CROPCANON_NEO4J_BOLT_PORT:-17687}:7687"
+    environment:
+      - NEO4J_AUTH=${CROPCANON_NEO4J_USER:-neo4j}/${CROPCANON_NEO4J_PASSWORD:-change_me_neo4j_password}
+    volumes:
+      - cropcanon-neo4j-data:/data
+    networks:
+      - cropcanon-network
+    restart: unless-stopped
+
+  grobid:
+    platform: linux/amd64
+    image: ${CROPCANON_GROBID_IMAGE:-grobid/grobid:0.8.2-crf}
+    container_name: cropcanon-grobid
+    ports:
+      - "${CROPCANON_GROBID_PORT:-18070}:8070"
+    networks:
+      - cropcanon-network
+    profiles:
+      - grobid
+      - full
+    restart: unless-stopped
+
+  mineru:
+    platform: linux/amd64
+    image: ${CROPCANON_MINERU_IMAGE:-opendatalab/mineru:latest}
+    container_name: cropcanon-mineru
+    ports:
+      - "${CROPCANON_MINERU_PORT:-18071}:8000"
+    networks:
+      - cropcanon-network
+    profiles:
+      - mineru
+      - full
+    restart: unless-stopped
+
+networks:
+  cropcanon-network:
+    driver: bridge
+    ipam:
+      config:
+        - subnet: ${CROPCANON_NETWORK_SUBNET:-172.30.0.0/24}
+
+volumes:
+  cropcanon-postgres-data:
+  cropcanon-redis-data:
+  cropcanon-data-files:
+  cropcanon-docreader-tmp:
+  cropcanon-minio-data:
+  cropcanon-neo4j-data:

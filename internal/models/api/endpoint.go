@@ -61,6 +61,15 @@ type Endpoint struct {
 	// the protocol's own reserved headers.
 	Auth    AuthFunc
 	Headers map[string]string
+	// UserAgent overrides the default "WeKnora" User-Agent when resolved by a
+	// vendor definition (e.g. opencode_go). Static user Headers cannot override
+	// User-Agent directly.
+	UserAgent string
+	// SessionHeader, when non-empty, receives the per-call session identifier
+	// from context (types.SessionIDFromContext), falling back to DefaultSessionID
+	// so multi-turn gateway calls carry a stable session header.
+	SessionHeader    string
+	DefaultSessionID string
 	// Client is the HTTP client; nil uses the shared SSRF-safe client.
 	Client *http.Client
 }
@@ -132,10 +141,24 @@ func (e Endpoint) newPost(ctx context.Context, url string, data []byte, contentT
 	secutils.ApplyCustomHeaders(req, e.Headers)
 	// Identity belongs to this call, not the shared model configuration or
 	// a per-request UUID. Derived contexts retain it across turns and retries.
-	req.Header.Set("User-Agent", "WeKnora")
+	ua := strings.TrimSpace(e.UserAgent)
+	if ua == "" {
+		ua = "WeKnora"
+	}
+	req.Header.Set("User-Agent", ua)
 	req.Header.Del("X-Conversation-ID")
-	if sessionID, ok := types.SessionIDFromContext(ctx); ok {
+	sessionID, hasSession := types.SessionIDFromContext(ctx)
+	if hasSession {
 		req.Header.Set("X-Conversation-ID", sessionID)
+	}
+	if sessionHdr := strings.TrimSpace(e.SessionHeader); sessionHdr != "" {
+		sid := strings.TrimSpace(sessionID)
+		if sid == "" {
+			sid = strings.TrimSpace(e.DefaultSessionID)
+		}
+		if sid != "" {
+			req.Header.Set(sessionHdr, sid)
+		}
 	}
 	return req, nil
 }

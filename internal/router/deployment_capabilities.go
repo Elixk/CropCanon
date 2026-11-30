@@ -7,7 +7,11 @@ import (
 )
 
 func deploymentCapabilitiesFromRouter(params RouterParams) handler.DeploymentCapabilitiesData {
-	return handler.BuildDeploymentCapabilities(handler.Edition, handler.DeploymentFeatureAvailability{
+	var configEdition string
+	if params.Config != nil {
+		configEdition = params.Config.Edition
+	}
+	return handler.BuildDeploymentCapabilities(handler.ResolveEdition(configEdition), handler.DeploymentFeatureAvailability{
 		Organizations: params.OrganizationHandler != nil,
 		Agents:        params.CustomAgentHandler != nil,
 		IM:            params.IMHandler != nil,
