@@ -417,6 +417,8 @@ type wikiIngestService struct {
 	// promptWarmups serializes only the first request for a reusable Wiki page
 	// prefix. Other prefixes and already-warmed cohorts stay parallel.
 	promptWarmups sync.Map
+	// foldCache caches SHA-256 multi-level folded chapters across ingest batches.
+	foldCache *WikiFoldCache
 }
 
 type wikiPromptWarmup struct {
@@ -452,8 +454,33 @@ func NewWikiIngestService(
 		deadLetterRepo: deadLetterRepo,
 		redisClient:    redisClient,
 		spanTracker:    spanTracker,
+		foldCache:      NewWikiFoldCache(),
 	}
 	return svc
+}
+
+func (s *wikiIngestService) getFoldCache() *WikiFoldCache {
+	if s != nil && s.foldCache != nil {
+		return s.foldCache
+	}
+	return DefaultWikiFoldCache()
+}
+
+// foldDocumentForIngest runs SHA-256 cached multi-level chapter folding over
+// rawMarkdown and formats the output within maxRunes.
+func (s *wikiIngestService) foldDocumentForIngest(
+	docID string,
+	rawMarkdown string,
+	maxRunes int,
+) (*WikiDocumentFoldResult, string) {
+	foldRes, err := s.getFoldCache().FoldDocumentWithCache(docID, rawMarkdown, nil)
+	if err != nil || foldRes == nil {
+		if maxRunes > 0 && len([]rune(rawMarkdown)) > maxRunes {
+			return nil, string([]rune(rawMarkdown)[:maxRunes])
+		}
+		return nil, rawMarkdown
+	}
+	return foldRes, FormatFoldedContentWithinBudget(foldRes, rawMarkdown, maxRunes)
 }
 
 // tracker returns a non-nil span tracker so callers don't have to

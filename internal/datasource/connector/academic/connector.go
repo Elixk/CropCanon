@@ -2,14 +2,17 @@
 package academic
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"encoding/xml"
 	"fmt"
 	"io"
 	"net/http"
 	"net/url"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -252,6 +255,8 @@ func (c *Connector) fetchPlatformMetadata(ctx context.Context, cfg Config, platf
 		return c.fetchEuropePMC(ctx, cfg)
 	case PlatformArXiv:
 		return c.fetchArXiv(ctx, cfg)
+	case PlatformJournalRSS:
+		return c.fetchJournalRSS(ctx, cfg)
 	default:
 		return nil, nil
 	}
@@ -544,6 +549,369 @@ func (c *Connector) fetchArXiv(ctx context.Context, cfg Config) ([]AcademicRecor
 		parsed.Results[i].SourcePlatforms = unionStrings(parsed.Results[i].SourcePlatforms, []string{PlatformArXiv})
 	}
 	return parsed.Results, nil
+}
+
+var (
+	rssHTMLTagRe     = regexp.MustCompile(`<[^>]+>`)
+	rssInlineDOIFind = regexp.MustCompile(`(?i)\b(10\.\d{4,9}/[^\s<>"']+)`)
+	rssInlineArXivRe = regexp.MustCompile(`(?i)\barxiv[:/](\d{4}\.\d{4,5})(?:v\d+)?\b`)
+	rssInlinePMIDRe  = regexp.MustCompile(`(?i)\bpmid[:/\s]+(\d{1,10})\b`)
+)
+
+type xmlFeedEnvelope struct {
+	Title   string           `xml:"title"`
+	Channel *xmlRSSChannel   `xml:"channel"`
+	Items   []xmlRSSItem     `xml:"item"`
+	Entries []xmlAtomEntry   `xml:"entry"`
+}
+
+type xmlRSSChannel struct {
+	Title string       `xml:"title"`
+	Items []xmlRSSItem `xml:"item"`
+}
+
+type xmlLinkElement struct {
+	Href string `xml:"href,attr"`
+	Rel  string `xml:"rel,attr"`
+	Type string `xml:"type,attr"`
+	Text string `xml:",chardata"`
+}
+
+type xmlEnclosure struct {
+	URL  string `xml:"url,attr"`
+	Type string `xml:"type,attr"`
+}
+
+type xmlAtomAuthor struct {
+	Name string `xml:"name"`
+	Text string `xml:",chardata"`
+}
+
+type xmlRSSItem struct {
+	Title           string           `xml:"title"`
+	Links           []xmlLinkElement `xml:"link"`
+	GUID            string           `xml:"guid"`
+	Description     string           `xml:"description"`
+	Encoded         string           `xml:"encoded"`
+	PubDate         string           `xml:"pubDate"`
+	DCDate          string           `xml:"date"`
+	Authors         []string         `xml:"author"`
+	Creators        []string         `xml:"creator"`
+	Identifiers     []string         `xml:"identifier"`
+	DOI             string           `xml:"doi"`
+	PublicationName string           `xml:"publicationName"`
+	Categories      []string         `xml:"category"`
+	Enclosures      []xmlEnclosure   `xml:"enclosure"`
+}
+
+type xmlAtomEntry struct {
+	ID          string           `xml:"id"`
+	Title       string           `xml:"title"`
+	Links       []xmlLinkElement `xml:"link"`
+	Summary     string           `xml:"summary"`
+	Content     string           `xml:"content"`
+	Published   string           `xml:"published"`
+	Updated     string           `xml:"updated"`
+	Authors     []xmlAtomAuthor  `xml:"author"`
+	DOI         string           `xml:"doi"`
+	Identifiers []string         `xml:"identifier"`
+}
+
+func validateJournalFeedURL(rawURL string) (string, error) {
+	trimmed := strings.TrimSpace(rawURL)
+	if trimmed == "" {
+		return "", fmt.Errorf("empty journal_rss feed URL")
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil || u.Host == "" {
+		return "", fmt.Errorf("invalid journal_rss feed URL %q", trimmed)
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if scheme != "http" && scheme != "https" {
+		return "", fmt.Errorf("unsupported scheme %q for journal_rss feed URL", u.Scheme)
+	}
+	return trimmed, nil
+}
+
+func (c *Connector) fetchJournalRSS(ctx context.Context, cfg Config) ([]AcademicRecord, error) {
+	var feedURLs []string
+	seenURL := make(map[string]struct{})
+	addFeed := func(raw string) error {
+		if strings.TrimSpace(raw) == "" {
+			return nil
+		}
+		valid, err := validateJournalFeedURL(raw)
+		if err != nil {
+			return err
+		}
+		if _, exists := seenURL[valid]; !exists {
+			seenURL[valid] = struct{}{}
+			feedURLs = append(feedURLs, valid)
+		}
+		return nil
+	}
+	for _, u := range cfg.RSSFeedURLs {
+		if err := addFeed(u); err != nil {
+			return nil, err
+		}
+	}
+	if base := cfg.EndpointBaseURL[PlatformJournalRSS]; base != "" {
+		if err := addFeed(base); err != nil {
+			return nil, err
+		}
+	}
+	if len(feedURLs) == 0 {
+		return nil, nil
+	}
+
+	var out []AcademicRecord
+	for _, feedURL := range feedURLs {
+		body, err := c.doGETWithRetryAfter(ctx, feedURL)
+		if err != nil {
+			return nil, err
+		}
+		recs, err := parseJournalFeedXML(body)
+		if err != nil {
+			return nil, fmt.Errorf("parse journal_rss XML from %s: %w", feedURL, err)
+		}
+		for _, rec := range recs {
+			out = append(out, rec)
+			if cfg.MaxResults > 0 && len(out) >= cfg.MaxResults {
+				return out, nil
+			}
+		}
+	}
+	return out, nil
+}
+
+func parseJournalFeedXML(raw []byte) ([]AcademicRecord, error) {
+	dec := xml.NewDecoder(bytes.NewReader(raw))
+	dec.Strict = false
+	var env xmlFeedEnvelope
+	if err := dec.Decode(&env); err != nil {
+		return nil, err
+	}
+
+	feedVenue := cleanFeedText(env.Title)
+	var rssItems []xmlRSSItem
+	if env.Channel != nil {
+		if chTitle := cleanFeedText(env.Channel.Title); chTitle != "" {
+			feedVenue = chTitle
+		}
+		rssItems = append(rssItems, env.Channel.Items...)
+	}
+	rssItems = append(rssItems, env.Items...)
+
+	var records []AcademicRecord
+	for _, item := range rssItems {
+		title := cleanFeedText(item.Title)
+		if title == "" {
+			continue
+		}
+		abstract := cleanFeedText(item.Description)
+		if abstract == "" {
+			abstract = cleanFeedText(item.Encoded)
+		}
+		venue := cleanFeedText(item.PublicationName)
+		if venue == "" {
+			venue = feedVenue
+		}
+
+		var pageURL, pdfURL string
+		for _, lk := range item.Links {
+			href := strings.TrimSpace(lk.Href)
+			if href == "" {
+				href = strings.TrimSpace(lk.Text)
+			}
+			if href == "" {
+				continue
+			}
+			if strings.EqualFold(strings.TrimSpace(lk.Type), "application/pdf") || strings.HasSuffix(strings.ToLower(href), ".pdf") {
+				if pdfURL == "" {
+					pdfURL = href
+				}
+			} else if pageURL == "" {
+				pageURL = href
+			}
+		}
+		for _, enc := range item.Enclosures {
+			u := strings.TrimSpace(enc.URL)
+			if u != "" && (strings.EqualFold(strings.TrimSpace(enc.Type), "application/pdf") || strings.HasSuffix(strings.ToLower(u), ".pdf")) {
+				if pdfURL == "" {
+					pdfURL = u
+				}
+			}
+		}
+
+		var authors []string
+		for _, a := range append(item.Creators, item.Authors...) {
+			if cleaned := cleanFeedText(a); cleaned != "" {
+				authors = append(authors, cleaned)
+			}
+		}
+
+		candidates := append([]string{item.DOI, item.GUID, pageURL, abstract}, item.Identifiers...)
+		doi, arxivID, pmid := extractFeedIdentifiers(candidates)
+		pubTime, pubYear := parseFeedTimestamp(item.PubDate, item.DCDate)
+
+		isOA := pdfURL != ""
+		accessStatus := AccessStatusNeedsInstitution
+		if isOA {
+			accessStatus = AccessStatusOpenAccess
+		}
+
+		records = append(records, AcademicRecord{
+			Title:           title,
+			Authors:         unionStrings(nil, authors),
+			Year:            pubYear,
+			Venue:           venue,
+			DOI:             doi,
+			ArXivID:         arxivID,
+			PMID:            pmid,
+			Abstract:        abstract,
+			Keywords:        unionStrings(nil, item.Categories),
+			URL:             pageURL,
+			PDFURL:          pdfURL,
+			IsOpenAccess:    isOA,
+			AccessStatus:    accessStatus,
+			SourcePlatforms: []string{PlatformJournalRSS},
+			UpdatedAt:       pubTime,
+		})
+	}
+
+	for _, entry := range env.Entries {
+		title := cleanFeedText(entry.Title)
+		if title == "" {
+			continue
+		}
+		abstract := cleanFeedText(entry.Summary)
+		if abstract == "" {
+			abstract = cleanFeedText(entry.Content)
+		}
+
+		var pageURL, pdfURL string
+		for _, lk := range entry.Links {
+			href := strings.TrimSpace(lk.Href)
+			if href == "" {
+				href = strings.TrimSpace(lk.Text)
+			}
+			if href == "" {
+				continue
+			}
+			if strings.EqualFold(strings.TrimSpace(lk.Type), "application/pdf") || strings.HasSuffix(strings.ToLower(href), ".pdf") {
+				if pdfURL == "" {
+					pdfURL = href
+				}
+			} else if pageURL == "" || strings.EqualFold(strings.TrimSpace(lk.Rel), "alternate") {
+				pageURL = href
+			}
+		}
+
+		var authors []string
+		for _, a := range entry.Authors {
+			name := cleanFeedText(a.Name)
+			if name == "" {
+				name = cleanFeedText(a.Text)
+			}
+			if name != "" {
+				authors = append(authors, name)
+			}
+		}
+
+		candidates := append([]string{entry.DOI, entry.ID, pageURL, abstract}, entry.Identifiers...)
+		doi, arxivID, pmid := extractFeedIdentifiers(candidates)
+		pubTime, pubYear := parseFeedTimestamp(entry.Published, entry.Updated)
+
+		isOA := pdfURL != ""
+		accessStatus := AccessStatusNeedsInstitution
+		if isOA {
+			accessStatus = AccessStatusOpenAccess
+		}
+
+		records = append(records, AcademicRecord{
+			Title:           title,
+			Authors:         unionStrings(nil, authors),
+			Year:            pubYear,
+			Venue:           feedVenue,
+			DOI:             doi,
+			ArXivID:         arxivID,
+			PMID:            pmid,
+			Abstract:        abstract,
+			URL:             pageURL,
+			PDFURL:          pdfURL,
+			IsOpenAccess:    isOA,
+			AccessStatus:    accessStatus,
+			SourcePlatforms: []string{PlatformJournalRSS},
+			UpdatedAt:       pubTime,
+		})
+	}
+
+	return records, nil
+}
+
+func cleanFeedText(s string) string {
+	trimmed := strings.TrimSpace(s)
+	if trimmed == "" {
+		return ""
+	}
+	stripped := rssHTMLTagRe.ReplaceAllString(trimmed, " ")
+	return strings.Join(strings.Fields(stripped), " ")
+}
+
+func extractFeedIdentifiers(candidates []string) (doi, arxivID, pmid string) {
+	for _, raw := range candidates {
+		val := strings.TrimSpace(raw)
+		if val == "" {
+			continue
+		}
+		if doi == "" {
+			if d := NormalizeDOI(val); d != "" {
+				doi = d
+			} else if m := rssInlineDOIFind.FindStringSubmatch(val); len(m) == 2 {
+				doi = NormalizeDOI(m[1])
+			}
+		}
+		if arxivID == "" {
+			if ax := NormalizeArXivID(val); ax != "" {
+				arxivID = ax
+			} else if m := rssInlineArXivRe.FindStringSubmatch(val); len(m) == 2 {
+				arxivID = NormalizeArXivID(m[1])
+			}
+		}
+		if pmid == "" {
+			if strings.HasPrefix(strings.ToLower(val), "pmid:") || strings.Contains(strings.ToLower(val), "ncbi.nlm.nih.gov") {
+				pmid = NormalizePMID(val)
+			} else if m := rssInlinePMIDRe.FindStringSubmatch(val); len(m) == 2 {
+				pmid = NormalizePMID(m[1])
+			}
+		}
+	}
+	return doi, arxivID, pmid
+}
+
+func parseFeedTimestamp(values ...string) (time.Time, int) {
+	layouts := []string{
+		time.RFC1123Z,
+		time.RFC1123,
+		time.RFC3339,
+		time.RFC3339Nano,
+		"2006-01-02T15:04:05Z07:00",
+		"2006-01-02",
+	}
+	for _, raw := range values {
+		s := strings.TrimSpace(raw)
+		if s == "" {
+			continue
+		}
+		for _, layout := range layouts {
+			if t, err := time.Parse(layout, s); err == nil {
+				utc := t.UTC()
+				return utc, utc.Year()
+			}
+		}
+	}
+	now := time.Now().UTC()
+	return now, 0
 }
 
 func (c *Connector) doGETWithRetryAfter(ctx context.Context, targetURL string) ([]byte, error) {

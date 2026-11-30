@@ -210,3 +210,103 @@ func TestWikiWriteRoutesDenyOutOfScopeAPIKeyKB(t *testing.T) {
 		})
 	}
 }
+
+type stubRouterWikiService struct {
+	types.WikiPage
+	pages map[string]*types.WikiPage
+}
+
+func TestWikiPromoteQARoutes_EnforceTenantAndRBACWriteAccess(t *testing.T) {
+	kbLookup := &stubWikiKBLookup{
+		kbs: map[string]*types.KnowledgeBase{
+			"kb-allowed": {
+				ID:               "kb-allowed",
+				TenantID:         1,
+				CreatorID:        "u-creator",
+				Type:             types.KnowledgeBaseTypeWiki,
+				IndexingStrategy: types.IndexingStrategy{WikiEnabled: true},
+			},
+			"kb-other": {
+				ID:               "kb-other",
+				TenantID:         1,
+				CreatorID:        "u-creator",
+				Type:             types.KnowledgeBaseTypeWiki,
+				IndexingStrategy: types.IndexingStrategy{WikiEnabled: true},
+			},
+			"kb-victim": {
+				ID:               "kb-victim",
+				TenantID:         999,
+				CreatorID:        "u-victim",
+				Type:             types.KnowledgeBaseTypeWiki,
+				IndexingStrategy: types.IndexingStrategy{WikiEnabled: true},
+			},
+		},
+	}
+
+	newRoleEngine := func(caller types.Caller) *gin.Engine {
+		gin.SetMode(gin.TestMode)
+		enabled := true
+		cfg := &config.Config{Tenant: &config.TenantConfig{EnableRBAC: &enabled}}
+		kbSvc := &stubRouterKBService{kbs: kbLookup.kbs}
+		wikiHandler := handler.NewWikiPageHandler(nil, kbSvc, nil, nil, nil)
+		guards := &rbacGuards{
+			cfg:           cfg,
+			kbService:     kbLookup,
+			wikiKBCreator: wikiHandler.KBCreatorLookupFromKBPath,
+		}
+		r := gin.New()
+		r.Use(middleware.ErrorHandler())
+		r.Use(func(c *gin.Context) {
+			ctx := types.WithCaller(c.Request.Context(), caller)
+			ctx = context.WithValue(ctx, types.TenantIDContextKey, caller.TenantID)
+			ctx = context.WithValue(ctx, types.UserIDContextKey, caller.UserID)
+			ctx = context.WithValue(ctx, types.TenantRoleContextKey, caller.Role)
+			c.Request = c.Request.WithContext(ctx)
+			c.Set(types.TenantIDContextKey.String(), caller.TenantID)
+			c.Set(types.UserIDContextKey.String(), caller.UserID)
+			c.Set(types.TenantRoleContextKey.String(), caller.Role)
+			c.Next()
+		})
+		RegisterWikiPageRoutes(r.Group("/api/v1"), wikiHandler, guards)
+		return r
+	}
+
+	// (a) Cross-tenant KB rejected on both top-level /wiki/promote-qa and /knowledgebase/:kb_id/wiki/promote-qa.
+	ownerEngine := newRoleEngine(types.Caller{TenantID: 1, UserID: "u-owner", Role: types.TenantRoleOwner})
+	for _, endpoint := range []string{
+		"/api/v1/wiki/promote-qa",
+		"/api/v1/knowledgebase/kb-victim/wiki/promote-qa",
+	} {
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodPost, endpoint, strings.NewReader(`{"knowledge_base_id":"kb-victim","question":"Q","answer":"A [1]","verified":true}`))
+		req.Header.Set("Content-Type", "application/json")
+		ownerEngine.ServeHTTP(rec, req)
+		require.Equal(t, http.StatusForbidden, rec.Code, "endpoint=%s body=%s", endpoint, rec.Body.String())
+	}
+
+	// (b) Viewer role rejected with 403 on both routes even for own tenant's KB.
+	viewerEngine := newRoleEngine(types.Caller{TenantID: 1, UserID: "u-creator", Role: types.TenantRoleViewer})
+	for _, endpoint := range []string{
+		"/api/v1/wiki/promote-qa",
+		"/api/v1/knowledgebase/kb-allowed/wiki/promote-qa",
+	} {
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodPost, endpoint, strings.NewReader(`{"knowledge_base_id":"kb-allowed","question":"Q","answer":"A [1]","verified":true}`))
+		req.Header.Set("Content-Type", "application/json")
+		viewerEngine.ServeHTTP(rec, req)
+		require.Equal(t, http.StatusForbidden, rec.Code, "endpoint=%s body=%s", endpoint, rec.Body.String())
+	}
+
+	// (c) Out-of-scope API key rejected on top-level /api/v1/wiki/promote-qa.
+	scopedKeyEngine := newKBRouteTestEngine(t, 1, kbLookup, &types.TenantAPIKeyScope{
+		KnowledgeBaseIDs: types.StringArray{"kb-allowed"},
+		Capabilities:     types.StringArray{string(types.APIKeyCapabilityIngest)},
+	}, func(r *gin.RouterGroup, guards *rbacGuards) {
+		RegisterWikiPageRoutes(r, &handler.WikiPageHandler{}, guards)
+	})
+	recKey := httptest.NewRecorder()
+	reqKey := httptest.NewRequest(http.MethodPost, "/api/v1/wiki/promote-qa", strings.NewReader(`{"knowledge_base_id":"kb-other","question":"Q","answer":"A"}`))
+	reqKey.Header.Set("Content-Type", "application/json")
+	scopedKeyEngine.ServeHTTP(recKey, reqKey)
+	require.Equal(t, http.StatusForbidden, recKey.Code, "body=%s", recKey.Body.String())
+}

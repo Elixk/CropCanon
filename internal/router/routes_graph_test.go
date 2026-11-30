@@ -1,14 +1,44 @@
 package router
 
 import (
+	"context"
 	"net/http"
+	"net/http/httptest"
+	"strings"
 	"testing"
 
+	apprepo "github.com/Tencent/WeKnora/internal/application/repository"
 	"github.com/Tencent/WeKnora/internal/handler"
+	"github.com/Tencent/WeKnora/internal/middleware"
 	"github.com/Tencent/WeKnora/internal/types"
+	"github.com/Tencent/WeKnora/internal/types/interfaces"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/require"
 )
+
+type stubRouterKBService struct {
+	interfaces.KnowledgeBaseService
+	kbs map[string]*types.KnowledgeBase
+}
+
+func (s *stubRouterKBService) GetKnowledgeBaseByID(_ context.Context, id string) (*types.KnowledgeBase, error) {
+	if kb, ok := s.kbs[id]; ok {
+		return kb, nil
+	}
+	return nil, apprepo.ErrKnowledgeBaseNotFound
+}
+
+type stubRouterGraphRepo struct {
+	calls      int
+	lastKB     string
+	candidates *types.GraphSearchCandidates
+}
+
+func (r *stubRouterGraphRepo) SearchGraph(_ context.Context, ns types.NameSpace, _ string) (*types.GraphSearchCandidates, error) {
+	r.calls++
+	r.lastKB = ns.KnowledgeBase
+	return r.candidates, nil
+}
 
 func TestGraphSearchRouteCapability(t *testing.T) {
 	gin.SetMode(gin.TestMode)
@@ -16,12 +46,116 @@ func TestGraphSearchRouteCapability(t *testing.T) {
 	r := gin.New()
 	RegisterGraphSearchRoutes(r.Group("/api/v1"), &handler.GraphSearchHandler{}, g)
 	g.assertAPIKeyPoliciesMatchRoutes(r)
-	policy := mustLookupAPIKeyPolicy(t, g, http.MethodPost, "/api/v1/knowledge-bases/:id/graph-search")
-	require.True(t, policy.RequireFullAccess)
-	require.True(t, policyHasCapability(policy, types.APIKeyCapabilityRetrieve))
-	require.False(t, policyHasCapability(policy, types.APIKeyCapabilityChat))
-	require.False(t, policyHasCapability(policy, types.APIKeyCapabilityIngest))
-	require.False(t, policyHasCapability(policy, types.APIKeyCapabilityManageKnowledgeBases))
-	require.Len(t, r.Routes(), 1)
-	require.Equal(t, http.MethodPost, r.Routes()[0].Method)
+
+	for _, path := range []string{
+		"/api/v1/knowledge-bases/:id/graph-search",
+		"/api/v1/knowledge-bases/:id/graph-insights",
+		"/api/v1/graph-insights",
+	} {
+		policy := mustLookupAPIKeyPolicy(t, g, http.MethodPost, path)
+		require.True(t, policy.RequireFullAccess, path)
+		require.True(t, policyHasCapability(policy, types.APIKeyCapabilityRetrieve), path)
+		require.False(t, policyHasCapability(policy, types.APIKeyCapabilityChat), path)
+		require.False(t, policyHasCapability(policy, types.APIKeyCapabilityIngest), path)
+		require.False(t, policyHasCapability(policy, types.APIKeyCapabilityManageKnowledgeBases), path)
+	}
+	require.Len(t, r.Routes(), 3)
+	for _, ri := range r.Routes() {
+		require.Equal(t, http.MethodPost, ri.Method)
+	}
+}
+
+func TestGraphInsightsProductionRoutes_TenantAccessAndSnapshotRepo(t *testing.T) {
+	kbs := map[string]*types.KnowledgeBase{
+		"kb-allowed": {
+			ID:            "kb-allowed",
+			TenantID:      1,
+			ExtractConfig: &types.ExtractConfig{Enabled: true},
+			IndexingStrategy: types.IndexingStrategy{
+				GraphEnabled: true,
+			},
+		},
+		"kb-other": {
+			ID:            "kb-other",
+			TenantID:      1,
+			ExtractConfig: &types.ExtractConfig{Enabled: true},
+			IndexingStrategy: types.IndexingStrategy{
+				GraphEnabled: true,
+			},
+		},
+		"kb-victim": {
+			ID:            "kb-victim",
+			TenantID:      999,
+			ExtractConfig: &types.ExtractConfig{Enabled: true},
+			IndexingStrategy: types.IndexingStrategy{
+				GraphEnabled: true,
+			},
+		},
+	}
+
+	graphRepo := &stubRouterGraphRepo{
+		candidates: &types.GraphSearchCandidates{
+			Graph: &types.GraphData{
+				Node: []*types.GraphNode{
+					{ID: "n1", Name: "ROC22", Attributes: []string{"type:Cultivar"}, Chunks: []string{"c1"}},
+					{ID: "n2", Name: "蔗糖分", Attributes: []string{"type:Trait"}, Chunks: []string{"c1"}},
+					{ID: "n3", Name: "UnknownAuthor", Attributes: []string{"type:Person"}, Chunks: []string{"c1"}},
+				},
+				Relation: []*types.GraphRelation{
+					{ID: "r1", SourceID: "n1", TargetID: "n2", Type: "HAS_TRAIT"},
+				},
+			},
+		},
+	}
+
+	kbSvc := &stubRouterKBService{kbs: kbs}
+	kbHandler := handler.NewKnowledgeBaseHandler(nil, kbSvc, nil, nil, nil, nil, nil, nil, nil, nil, nil)
+	graphHandler := handler.NewGraphSearchHandlerWithRepo(kbHandler, nil, graphRepo, nil)
+
+	kbLookup := &stubWikiKBLookup{kbs: kbs}
+	engine := newKBRouteTestEngine(t, 1, kbLookup, nil, func(r *gin.RouterGroup, guards *rbacGuards) {
+		r.Use(middleware.ErrorHandler())
+		RegisterGraphRoutes(r, graphHandler, guards)
+	})
+
+	// 1. Cross-tenant KB on path route -> 403 Forbidden, graphRepo untouched.
+	rec1 := httptest.NewRecorder()
+	req1 := httptest.NewRequest(http.MethodPost, "/api/v1/knowledge-bases/kb-victim/graph-insights", strings.NewReader(`{}`))
+	req1.Header.Set("Content-Type", "application/json")
+	engine.ServeHTTP(rec1, req1)
+	require.Equal(t, http.StatusForbidden, rec1.Code, rec1.Body.String())
+	require.Zero(t, graphRepo.calls)
+
+	// 2. Cross-tenant KB on body route (/api/v1/graph-insights) -> 403 Forbidden, graphRepo untouched.
+	rec2 := httptest.NewRecorder()
+	req2 := httptest.NewRequest(http.MethodPost, "/api/v1/graph-insights", strings.NewReader(`{"knowledge_base_id":"kb-victim"}`))
+	req2.Header.Set("Content-Type", "application/json")
+	engine.ServeHTTP(rec2, req2)
+	require.Equal(t, http.StatusForbidden, rec2.Code, rec2.Body.String())
+	require.Zero(t, graphRepo.calls)
+
+	// 3. Authorized KB without inline nodes/edges -> loads snapshot via graphRepo, drops non-ontology Person, returns 200 OK.
+	rec3 := httptest.NewRecorder()
+	req3 := httptest.NewRequest(http.MethodPost, "/api/v1/knowledge-bases/kb-allowed/graph-insights", strings.NewReader(`{}`))
+	req3.Header.Set("Content-Type", "application/json")
+	engine.ServeHTTP(rec3, req3)
+	require.Equal(t, http.StatusOK, rec3.Code, rec3.Body.String())
+	require.Equal(t, 1, graphRepo.calls)
+	require.Equal(t, "kb-allowed", graphRepo.lastKB)
+	require.Contains(t, rec3.Body.String(), `"dropped_nodes":1`)
+	require.Contains(t, rec3.Body.String(), `"ROC22"`)
+
+	// 4. Scoped API key restricted to kb-allowed cannot query kb-other -> 403 Forbidden.
+	scopedEngine := newKBRouteTestEngine(t, 1, kbLookup, &types.TenantAPIKeyScope{
+		KnowledgeBaseIDs: types.StringArray{"kb-allowed"},
+		Capabilities:     types.StringArray{string(types.APIKeyCapabilityRetrieve)},
+	}, func(r *gin.RouterGroup, guards *rbacGuards) {
+		r.Use(middleware.ErrorHandler())
+		RegisterGraphRoutes(r, graphHandler, guards)
+	})
+	rec4 := httptest.NewRecorder()
+	req4 := httptest.NewRequest(http.MethodPost, "/api/v1/knowledge-bases/kb-other/graph-insights", strings.NewReader(`{}`))
+	req4.Header.Set("Content-Type", "application/json")
+	scopedEngine.ServeHTTP(rec4, req4)
+	require.Equal(t, http.StatusForbidden, rec4.Code, rec4.Body.String())
 }

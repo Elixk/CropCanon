@@ -205,3 +205,92 @@ func TestPatchLinkify_NonDestructiveZeroByteCorruption(t *testing.T) {
 		t.Fatalf("inline code/LaTeX was corrupted:\n%s", patched)
 	}
 }
+
+func TestRebuildLinks_WiresPatchLinkifyWithoutCorruptingBody(t *testing.T) {
+	ctx, _, repo, svc := newRebuildLinksWiki(t)
+	kbID := rebuildLinksTestKBID
+
+	requireErr := func(err error) {
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+	}
+	requireErr(repo.Create(ctx, &types.WikiPage{
+		ID:              "page-roc22",
+		TenantID:        1,
+		KnowledgeBaseID: kbID,
+		Slug:            "entity/roc22",
+		Title:           "新台糖22号",
+		Aliases:         types.StringArray{"ROC22"},
+		PageType:        types.WikiPageTypeEntity,
+		Status:          types.WikiPageStatusPublished,
+		Version:         1,
+		Content:         "高糖主栽甘蔗品种。",
+	}))
+	noteOrig := "田间记录：新台糖22号高产稳产，公式 $$E = \\text{新台糖22号}$$ 保持无损。"
+	requireErr(repo.Create(ctx, &types.WikiPage{
+		ID:              "page-note",
+		TenantID:        1,
+		KnowledgeBaseID: kbID,
+		Slug:            "concept/field-note",
+		Title:           "田间栽培记录",
+		PageType:        types.WikiPageTypeConcept,
+		Status:          types.WikiPageStatusPublished,
+		Version:         1,
+		Content:         noteOrig,
+	}))
+
+	requireErr(svc.RebuildLinks(ctx, kbID))
+
+	updatedNote, err := repo.GetBySlug(ctx, kbID, "concept/field-note")
+	requireErr(err)
+	if !strings.Contains(updatedNote.Content, "[[entity/roc22|新台糖22号]]") {
+		t.Fatalf("expected RebuildLinks to inject [[entity/roc22|新台糖22号]], got: %q", updatedNote.Content)
+	}
+	if !strings.Contains(updatedNote.Content, "$$E = \\text{新台糖22号}$$") {
+		t.Fatalf("expected RebuildLinks to preserve LaTeX span untouched, got: %q", updatedNote.Content)
+	}
+	if updatedNote.Version != 1 {
+		t.Fatalf("expected RebuildLinks not to bump user revision version, got %d", updatedNote.Version)
+	}
+
+	rocPage, err := repo.GetBySlug(ctx, kbID, "entity/roc22")
+	requireErr(err)
+	foundBacklink := false
+	for _, inSlug := range rocPage.InLinks {
+		if inSlug == "concept/field-note" {
+			foundBacklink = true
+		}
+	}
+	if !foundBacklink {
+		t.Fatalf("expected entity/roc22 InLinks to include concept/field-note, got: %v", rocPage.InLinks)
+	}
+}
+
+func TestWikiIngest_FoldDocumentForIngestUsesSHA256CacheAndCompressesLongDocs(t *testing.T) {
+	svc := &wikiIngestService{foldCache: NewWikiFoldCache()}
+	doc := "# 第一章 品种选育\n\n新台糖22号具有优良宿根性与高蔗糖分表现。\n\n# 第二章 水肥管理\n\n滴灌分次施氮可显著降低氮素淋失并提高单产。"
+
+	res1, out1 := svc.foldDocumentForIngest("kn-fold-1", doc, 4096)
+	if res1 == nil || res1.CacheHit {
+		t.Fatalf("expected initial fold to be cache miss, got %+v", res1)
+	}
+	if out1 != doc {
+		t.Fatalf("expected within-budget document preserved verbatim")
+	}
+
+	res2, _ := svc.foldDocumentForIngest("kn-fold-1", doc, 4096)
+	if res2 == nil || !res2.CacheHit || res2.ContentSHA256 != res1.ContentSHA256 {
+		t.Fatalf("expected second fold on identical SHA-256 to hit cache, got %+v", res2)
+	}
+
+	longDoc := "# 第一章 品种选育\n\n" + strings.Repeat("新台糖22号在旱坡地表现稳产高糖。", 40) +
+		"\n\n# 第二章 病害防控\n\n" + strings.Repeat("甘蔗黑穗病菌需采用健康种苗结合温汤浸种防控。", 40)
+	_, compressed := svc.foldDocumentForIngest("kn-fold-long", longDoc, 300)
+	if len([]rune(compressed)) > 300 {
+		t.Fatalf("expected compressed output <= 300 runes, got %d", len([]rune(compressed)))
+	}
+	if !strings.Contains(compressed, "第一章") || !strings.Contains(compressed, "第二章") {
+		t.Fatalf("expected multi-level folding to preserve both chapter headings within budget, got:\n%s", compressed)
+	}
+}

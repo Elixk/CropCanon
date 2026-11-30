@@ -295,3 +295,140 @@ func TestAcademicConnector_OpenAlexCrossRefDedupFakePDFAndCursor(t *testing.T) {
 		t.Fatalf("expected canonical ExternalID arxiv:2405.12345, got %s", collector.items[0].ExternalID)
 	}
 }
+
+func TestAcademicConnector_JournalRSSRetryAfterAndCascadingDedup(t *testing.T) {
+	var rssCalls int32
+	mux := http.NewServeMux()
+	var srvURL string
+
+	mux.HandleFunc("/journal-rss.xml", func(w http.ResponseWriter, r *http.Request) {
+		if atomic.AddInt32(&rssCalls, 1) == 1 {
+			w.Header().Set("Retry-After", "1")
+			w.WriteHeader(http.StatusTooManyRequests)
+			_, _ = w.Write([]byte("rate limited"))
+			return
+		}
+		w.Header().Set("Content-Type", "application/rss+xml; charset=utf-8")
+		_, _ = w.Write([]byte(`<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0" xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:prism="http://prismstandard.org/namespaces/basic/2.0/">
+  <channel>
+    <title>Field Crops Research</title>
+    <item>
+      <title>Sucrose accumulation in sugarcane cultivar ROC22 under drip fertigation</title>
+      <link>https://doi.org/10.1016/j.fcr.2025.109888</link>
+      <prism:doi>10.1016/j.fcr.2025.109888</prism:doi>
+      <dc:creator>Lin Chen</dc:creator>
+      <dc:creator>Mei Zhou</dc:creator>
+      <pubDate>Mon, 10 Feb 2025 08:00:00 GMT</pubDate>
+      <description><![CDATA[<p>Drip fertigation significantly increases sucrose yield in ROC22.</p>]]></description>
+    </item>
+    <item>
+      <title>Smut resistance locus mapping in Saccharum hybrids</title>
+      <link>https://pubmed.ncbi.nlm.nih.gov/39123456/</link>
+      <dc:identifier>PMID:39123456</dc:identifier>
+      <pubDate>Tue, 11 Feb 2025 08:00:00 GMT</pubDate>
+      <description>Identified resistance markers against Sporisorium scitamineum.</description>
+    </item>
+  </channel>
+</rss>`))
+	})
+
+	mux.HandleFunc("/journal-atom.xml", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/atom+xml; charset=utf-8")
+		_, _ = w.Write([]byte(`<?xml version="1.0" encoding="UTF-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom">
+  <title>CropCanon Preprint &amp; Agronomy Feed</title>
+  <entry>
+    <id>https://doi.org/10.1016/J.FCR.2025.109888</id>
+    <title>Sucrose accumulation in sugarcane cultivar ROC22 under drip fertigation</title>
+    <updated>2025-02-12T10:00:00Z</updated>
+    <author><name>Lin Chen</name></author>
+    <summary>Duplicate DOI entry across Atom feed to verify cascading deduplication.</summary>
+    <link rel="alternate" href="https://example.org/articles/109888"/>
+  </entry>
+  <entry>
+    <id>http://arxiv.org/abs/2502.09999v1</id>
+    <title>Multi-hop ontology retrieval for sugarcane breeding</title>
+    <published>2025-02-13T09:30:00Z</published>
+    <author><name>Hao Wu</name></author>
+    <summary>Evaluates HippoRAG-2 Personalized PageRank over agronomic graphs.</summary>
+    <link rel="alternate" href="https://arxiv.org/abs/2502.09999"/>
+  </entry>
+</feed>`))
+	})
+
+	mux.HandleFunc("/openalex", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"results": []map[string]any{
+				{
+					"id":               "https://openalex.org/W2025888",
+					"title":            "Sucrose accumulation in sugarcane cultivar ROC22 under drip fertigation",
+					"publication_year": 2025,
+					"doi":              "https://doi.org/10.1016/j.fcr.2025.109888",
+					"open_access":      map[string]any{"is_oa": false},
+				},
+			},
+		})
+	})
+
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+	srvURL = srv.URL
+
+	var slept []time.Duration
+	conn := NewConnector()
+	conn.httpClient = srv.Client()
+	conn.sleepFn = func(_ context.Context, d time.Duration) error {
+		slept = append(slept, d)
+		return nil
+	}
+
+	dsCfg := &types.DataSourceConfig{
+		Type: ConnectorTypeAcademic,
+		Settings: map[string]any{
+			"platforms": []string{PlatformJournalRSS, PlatformOpenAlex},
+			"rss_feed_urls": []string{
+				srvURL + "/journal-rss.xml",
+				srvURL + "/journal-atom.xml",
+			},
+			"endpoint_base_url": map[string]string{
+				PlatformOpenAlex: srvURL + "/openalex",
+			},
+		},
+	}
+
+	if err := conn.Validate(context.Background(), dsCfg); err != nil {
+		t.Fatalf("Validate journal_rss config failed: %v", err)
+	}
+
+	items, err := conn.FetchAll(context.Background(), dsCfg, nil)
+	if err != nil {
+		t.Fatalf("FetchAll with journal_rss failed: %v", err)
+	}
+	if len(slept) == 0 || slept[0] != 1*time.Second {
+		t.Fatalf("expected Retry-After=1s backoff on journal_rss 429, got %v", slept)
+	}
+	if len(items) != 3 {
+		t.Fatalf("expected 3 deduplicated items (1 DOI merged across RSS+Atom+OpenAlex, 1 PMID, 1 arXiv), got %d: %+v", len(items), items)
+	}
+
+	byID := make(map[string]types.FetchedItem, len(items))
+	for _, it := range items {
+		byID[it.ExternalID] = it
+	}
+	doiItem, ok := byID["doi:10.1016/j.fcr.2025.109888"]
+	if !ok {
+		t.Fatalf("missing canonical DOI item doi:10.1016/j.fcr.2025.109888 in %+v", byID)
+	}
+	if !strings.Contains(doiItem.Metadata["source_platforms"], PlatformJournalRSS) ||
+		!strings.Contains(doiItem.Metadata["source_platforms"], PlatformOpenAlex) {
+		t.Fatalf("expected merged source_platforms to contain journal_rss and openalex, got %s", doiItem.Metadata["source_platforms"])
+	}
+	if _, ok := byID["pmid:39123456"]; !ok {
+		t.Fatalf("missing canonical PMID item pmid:39123456 in %+v", byID)
+	}
+	if _, ok := byID["arxiv:2502.09999"]; !ok {
+		t.Fatalf("missing canonical arXiv item arxiv:2502.09999 in %+v", byID)
+	}
+}

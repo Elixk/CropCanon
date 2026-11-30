@@ -1233,6 +1233,19 @@ func (b *graphBuilder) QueryPassagePPR(query string, topK int) graphinsights.PPR
 	return b.pprIndex.QueryPPR(query, topK)
 }
 
+// isKnownNonAgronomicTag identifies common general-domain NER labels when
+// emitted as bare attributes without a "type:" prefix so they are rejected
+// rather than misclassified via surrounding agronomic description keywords.
+func isKnownNonAgronomicTag(raw string) bool {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "person", "author", "researcher", "organization", "company", "institution",
+		"university", "journal", "publisher", "email", "funding", "grant", "website":
+		return true
+	default:
+		return false
+	}
+}
+
 // SanitizeAgronomicGraphData validates and filters a GraphData payload against
 // CropCanon's 7-node, 6-edge directed agronomic ontology before writing to Neo4j.
 func SanitizeAgronomicGraphData(data *types.GraphData) *types.GraphData {
@@ -1253,6 +1266,14 @@ func SanitizeAgronomicGraphData(data *types.GraphData) *types.GraphData {
 			trimmed := strings.TrimSpace(attr)
 			if strings.HasPrefix(strings.ToLower(trimmed), "type:") {
 				explicitType = strings.TrimSpace(trimmed[len("type:"):])
+			} else if explicitType == "" {
+				if nt, ok := graphinsights.NormalizeNodeType(trimmed); ok {
+					explicitType = string(nt)
+				} else if isKnownNonAgronomicTag(trimmed) {
+					explicitType = trimmed
+				} else {
+					descParts = append(descParts, trimmed)
+				}
 			} else {
 				descParts = append(descParts, trimmed)
 			}

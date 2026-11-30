@@ -707,3 +707,53 @@ func cloneFoldResult(in *WikiDocumentFoldResult) *WikiDocumentFoldResult {
 	}
 	return &out
 }
+
+// FormatFoldedContentWithinBudget returns rawMarkdown verbatim when it fits
+// within maxRunes, and progressively compresses long documents via the
+// multi-level folded chapter hierarchy (Level 0 takeaway + Level 1 paragraph
+// gists) so every chapter remains represented within budget.
+func FormatFoldedContentWithinBudget(res *WikiDocumentFoldResult, rawMarkdown string, maxRunes int) string {
+	if maxRunes <= 0 || len([]rune(rawMarkdown)) <= maxRunes {
+		return rawMarkdown
+	}
+	if res == nil || len(res.Sections) == 0 {
+		return string([]rune(rawMarkdown)[:maxRunes])
+	}
+
+	// Tier 1: Heading + Level0Takeaway + Level1Gist per paragraph unit.
+	var tier1 strings.Builder
+	for i, sec := range res.Sections {
+		if i > 0 {
+			tier1.WriteString("\n\n")
+		}
+		hashes := strings.Repeat("#", max(1, min(4, sec.Depth)))
+		fmt.Fprintf(&tier1, "%s %s\n", hashes, sec.Heading)
+		if sec.Level0Takeaway != "" {
+			fmt.Fprintf(&tier1, "- %s\n", sec.Level0Takeaway)
+		}
+		for _, u := range sec.Units {
+			if u.Level1Gist != "" && u.Level1Gist != sec.Level0Takeaway {
+				fmt.Fprintf(&tier1, "  - %s\n", u.Level1Gist)
+			}
+		}
+	}
+	t1Str := tier1.String()
+	if len([]rune(t1Str)) <= maxRunes {
+		return t1Str
+	}
+
+	// Tier 2: Heading + Level0Takeaway only.
+	var tier2 strings.Builder
+	for i, sec := range res.Sections {
+		if i > 0 {
+			tier2.WriteByte('\n')
+		}
+		hashes := strings.Repeat("#", max(1, min(4, sec.Depth)))
+		fmt.Fprintf(&tier2, "%s %s: %s", hashes, sec.Heading, sec.Level0Takeaway)
+	}
+	t2Runes := []rune(tier2.String())
+	if len(t2Runes) <= maxRunes {
+		return string(t2Runes)
+	}
+	return string(t2Runes[:maxRunes])
+}

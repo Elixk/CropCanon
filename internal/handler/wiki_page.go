@@ -8,10 +8,12 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/Tencent/WeKnora/internal/application/access"
 	"github.com/Tencent/WeKnora/internal/application/repository"
 	"github.com/Tencent/WeKnora/internal/application/service"
 	"github.com/Tencent/WeKnora/internal/errors"
 	"github.com/Tencent/WeKnora/internal/logger"
+	"github.com/Tencent/WeKnora/internal/middleware"
 	"github.com/Tencent/WeKnora/internal/searchutil"
 	"github.com/Tencent/WeKnora/internal/types"
 	"github.com/Tencent/WeKnora/internal/types/interfaces"
@@ -1330,35 +1332,113 @@ func (h *WikiPageHandler) PromoteQA(c *gin.Context) {
 		return
 	}
 
-	if kbIDParam := strings.TrimSpace(secutils.SanitizeForLog(c.Param("kb_id"))); kbIDParam != "" && req.KnowledgeBaseID == "" {
+	kbIDParam := strings.TrimSpace(secutils.SanitizeForLog(c.Param("kb_id")))
+	req.KnowledgeBaseID = strings.TrimSpace(req.KnowledgeBaseID)
+	if kbIDParam != "" && req.KnowledgeBaseID != "" && req.KnowledgeBaseID != kbIDParam {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "knowledge_base_id does not match path kb_id"})
+		return
+	}
+	if kbIDParam != "" && req.KnowledgeBaseID == "" {
 		req.KnowledgeBaseID = kbIDParam
 	}
-	req.KnowledgeBaseID = strings.TrimSpace(req.KnowledgeBaseID)
 	if req.KnowledgeBaseID == "" {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "knowledge_base_id is required"})
 		return
 	}
 
 	ctx := c.Request.Context()
-	tenantID := c.GetUint64(types.TenantIDContextKey.String())
+	kbReq := middleware.KBAccessRequest(c)
+	caller := kbReq.Caller
+	if roleVal, exists := c.Get(types.TenantRoleContextKey.String()); exists {
+		if r, ok := roleVal.(types.TenantRole); ok && r != "" {
+			caller.Role = r
+		} else if rs, ok := roleVal.(string); ok && rs != "" {
+			caller.Role = types.TenantRole(rs)
+		}
+	}
+	if caller.TenantID == 0 {
+		c.JSON(http.StatusUnauthorized, gin.H{"error": "Unauthorized"})
+		return
+	}
 
-	if h.kbService != nil {
-		kb, err := h.kbService.GetKnowledgeBaseByID(ctx, req.KnowledgeBaseID)
-		if err != nil || kb == nil {
-			c.JSON(http.StatusNotFound, gin.H{"error": "Knowledge base not found"})
+	scope, isAPIKey := types.TenantAPIKeyScopeFromContext(ctx)
+	if isAPIKey {
+		if !scope.FullAccess && !scope.HasCapability(types.APIKeyCapabilityIngest) {
+			c.JSON(http.StatusForbidden, gin.H{"error": "The API key requires ingest capability"})
 			return
+		}
+		if err := requireTenantAPIKeyKnowledgeBase(ctx, req.KnowledgeBaseID); err != nil {
+			c.JSON(http.StatusForbidden, gin.H{"error": err.Error()})
+			return
+		}
+	} else if caller.Role == types.TenantRoleViewer || caller.Role == "" {
+		c.JSON(http.StatusForbidden, gin.H{"error": "Forbidden: insufficient workspace role to write Wiki"})
+		return
+	}
+
+	var effectiveTenantID uint64
+	if grant, ok := resolvedKBAccess(c, req.KnowledgeBaseID, types.OrgRoleEditor); ok {
+		kb := grant.KnowledgeBase
+		if !kb.IsWikiEnabled() {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "Wiki feature is not enabled for this knowledge base"})
+			return
+		}
+		if !isAPIKey && kb.TenantID == caller.TenantID {
+			if _, ownErr := access.CheckOwnershipOrRole(access.OwnershipRequest{
+				UserID:  caller.UserID,
+				Role:    caller.Role,
+				Enforce: true,
+			}, types.TenantRoleAdmin, func() (string, error) {
+				return kb.CreatorID, nil
+			}); ownErr != nil {
+				c.JSON(http.StatusForbidden, gin.H{"error": "Forbidden: must own the knowledge base or have Admin+ role"})
+				return
+			}
+		}
+		effectiveTenantID = grant.EffectiveTenantID
+		ctx = grant.WithGrant(ctx)
+	} else {
+		if h.kbService == nil {
+			c.JSON(http.StatusForbidden, gin.H{"error": "Knowledge base access verification unavailable"})
+			return
+		}
+		grant, err := resolveHandlerKBAccessFor(c, req.KnowledgeBaseID, h.kbService, nil, nil, types.OrgRoleEditor)
+		if err != nil {
+			status := http.StatusForbidden
+			var appErr *errors.AppError
+			if stderrors.As(err, &appErr) && appErr.HTTPCode != 0 {
+				status = appErr.HTTPCode
+			}
+			c.JSON(status, gin.H{"error": err.Error()})
+			return
+		}
+		kb := grant.KnowledgeBase
+		if kb.TenantID != caller.TenantID && !access.HasKBGrant(grant.WithGrant(ctx), kb.ID, kb.TenantID, types.OrgRoleEditor) {
+			c.JSON(http.StatusForbidden, gin.H{"error": "Permission denied to access this knowledge base"})
+			return
+		}
+		if !isAPIKey && kb.TenantID == caller.TenantID {
+			if _, ownErr := access.CheckOwnershipOrRole(access.OwnershipRequest{
+				UserID:  caller.UserID,
+				Role:    caller.Role,
+				Enforce: true,
+			}, types.TenantRoleAdmin, func() (string, error) {
+				return kb.CreatorID, nil
+			}); ownErr != nil {
+				c.JSON(http.StatusForbidden, gin.H{"error": "Forbidden: must own the knowledge base or have Admin+ role"})
+				return
+			}
 		}
 		if !kb.IsWikiEnabled() {
 			c.JSON(http.StatusBadRequest, gin.H{"error": "Wiki feature is not enabled for this knowledge base"})
 			return
 		}
-		if tenantID == 0 {
-			tenantID = kb.TenantID
-		}
+		effectiveTenantID = grant.EffectiveTenantID
+		ctx = grant.WithGrant(ctx)
 	}
 
 	ctx = types.WithWikiEditSource(ctx, types.WikiEditSourceUser)
-	resp, err := service.PromoteQAToWikiPage(ctx, h.wikiService, tenantID, &req)
+	resp, err := service.PromoteQAToWikiPage(ctx, h.wikiService, effectiveTenantID, &req)
 	if err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return

@@ -1,11 +1,17 @@
 package router
 
 import (
+	"bytes"
+	"encoding/json"
+	"errors"
+	"io"
 	"net/http"
 	"path"
 	"strings"
 
+	apprepo "github.com/Tencent/WeKnora/internal/application/repository"
 	"github.com/Tencent/WeKnora/internal/config"
+	apperrors "github.com/Tencent/WeKnora/internal/errors"
 	"github.com/Tencent/WeKnora/internal/handler"
 	"github.com/Tencent/WeKnora/internal/middleware"
 	"github.com/Tencent/WeKnora/internal/types"
@@ -633,4 +639,86 @@ func (g *rbacGuards) KBAccessWriteFromChunkIDParam(param string) gin.HandlerFunc
 		g.agentShareService,
 		g.cfg,
 	)
+}
+
+func peekKBIDFromJSONBody(c *gin.Context, field string) (string, error) {
+	if c.Request == nil || c.Request.Body == nil {
+		return "", apperrors.NewBadRequestError(field + " is required")
+	}
+	raw, err := io.ReadAll(io.LimitReader(c.Request.Body, (2<<20)+1))
+	if err != nil {
+		return "", apperrors.NewBadRequestError("invalid request body")
+	}
+	if len(raw) > 2<<20 {
+		return "", apperrors.NewBadRequestError("request body too large")
+	}
+	c.Request.Body = io.NopCloser(bytes.NewReader(raw))
+	if len(bytes.TrimSpace(raw)) == 0 {
+		return "", apperrors.NewBadRequestError(field + " is required")
+	}
+	var payload map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &payload); err != nil {
+		return "", apperrors.NewBadRequestError("invalid JSON body")
+	}
+	rawVal, ok := payload[field]
+	if !ok {
+		return "", apperrors.NewBadRequestError(field + " is required")
+	}
+	var kbID string
+	if err := json.Unmarshal(rawVal, &kbID); err != nil {
+		return "", apperrors.NewBadRequestError(field + " must be a string")
+	}
+	kbID = strings.TrimSpace(kbID)
+	if kbID == "" {
+		return "", apperrors.NewBadRequestError(field + " is required")
+	}
+	return kbID, nil
+}
+
+// KBAccessWriteFromBody gates a body-addressed mutating route (e.g. POST /wiki/promote-qa)
+// on the caller having at least Editor-level write access to the target KB.
+func (g *rbacGuards) KBAccessWriteFromBody(field string) gin.HandlerFunc {
+	return middleware.RequireKBAccess(
+		func(c *gin.Context) (string, error) {
+			return peekKBIDFromJSONBody(c, field)
+		},
+		types.OrgRoleEditor,
+		g.kbService,
+		g.kbShareService,
+		g.agentShareService,
+		g.cfg,
+	)
+}
+
+// OwnedWikiKBFromBodyOrAdmin enforces the "KB creator OR Admin+" ownership matrix
+// on body-addressed wiki write routes (POST /wiki/promote-qa).
+func (g *rbacGuards) OwnedWikiKBFromBodyOrAdmin(field string) gin.HandlerFunc {
+	lookup := func(c *gin.Context) (string, error) {
+		kbID, err := peekKBIDFromJSONBody(c, field)
+		if err != nil {
+			return "", middleware.ErrResourceNotFound
+		}
+		if g.kbService == nil {
+			if g.wikiKBCreator != nil {
+				return g.wikiKBCreator(c)
+			}
+			return "", middleware.ErrResourceNotFound
+		}
+		kb, lookupErr := g.kbService.GetKnowledgeBaseByID(c.Request.Context(), kbID)
+		if lookupErr != nil {
+			if errors.Is(lookupErr, apprepo.ErrKnowledgeBaseNotFound) {
+				return "", middleware.ErrResourceNotFound
+			}
+			return "", lookupErr
+		}
+		if kb == nil {
+			return "", middleware.ErrResourceNotFound
+		}
+		callerTenantID := middleware.KBAccessRequest(c).Caller.TenantID
+		if kb.TenantID != callerTenantID {
+			return "", middleware.ErrResourceNotFound
+		}
+		return kb.CreatorID, nil
+	}
+	return middleware.RequireOwnershipOrRole(types.TenantRoleAdmin, lookup, g.cfg)
 }

@@ -1100,17 +1100,35 @@ func (s *wikiPageService) GetStats(ctx context.Context, kbID string) (*types.Wik
 	}, nil
 }
 
-// RebuildLinks re-parses all pages and rebuilds bidirectional link references
+// RebuildLinks re-parses all pages, injects missing non-destructive wikilinks
+// via PatchLinkify, and rebuilds bidirectional link references.
 func (s *wikiPageService) RebuildLinks(ctx context.Context, kbID string) error {
 	pages, err := s.repo.ListAll(ctx, kbID)
 	if err != nil {
 		return err
 	}
 
-	// Build slug-to-page map
+	// Build slug-to-page map and non-destructive PatchLinkify specs
 	pageMap := make(map[string]*types.WikiPage)
 	for _, p := range pages {
 		pageMap[p.Slug] = p
+	}
+	patchSpecs := collectPatchLinkSpecs(pages)
+	contentPatched := make(map[string]bool)
+	for _, p := range pages {
+		if p.PageType == types.WikiPageTypeIndex {
+			continue
+		}
+		patched, edits := PatchLinkify(p.Content, patchSpecs, p.Slug)
+		if len(edits) == 0 {
+			continue
+		}
+		if err := VerifyPatchLinkifyZeroByteCorruption(p.Content, patched, edits); err != nil {
+			logger.Warnf(ctx, "wiki: skipped PatchLinkify on %s due to byte-integrity check: %v", p.Slug, err)
+			continue
+		}
+		p.Content = patched
+		contentPatched[p.Slug] = true
 	}
 
 	// Clear all inbound links first
@@ -1136,6 +1154,13 @@ func (s *wikiPageService) RebuildLinks(ctx context.Context, kbID string) error {
 	var failures []error
 	for _, p := range pages {
 		p.UpdatedAt = time.Now()
+		if contentPatched[p.Slug] {
+			if err := s.repo.UpdateAutoLinkedContent(ctx, p); err != nil {
+				logger.Warnf(ctx, "wiki: failed to update auto-linked content for page %s: %v", p.Slug, err)
+				failures = append(failures, fmt.Errorf("%s: %w", p.Slug, err))
+				continue
+			}
+		}
 		if err := s.repo.UpdateMeta(ctx, p); err != nil {
 			logger.Warnf(ctx, "wiki: failed to update links for page %s: %v", p.Slug, err)
 			failures = append(failures, fmt.Errorf("%s: %w", p.Slug, err))

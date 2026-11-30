@@ -51,15 +51,46 @@ func (m *promoteQAMockWikiService) FindOrCreateFolderPath(_ context.Context, _ s
 
 type promoteQAMockKBService struct {
 	interfaces.KnowledgeBaseService
+	kbs map[string]*types.KnowledgeBase
 }
 
-func (promoteQAMockKBService) GetKnowledgeBaseByID(_ context.Context, id string) (*types.KnowledgeBase, error) {
+func (m promoteQAMockKBService) GetKnowledgeBaseByID(_ context.Context, id string) (*types.KnowledgeBase, error) {
+	if m.kbs != nil {
+		if kb, ok := m.kbs[id]; ok {
+			return kb, nil
+		}
+	}
 	return &types.KnowledgeBase{
 		ID:               id,
 		TenantID:         1,
+		CreatorID:        "u-owner",
 		Type:             types.KnowledgeBaseTypeWiki,
 		IndexingStrategy: types.IndexingStrategy{WikiEnabled: true},
 	}, nil
+}
+
+func newPromoteQATestRouter(h *WikiPageHandler, caller types.Caller) *gin.Engine {
+	r := gin.New()
+	r.Use(func(c *gin.Context) {
+		ctx := types.WithCaller(c.Request.Context(), caller)
+		if caller.TenantID != 0 {
+			ctx = context.WithValue(ctx, types.TenantIDContextKey, caller.TenantID)
+			c.Set(types.TenantIDContextKey.String(), caller.TenantID)
+		}
+		if caller.UserID != "" {
+			ctx = context.WithValue(ctx, types.UserIDContextKey, caller.UserID)
+			c.Set(types.UserIDContextKey.String(), caller.UserID)
+		}
+		if caller.Role != "" {
+			ctx = context.WithValue(ctx, types.TenantRoleContextKey, caller.Role)
+			c.Set(types.TenantRoleContextKey.String(), caller.Role)
+		}
+		c.Request = c.Request.WithContext(ctx)
+		c.Next()
+	})
+	r.POST("/api/v1/wiki/promote-qa", h.PromoteQA)
+	r.POST("/api/v1/knowledgebase/:kb_id/wiki/promote-qa", h.PromoteQA)
+	return r
 }
 
 func TestPromoteQA_EndpointRenumbersCitationsAndCreatesTopicWikiPage(t *testing.T) {
@@ -67,9 +98,11 @@ func TestPromoteQA_EndpointRenumbersCitationsAndCreatesTopicWikiPage(t *testing.
 	wikiSvc := &promoteQAMockWikiService{pages: make(map[string]*types.WikiPage)}
 	h := NewWikiPageHandler(wikiSvc, promoteQAMockKBService{}, nil, nil, nil)
 
-	r := gin.New()
-	r.POST("/api/v1/wiki/promote-qa", h.PromoteQA)
-	r.POST("/api/v1/knowledgebase/:kb_id/wiki/promote-qa", h.PromoteQA)
+	r := newPromoteQATestRouter(h, types.Caller{
+		TenantID: 1,
+		UserID:   "u-owner",
+		Role:     types.TenantRoleOwner,
+	})
 
 	reqBody := service.WikiPromoteQARequest{
 		KnowledgeBaseID:    "kb-sugarcane-wiki",
@@ -149,5 +182,126 @@ func TestPromoteQA_EndpointRenumbersCitationsAndCreatesTopicWikiPage(t *testing.
 	r.ServeHTTP(w2, req2)
 	if w2.Code != http.StatusBadRequest {
 		t.Fatalf("expected HTTP 400 when promoting abstained QA, got %d: %s", w2.Code, w2.Body.String())
+	}
+}
+
+func TestPromoteQA_EnforcesTenantIsolationAndRBACWriteAccess(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	wikiSvc := &promoteQAMockWikiService{pages: make(map[string]*types.WikiPage)}
+	kbSvc := promoteQAMockKBService{
+		kbs: map[string]*types.KnowledgeBase{
+			"kb-tenant1": {
+				ID:               "kb-tenant1",
+				TenantID:         1,
+				CreatorID:        "u-creator",
+				Type:             types.KnowledgeBaseTypeWiki,
+				IndexingStrategy: types.IndexingStrategy{WikiEnabled: true},
+			},
+			"kb-tenant2": {
+				ID:               "kb-tenant2",
+				TenantID:         2,
+				CreatorID:        "u-victim",
+				Type:             types.KnowledgeBaseTypeWiki,
+				IndexingStrategy: types.IndexingStrategy{WikiEnabled: true},
+			},
+		},
+	}
+	h := NewWikiPageHandler(wikiSvc, kbSvc, nil, nil, nil)
+
+	buildBody := func(kbID, slug string) []byte {
+		raw, _ := json.Marshal(service.WikiPromoteQARequest{
+			KnowledgeBaseID:    kbID,
+			Question:           "甘蔗宿根管理关键措施有哪些？",
+			Slug:               slug,
+			Answer:             "破垄松蔸结合早施壮尾肥可显著提升宿根蔗产量 [S1]。",
+			Verified:           true,
+			VerificationStatus: "passed",
+			Sources: []service.WikiPromoteQASource{
+				{Label: "S1", Title: "宿根蔗高产栽培规程", KnowledgeID: "kn-101"},
+			},
+		})
+		return raw
+	}
+
+	// (a) Cross-tenant knowledge_base_id must be rejected even for Tenant 1 Owner.
+	rOwnerT1 := newPromoteQATestRouter(h, types.Caller{
+		TenantID: 1,
+		UserID:   "u-owner",
+		Role:     types.TenantRoleOwner,
+	})
+	for _, endpoint := range []string{
+		"/api/v1/wiki/promote-qa",
+		"/api/v1/knowledgebase/kb-tenant2/wiki/promote-qa",
+	} {
+		w := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodPost, endpoint, bytes.NewReader(buildBody("kb-tenant2", "topic/hijack")))
+		req.Header.Set("Content-Type", "application/json")
+		rOwnerT1.ServeHTTP(w, req)
+		if w.Code != http.StatusForbidden {
+			t.Fatalf("expected 403 Forbidden for cross-tenant promote-qa on %s, got %d: %s", endpoint, w.Code, w.Body.String())
+		}
+	}
+	if len(wikiSvc.pages) != 0 {
+		t.Fatalf("cross-tenant request must not create any wiki page, got %d", len(wikiSvc.pages))
+	}
+
+	// Path/body mismatch smuggling check (:kb_id=kb-tenant1, body=kb-tenant2).
+	wMismatch := httptest.NewRecorder()
+	reqMismatch := httptest.NewRequest(http.MethodPost, "/api/v1/knowledgebase/kb-tenant1/wiki/promote-qa",
+		bytes.NewReader(buildBody("kb-tenant2", "topic/smuggle")))
+	reqMismatch.Header.Set("Content-Type", "application/json")
+	rOwnerT1.ServeHTTP(wMismatch, reqMismatch)
+	if wMismatch.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 Bad Request on path/body kb_id mismatch, got %d: %s", wMismatch.Code, wMismatch.Body.String())
+	}
+
+	// (b) Unauthorized read-only Viewer role in Tenant 1 -> 403 Forbidden.
+	rViewerT1 := newPromoteQATestRouter(h, types.Caller{
+		TenantID: 1,
+		UserID:   "u-creator",
+		Role:     types.TenantRoleViewer,
+	})
+	for _, endpoint := range []string{
+		"/api/v1/wiki/promote-qa",
+		"/api/v1/knowledgebase/kb-tenant1/wiki/promote-qa",
+	} {
+		w := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodPost, endpoint, bytes.NewReader(buildBody("kb-tenant1", "topic/viewer-blocked")))
+		req.Header.Set("Content-Type", "application/json")
+		rViewerT1.ServeHTTP(w, req)
+		if w.Code != http.StatusForbidden {
+			t.Fatalf("expected 403 Forbidden for Viewer role on %s, got %d: %s", endpoint, w.Code, w.Body.String())
+		}
+	}
+
+	// Non-owner Contributor in Tenant 1 -> 403 Forbidden.
+	rNonOwnerContrib := newPromoteQATestRouter(h, types.Caller{
+		TenantID: 1,
+		UserID:   "u-other-contributor",
+		Role:     types.TenantRoleContributor,
+	})
+	wContrib := httptest.NewRecorder()
+	reqContrib := httptest.NewRequest(http.MethodPost, "/api/v1/wiki/promote-qa", bytes.NewReader(buildBody("kb-tenant1", "topic/non-owner")))
+	reqContrib.Header.Set("Content-Type", "application/json")
+	rNonOwnerContrib.ServeHTTP(wContrib, reqContrib)
+	if wContrib.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 Forbidden for non-owner Contributor, got %d: %s", wContrib.Code, wContrib.Body.String())
+	}
+	if len(wikiSvc.pages) != 0 {
+		t.Fatalf("unauthorized roles must not create any wiki page, got %d", len(wikiSvc.pages))
+	}
+
+	// (c) Authorized KB creator Contributor and Tenant Owner succeed -> 201 Created.
+	rCreator := newPromoteQATestRouter(h, types.Caller{
+		TenantID: 1,
+		UserID:   "u-creator",
+		Role:     types.TenantRoleContributor,
+	})
+	wOK := httptest.NewRecorder()
+	reqOK := httptest.NewRequest(http.MethodPost, "/api/v1/wiki/promote-qa", bytes.NewReader(buildBody("kb-tenant1", "topic/ratoon-management")))
+	reqOK.Header.Set("Content-Type", "application/json")
+	rCreator.ServeHTTP(wOK, reqOK)
+	if wOK.Code != http.StatusCreated {
+		t.Fatalf("expected 201 Created for authorized KB creator, got %d: %s", wOK.Code, wOK.Body.String())
 	}
 }

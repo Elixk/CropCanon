@@ -399,8 +399,12 @@ func RegisterWikiPageRoutes(r *gin.RouterGroup, wikiHandler *handler.WikiPageHan
 		wikiSearch.POST("", wikiHandler.SearchPagesAcross)
 	}
 
-	wikiTop := g.apiKeyGroup(r.Group("/wiki", g.Viewer()), apiKeyIngest(apiKeyFullAccess()))
+	wikiTop := g.apiKeyGroup(r.Group("/wiki"), apiKeyIngest(apiKeyFullAccess()))
 	{
-		wikiTop.POST("/promote-qa", wikiHandler.PromoteQA)
+		wikiTop.POST("/promote-qa",
+			g.OwnedWikiKBFromBodyOrAdmin("knowledge_base_id"),
+			g.KBAccessWriteFromBody("knowledge_base_id"),
+			wikiHandler.PromoteQA,
+		)
 	}
 }

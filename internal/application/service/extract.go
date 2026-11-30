@@ -375,6 +375,23 @@ func (s *ChunkExtractService) Handle(ctx context.Context, t *asynq.Task) error {
 		return nil
 	}
 
+	rawNodeCount := len(graph.Node)
+	rawRelCount := len(graph.Relation)
+	graph = SanitizeAgronomicGraphData(graph)
+	if graph == nil {
+		graph = &types.GraphData{}
+	}
+	graphOut["nodes_filtered"] = rawNodeCount - len(graph.Node)
+	graphOut["relations_filtered"] = rawRelCount - len(graph.Relation)
+	if len(graph.Node) == 0 && len(graph.Relation) == 0 {
+		logger.Infof(ctx, "graph extraction produced no valid agronomic entities/relations for chunk %s (filtered nodes=%d, relations=%d)",
+			p.ChunkID, rawNodeCount, rawRelCount)
+		graphOut["skipped"] = "empty_after_ontology_validation"
+		graphOut["nodes_added"] = 0
+		graphOut["relations_added"] = 0
+		return nil
+	}
+
 	for _, node := range graph.Node {
 		node.Chunks = []string{chunk.ID}
 	}

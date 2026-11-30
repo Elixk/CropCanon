@@ -3,6 +3,7 @@ package service
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"strings"
 	"testing"
@@ -10,6 +11,8 @@ import (
 	"github.com/Tencent/WeKnora/internal/config"
 	"github.com/Tencent/WeKnora/internal/models/chat"
 	"github.com/Tencent/WeKnora/internal/types"
+	"github.com/Tencent/WeKnora/internal/types/interfaces"
+	"github.com/hibiken/asynq"
 )
 
 type agronomicMockChat struct{}
@@ -132,5 +135,107 @@ func TestGraphBuilder_AgronomicOntologyLouvainAndIncrementalPPR(t *testing.T) {
 	if len(sanitized.Node) != 2 || len(sanitized.Relation) != 1 {
 		t.Fatalf("expected 2 valid nodes and 1 valid relation after SanitizeAgronomicGraphData, got nodes=%d rels=%d",
 			len(sanitized.Node), len(sanitized.Relation))
+	}
+}
+
+type spyRetrieveGraphRepo struct {
+	interfaces.RetrieveGraphRepository
+	calls      int
+	lastNS     types.NameSpace
+	lastGraphs []*types.GraphData
+}
+
+func (s *spyRetrieveGraphRepo) AddGraph(_ context.Context, ns types.NameSpace, graphs []*types.GraphData) error {
+	s.calls++
+	s.lastNS = ns
+	s.lastGraphs = graphs
+	return nil
+}
+
+func TestChunkExtractService_EnforcesAgronomicOntologyBeforeAddGraph(t *testing.T) {
+	rawLLM := "```json\n[\n" +
+		`  {"entity": "新台糖22号", "entity_attributes": ["Cultivar", "高糖抗倒甘蔗品种"]},` + "\n" +
+		`  {"entity": "蔗糖分", "entity_attributes": ["type:Trait", "蔗茎含糖率"]},` + "\n" +
+		`  {"entity": "ScSPS1", "entity_attributes": ["GeneQTL", "蔗糖磷酸合成酶基因"]},` + "\n" +
+		`  {"entity": "张三", "entity_attributes": ["Person", "sugarcane breeder"]},` + "\n" +
+		`  {"entity": "某农业公司", "entity_attributes": ["type:Organization", "seed vendor"]},` + "\n" +
+		`  {"entity1": "新台糖22号", "entity2": "蔗糖分", "relation": "HAS_TRAIT"},` + "\n" +
+		`  {"entity1": "新台糖22号", "entity2": "ScSPS1", "relation": "ASSOCIATED_WITH_GENE"},` + "\n" +
+		`  {"entity1": "蔗糖分", "entity2": "新台糖22号", "relation": "HAS_TRAIT"},` + "\n" +
+		`  {"entity1": "新台糖22号", "entity2": "蔗糖分", "relation": "FRIEND_OF"},` + "\n" +
+		`  {"entity1": "张三", "entity2": "新台糖22号", "relation": "APPLIED_TO"}` + "\n" +
+		"]\n```"
+
+	spyGraph := &spyRetrieveGraphRepo{}
+	svc := &ChunkExtractService{
+		template: &types.PromptTemplateStructured{Description: "extract agronomic entities"},
+		modelService: &stubModelService{chatModel: graphReplyChat{
+			resp: &types.ChatResponse{Content: rawLLM, FinishReason: "stop"},
+		}},
+		knowledgeBaseRepo: graphKBRepo{kb: &types.KnowledgeBase{
+			ID:            "kb-agro-1",
+			TenantID:      1,
+			ExtractConfig: &types.ExtractConfig{Enabled: true},
+		}},
+		chunkRepo: graphChunkRepo{chunk: &types.Chunk{
+			ID:              "chunk-agro-1",
+			TenantID:        1,
+			KnowledgeBaseID: "kb-agro-1",
+			KnowledgeID:     "kn-agro-1",
+			Content:         "新台糖22号在ScSPS1调控下具有高蔗糖分性状。",
+		}},
+		graphEngine: spyGraph,
+	}
+
+	payload, err := json.Marshal(types.ExtractChunkPayload{
+		TenantID: 1,
+		ChunkID:  "chunk-agro-1",
+		ModelID:  "m-agro",
+	})
+	if err != nil {
+		t.Fatalf("marshal payload: %v", err)
+	}
+
+	if err := svc.Handle(context.Background(), asynq.NewTask(types.TypeChunkExtract, payload)); err != nil {
+		t.Fatalf("ChunkExtractService.Handle failed: %v", err)
+	}
+
+	if spyGraph.calls != 1 || len(spyGraph.lastGraphs) != 1 {
+		t.Fatalf("expected AddGraph called once with 1 graph batch, got calls=%d batches=%d",
+			spyGraph.calls, len(spyGraph.lastGraphs))
+	}
+	got := spyGraph.lastGraphs[0]
+	if len(got.Node) != 3 {
+		t.Fatalf("expected exactly 3 ontology-valid nodes reaching AddGraph, got %d: %+v", len(got.Node), got.Node)
+	}
+	for _, n := range got.Node {
+		if n.Name == "张三" || n.Name == "某农业公司" {
+			t.Fatalf("non-ontology node leaked to AddGraph: %+v", n)
+		}
+		if len(n.Chunks) != 1 || n.Chunks[0] != "chunk-agro-1" {
+			t.Fatalf("expected chunk stamp [chunk-agro-1] on node %s, got %v", n.Name, n.Chunks)
+		}
+	}
+	if len(got.Relation) != 2 {
+		t.Fatalf("expected exactly 2 valid directed edges reaching AddGraph (dropping reversed HAS_TRAIT, FRIEND_OF, and Person edge), got %d: %+v",
+			len(got.Relation), got.Relation)
+	}
+
+	// Verify an extraction containing ONLY out-of-ontology entities skips AddGraph entirely.
+	onlyInvalidLLM := "```json\n[\n" +
+		`  {"entity": "王五", "entity_attributes": ["Person"]},` + "\n" +
+		`  {"entity": "某期刊", "entity_attributes": ["Journal"]}` + "\n" +
+		"]\n```"
+	spyEmpty := &spyRetrieveGraphRepo{}
+	svcEmpty := *svc
+	svcEmpty.modelService = &stubModelService{chatModel: graphReplyChat{
+		resp: &types.ChatResponse{Content: onlyInvalidLLM, FinishReason: "stop"},
+	}}
+	svcEmpty.graphEngine = spyEmpty
+	if err := svcEmpty.Handle(context.Background(), asynq.NewTask(types.TypeChunkExtract, payload)); err != nil {
+		t.Fatalf("ChunkExtractService.Handle (all non-ontology) failed: %v", err)
+	}
+	if spyEmpty.calls != 0 {
+		t.Fatalf("expected AddGraph skipped when 0 valid ontology items survive, got calls=%d", spyEmpty.calls)
 	}
 }

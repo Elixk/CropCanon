@@ -44,57 +44,43 @@ func linkifyContent(content string, refs []linkRef, selfSlug string) (string, bo
 	if content == "" || len(refs) == 0 {
 		return content, false
 	}
-
-	// Work on a local copy sorted by matchText length (rune count) descending so
-	// longer names win over their substrings.
-	sorted := make([]linkRef, 0, len(refs))
+	specs := make([]WikiLinkPatchSpec, 0, len(refs))
 	for _, r := range refs {
 		if r.slug == "" || r.matchText == "" {
 			continue
 		}
-		if r.slug == selfSlug {
-			continue
-		}
-		// A single Han character has no reliable token boundary in unsegmented
-		// Chinese prose. Substring-linking it would turn words such as 风沙、
-		// 栏目 and 核心 into broken links. Keep one-character Wiki pages and
-		// any explicit [[...]] links authored by the generator, but never
-		// inject a new cross-link for such a surface form.
-		if isSingleHanRune(r.matchText) {
-			continue
-		}
-		sorted = append(sorted, r)
+		specs = append(specs, WikiLinkPatchSpec{
+			Term:       r.matchText,
+			TargetSlug: r.slug,
+		})
 	}
-	sort.SliceStable(sorted, func(i, j int) bool {
-		return utf8.RuneCountInString(sorted[i].matchText) >
-			utf8.RuneCountInString(sorted[j].matchText)
-	})
-
-	forbidden, used := computeForbiddenSpans(content)
-	changed := false
-
-	for _, ref := range sorted {
-		// Skip if the ref's slug is already wired up anywhere in content.
-		if _, ok := used[ref.slug]; ok {
-			continue
-		}
-		pos := findFirstSafeMatch(content, ref.matchText, forbidden)
-		if pos < 0 {
-			continue
-		}
-		replacement := "[[" + ref.slug + "|" + ref.matchText + "]]"
-		content = content[:pos] + replacement + content[pos+len(ref.matchText):]
-		// Shift / extend the forbidden spans to reflect the edit so subsequent
-		// refs don't nest a link inside the newly created [[...]].
-		delta := len(replacement) - len(ref.matchText)
-		forbidden = shiftSpansAfter(forbidden, pos, delta)
-		forbidden = append(forbidden, span{start: pos, end: pos + len(replacement)})
-		sortSpans(forbidden)
-		used[ref.slug] = struct{}{}
-		changed = true
+	patched, edits := PatchLinkify(content, specs, selfSlug)
+	if len(edits) == 0 {
+		return content, false
 	}
+	if err := VerifyPatchLinkifyZeroByteCorruption(content, patched, edits); err != nil {
+		return content, false
+	}
+	return patched, true
+}
 
-	return content, changed
+// collectPatchLinkSpecs builds non-destructive PatchLinkify specs from all
+// non-system wiki pages (titles and aliases with at least 2 runes, skipping
+// single-character ASCII/CJK terms that lack unambiguous prose boundaries).
+func collectPatchLinkSpecs(pages []*types.WikiPage) []WikiLinkPatchSpec {
+	refs := collectLinkRefs(pages)
+	specs := make([]WikiLinkPatchSpec, 0, len(refs))
+	for _, r := range refs {
+		term := strings.TrimSpace(r.matchText)
+		if utf8.RuneCountInString(term) < 2 {
+			continue
+		}
+		specs = append(specs, WikiLinkPatchSpec{
+			Term:       term,
+			TargetSlug: r.slug,
+		})
+	}
+	return specs
 }
 
 // findFirstSafeMatch returns the byte offset of the first occurrence of needle
