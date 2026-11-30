@@ -66,6 +66,7 @@ var ToolCapabilityRequirements = map[string]ToolRequirement{
 	"search_knowledge":      {AnyOf: []KBCapability{CapVector, CapKeyword}, ConsumesFiles: true},
 	"read_document":         documentReaderRequirement,
 	"read_vision_page":      documentReaderRequirement,
+	"doc_outline":           documentReaderRequirement,
 	"list_documents":        documentReaderRequirement,
 	"query_knowledge_graph": {AllOf: []KBCapability{CapGraph}, ConsumesFiles: true},
 	"database_query":        {AnyOf: []KBCapability{CapVector, CapKeyword}, ConsumesFiles: true},

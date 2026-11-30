@@ -86,6 +86,20 @@ type PipelineRequest struct {
 	WebFetchEnabled     bool   `json:"-"` // Auto-fetch full page content for web search results after rerank
 	WebFetchTopN        int    `json:"-"` // Max pages to fetch (default 3)
 	Language            string `json:"-"`
+
+	// CropCanon M3 retrieval & verification controls
+	AuditMode           bool     `json:"audit_mode,omitempty"`
+	CropScope           []string `json:"crop_scope,omitempty"`
+	EnableMultiHop      bool     `json:"enable_multi_hop,omitempty"`
+	EnableVerification  *bool    `json:"enable_verification,omitempty"`
+	ExcludeTagIDs       []string `json:"exclude_tag_ids,omitempty"`
+	ExcludeKnowledgeIDs []string `json:"exclude_knowledge_ids,omitempty"`
+}
+
+// VerificationEnabled reports whether CropCanon pre/post evidence verification is active.
+// Nil defaults to true so standard RAG pipelines enforce verification automatically.
+func (c *PipelineRequest) VerificationEnabled() bool {
+	return c == nil || c.EnableVerification == nil || *c.EnableVerification
 }
 
 // ChatModelContext scopes initialization of the selected chat model only.
@@ -221,6 +235,16 @@ type PipelineState struct {
 	// result (*agristats.AgriStatsResult) when PluginDataAnalysis routes the
 	// turn through the canonical multi-table DuckDB engine.
 	AgriStatsResult any `json:"-"`
+
+	// CropCanon M3 retrieval & verification runtime state
+	DomainRouteDecision   any                                      `json:"-"`
+	EvidenceRegistry      any                                      `json:"-"`
+	VerificationResult    any                                      `json:"-"`
+	VerificationAbstained bool                                     `json:"-"`
+	VerificationEmitted   bool                                     `json:"-"`
+	PipelineTrace         []string                                 `json:"-"`
+	StreamVerifyHook      func(ctx context.Context, answer string) `json:"-"`
+	StreamDone            chan struct{}                            `json:"-"`
 }
 
 // PipelineContext holds runtime context for the current pipeline execution.
@@ -353,6 +377,12 @@ func (c *ChatManage) Clone() *ChatManage {
 			WebFetchTopN:             c.WebFetchTopN,
 			Language:                 c.Language,
 			IntentPromptOverrides:    maps.Clone(c.IntentPromptOverrides),
+			AuditMode:                c.AuditMode,
+			CropScope:                slices.Clone(c.CropScope),
+			EnableMultiHop:           c.EnableMultiHop,
+			EnableVerification:       c.EnableVerification,
+			ExcludeTagIDs:            slices.Clone(c.ExcludeTagIDs),
+			ExcludeKnowledgeIDs:      slices.Clone(c.ExcludeKnowledgeIDs),
 		},
 		PipelineState: PipelineState{
 			RewriteQuery:         c.RewriteQuery,
@@ -367,6 +397,9 @@ func (c *ChatManage) Clone() *ChatManage {
 			ContextImageChunkIDs: slices.Clone(c.ContextImageChunkIDs),
 			Entity:               entity,
 			EntityKBIDs:          entityKBIDs,
+			DomainRouteDecision:  c.DomainRouteDecision,
+			EvidenceRegistry:     c.EvidenceRegistry,
+			PipelineTrace:        slices.Clone(c.PipelineTrace),
 		},
 	}
 }
@@ -378,16 +411,20 @@ const (
 	LOAD_HISTORY           EventType = "load_history"
 	MEMORY_RECALL          EventType = "memory_recall"
 	QUERY_UNDERSTAND       EventType = "query_understand"
+	DOMAIN_ROUTE           EventType = "domain_route"
 	CHUNK_SEARCH           EventType = "chunk_search"
 	CHUNK_SEARCH_PARALLEL  EventType = "chunk_search_parallel"
+	MULTIHOP_SEARCH        EventType = "multihop_search"
 	ENTITY_SEARCH          EventType = "entity_search"
 	CHUNK_RERANK           EventType = "chunk_rerank"
 	WEB_FETCH              EventType = "web_fetch"
 	CHUNK_MERGE            EventType = "chunk_merge"
 	DATA_ANALYSIS          EventType = "data_analysis"
 	INTO_CHAT_MESSAGE      EventType = "into_chat_message"
+	EVIDENCE_GATE          EventType = "evidence_gate"
 	CHAT_COMPLETION        EventType = "chat_completion"
 	CHAT_COMPLETION_STREAM EventType = "chat_completion_stream"
+	ANSWER_VERIFY          EventType = "answer_verify"
 	FILTER_TOP_K           EventType = "filter_top_k"
 )
 
@@ -436,22 +473,30 @@ var Pipeline = map[string][]EventType{
 		CHAT_COMPLETION_STREAM,
 	},
 	"rag": {
+		DOMAIN_ROUTE,
 		CHUNK_SEARCH,
+		MULTIHOP_SEARCH,
 		CHUNK_RERANK,
 		CHUNK_MERGE,
 		INTO_CHAT_MESSAGE,
+		EVIDENCE_GATE,
 		CHAT_COMPLETION,
+		ANSWER_VERIFY,
 	},
 	"rag_stream": {
 		LOAD_HISTORY,
 		QUERY_UNDERSTAND,
+		DOMAIN_ROUTE,
 		CHUNK_SEARCH_PARALLEL,
+		MULTIHOP_SEARCH,
 		CHUNK_RERANK,
 		CHUNK_MERGE,
 		FILTER_TOP_K,
 		DATA_ANALYSIS,
 		INTO_CHAT_MESSAGE,
+		EVIDENCE_GATE,
 		CHAT_COMPLETION_STREAM,
+		ANSWER_VERIFY,
 	},
 }
 

@@ -1284,6 +1284,8 @@ func (s *agentService) registerTools(
 		kbTools := map[string]bool{
 			tools.ToolSearchKnowledge:     true,
 			tools.ToolReadDocument:        true,
+			tools.ToolReadVisionPage:      true,
+			tools.ToolDocOutline:          true,
 			tools.ToolListDocuments:       true,
 			tools.ToolQueryKnowledgeGraph: true,
 			tools.ToolDatabaseQuery:       true,
@@ -1356,8 +1358,10 @@ func (s *agentService) registerTools(
 	// its indexing strategy, so a wiki-only scope keeps them: they are how a
 	// wiki reader checks the source documents a page cites.
 	documentToolSet := map[string]bool{
-		tools.ToolReadDocument:  true,
-		tools.ToolListDocuments: true,
+		tools.ToolReadDocument:   true,
+		tools.ToolReadVisionPage: true,
+		tools.ToolDocOutline:     true,
+		tools.ToolListDocuments:  true,
 	}
 	allWikiToolSet := map[string]bool{
 		tools.ToolWikiReadPage:    true,
@@ -1446,6 +1450,8 @@ func (s *agentService) registerTools(
 			toolToRegister = tools.NewReadDocumentTool(s.knowledgeService, s.chunkService, config.SearchTargets)
 		case tools.ToolReadVisionPage:
 			toolToRegister = tools.NewReadVisionPageTool(s.knowledgeService, s.chunkService, config.SearchTargets)
+		case tools.ToolDocOutline:
+			toolToRegister = tools.NewDocOutlineTool(s.knowledgeService, s.chunkService, config.SearchTargets)
 		case tools.ToolListDocuments:
 			toolToRegister = tools.NewListDocumentsTool(s.knowledgeService, config.SearchTargets)
 		case tools.ToolQueryKnowledgeGraph:

@@ -5,6 +5,7 @@ import (
 	"strings"
 
 	"github.com/Tencent/WeKnora/internal/cropcanon/agristats"
+	"github.com/Tencent/WeKnora/internal/cropcanon/verifier"
 	"github.com/Tencent/WeKnora/internal/types"
 	"github.com/Tencent/WeKnora/internal/types/interfaces"
 )
@@ -45,6 +46,22 @@ func (p *PluginChatCompletion) OnEvent(
 			"session_id":  chatManage.SessionID,
 			"tables_used": agriRes.TablesUsed,
 			"row_count":   agriRes.RowCount,
+		})
+		return next()
+	}
+
+	if chatManage != nil && chatManage.VerificationAbstained {
+		if chatManage.ChatResponse == nil || strings.TrimSpace(chatManage.ChatResponse.Content) == "" {
+			chatManage.ChatResponse = &types.ChatResponse{
+				Content:      verifier.DefaultAbstentionAnswer,
+				FinishReason: "stop",
+			}
+		}
+		if existing, ok := chatManage.VerificationResult.(*verifier.VerificationResult); ok && existing != nil {
+			emitVerificationEvent(ctx, chatManage, existing)
+		}
+		pipelineInfo(ctx, "Completion", "evidence_gate_abstained_short_circuit", map[string]interface{}{
+			"session_id": chatManage.SessionID,
 		})
 		return next()
 	}

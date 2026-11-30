@@ -94,6 +94,7 @@ func (p *PluginMerge) OnEvent(ctx context.Context,
 
 	p.attachCitationSources(ctx, mergedChunks)
 	chatManage.MergeResult = mergedChunks
+	bindEvidenceRegistry(chatManage)
 	return next()
 }
 

@@ -230,3 +230,64 @@ func TestAgentStreamHandlerEmitsAgriStatsEvent(t *testing.T) {
 	require.Equal(t, false, streams.events[0].Done)
 	require.Equal(t, payload, streams.events[0].Data["agristats"])
 }
+
+func TestAgentStreamHandlerEmitsVerificationEventAndClearsReferencesOnAbstention(t *testing.T) {
+	streams := &capturingStreamManager{}
+	bus := event.NewEventBus()
+	assistantMsg := &types.Message{
+		KnowledgeReferences: types.References{
+			{ID: "chunk-1", Content: "stale reference"},
+		},
+	}
+	h := NewAgentStreamHandler(
+		context.Background(), "sess-verify", "msg-verify", "req-verify", 1, time.Now(),
+		assistantMsg, streams, bus, nil, nil, nil,
+	)
+	h.knowledgeRefs = []*types.SearchResult{{ID: "chunk-1", Content: "stale reference"}}
+	h.Subscribe()
+
+	// 1. Emit unsupported verification result (keeps references, appends SSE verification event)
+	unsupportedPayload := map[string]any{
+		"status":             "unsupported",
+		"abstained":          false,
+		"VerifiedCitations":  []string{},
+		"conflicts":          []map[string]any{{"type": "numeric_mismatch", "claim_value": "17.9%"}},
+		"citations_cleared":  false,
+	}
+	require.NoError(t, bus.Emit(context.Background(), event.Event{
+		ID:   "evt-verify-1",
+		Type: event.EventVerification,
+		Data: event.VerificationData{
+			Result:           unsupportedPayload,
+			Abstained:        false,
+			CitationsCleared: false,
+		},
+	}))
+	require.Len(t, streams.events, 1)
+	require.Equal(t, types.ResponseTypeVerification, streams.events[0].Type)
+	require.Equal(t, false, streams.events[0].Done)
+	require.Equal(t, unsupportedPayload, streams.events[0].Data["verification"])
+	require.Len(t, h.knowledgeRefs, 1)
+
+	// 2. Emit abstained verification result -> clears knowledgeRefs and assistantMessage.KnowledgeReferences
+	abstainedPayload := map[string]any{
+		"status":            "abstained",
+		"abstained":         true,
+		"citations_cleared": true,
+	}
+	require.NoError(t, bus.Emit(context.Background(), event.Event{
+		ID:   "evt-verify-2",
+		Type: event.EventVerification,
+		Data: event.VerificationData{
+			Result:           abstainedPayload,
+			Abstained:        true,
+			CitationsCleared: true,
+		},
+	}))
+	require.Len(t, streams.events, 2)
+	require.Equal(t, types.ResponseTypeVerification, streams.events[1].Type)
+	require.Equal(t, abstainedPayload, streams.events[1].Data["verification"])
+	require.Empty(t, h.knowledgeRefs)
+	require.Empty(t, assistantMsg.KnowledgeReferences)
+}
+

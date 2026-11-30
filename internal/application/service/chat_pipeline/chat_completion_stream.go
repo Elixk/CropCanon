@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/Tencent/WeKnora/internal/cropcanon/agristats"
+	"github.com/Tencent/WeKnora/internal/cropcanon/verifier"
 	"github.com/Tencent/WeKnora/internal/event"
 	"github.com/Tencent/WeKnora/internal/types"
 	"github.com/Tencent/WeKnora/internal/types/interfaces"
@@ -82,6 +83,38 @@ func (p *PluginChatCompletionStream) OnEvent(ctx context.Context,
 		return next()
 	}
 
+	if chatManage != nil && chatManage.VerificationAbstained {
+		if chatManage.EventBus == nil {
+			return ErrModelCall.WithError(errors.New("EventBus is required for streaming"))
+		}
+		abstentionText := verifier.DefaultAbstentionAnswer
+		if chatManage.ChatResponse != nil && strings.TrimSpace(chatManage.ChatResponse.Content) != "" {
+			abstentionText = chatManage.ChatResponse.Content
+		} else if chatManage.ChatResponse == nil {
+			chatManage.ChatResponse = &types.ChatResponse{
+				Content:      abstentionText,
+				FinishReason: "stop",
+			}
+		}
+		if existing, ok := chatManage.VerificationResult.(*verifier.VerificationResult); ok && existing != nil {
+			emitVerificationEvent(ctx, chatManage, existing)
+		}
+		answerID := fmt.Sprintf("%s-abstain", uuid.New().String()[:8])
+		_ = chatManage.EventBus.Emit(ctx, types.Event{
+			ID:        answerID,
+			Type:      types.EventType(event.EventAgentFinalAnswer),
+			SessionID: chatManage.SessionID,
+			Data: event.AgentFinalAnswerData{
+				Content: abstentionText,
+				Done:    true,
+			},
+		})
+		pipelineInfo(ctx, "Stream", "evidence_gate_abstained_short_circuit", map[string]interface{}{
+			"session_id": chatManage.SessionID,
+		})
+		return next()
+	}
+
 	pipelineInfo(ctx, "Stream", "input", map[string]interface{}{
 		"session_id":     chatManage.SessionID,
 		"user_question":  chatManage.UserContent,
@@ -150,7 +183,11 @@ func (p *PluginChatCompletionStream) OnEvent(ctx context.Context,
 	// and plain answer text to EventAgentFinalAnswer, matching the Agent pipeline.
 	// The goroutine monitors ctx.Done() to avoid leaking when the context is cancelled
 	// and the upstream channel is not closed promptly.
+	streamDone := make(chan struct{})
+	chatManage.StreamDone = streamDone
 	go func() {
+		defer close(streamDone)
+		var fullAnswer strings.Builder
 		answerDecoder := modelContext.StreamDecoder()
 		thinkingDecoder := modelContext.StreamDecoder()
 		thinkingID := fmt.Sprintf("%s-thinking", uuid.New().String()[:8])
@@ -191,6 +228,7 @@ func (p *PluginChatCompletionStream) OnEvent(ctx context.Context,
 			}
 			answerTail := answerDecoder.Flush()
 			if answerTail != "" {
+				fullAnswer.WriteString(answerTail)
 				_ = eventBus.Emit(ctx, types.Event{
 					ID:        answerID,
 					Type:      types.EventType(event.EventAgentFinalAnswer),
@@ -214,6 +252,13 @@ func (p *PluginChatCompletionStream) OnEvent(ctx context.Context,
 				if !ok {
 					flushDecoders()
 					closeThinking()
+					if !answerCompleted && fullAnswer.Len() > 0 && chatManage.ChatResponse == nil {
+						chatManage.ChatResponse = &types.ChatResponse{
+							Content:      fullAnswer.String(),
+							FinishReason: "stop",
+						}
+						runStreamAnswerVerification(ctx, chatManage, fullAnswer.String())
+					}
 					pipelineInfo(ctx, "Stream", "channel_close", map[string]interface{}{
 						"session_id": chatManage.SessionID,
 					})
@@ -290,7 +335,15 @@ func (p *PluginChatCompletionStream) OnEvent(ctx context.Context,
 						response.Content = EmptyTruncatedAnswerFallback
 						answerProduced = true
 					}
+					fullAnswer.WriteString(response.Content)
 					closeThinking()
+					if response.Done {
+						chatManage.ChatResponse = &types.ChatResponse{
+							Content:      fullAnswer.String(),
+							FinishReason: response.FinishReason,
+						}
+						runStreamAnswerVerification(ctx, chatManage, fullAnswer.String())
+					}
 					eventBus.Emit(ctx, types.Event{
 						ID:        answerID,
 						Type:      types.EventType(event.EventAgentFinalAnswer),

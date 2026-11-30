@@ -301,6 +301,9 @@ const (
 	// ResponseTypeAgriStats carries structured deterministic DuckDB agricultural
 	// statistics results (table rows, SQL, source provenance, and ChartSpec).
 	ResponseTypeAgriStats ResponseType = "agristats"
+	// ResponseTypeVerification carries CropCanon structured pre/post-generation
+	// evidence verification results (supported | unsupported | abstained, conflicts, citations).
+	ResponseTypeVerification ResponseType = "verification"
 	// ResponseTypeSteer is the per-run control signal a client POSTs while a
 	// turn is still running. It rides the same StreamManager keyspace as the
 	// stop event but in a dedicated sub-list (AppendSteerEvents/GetSteerEvents)

@@ -215,6 +215,14 @@ type AgriStatsData struct {
 	Result interface{} `json:"result"`
 }
 
+// VerificationData carries a structured CropCanon pre/post-generation evidence
+// verification payload (*verifier.VerificationResult) without importing verifier into event.
+type VerificationData struct {
+	Result           interface{} `json:"result"`
+	Abstained        bool        `json:"abstained,omitempty"`
+	CitationsCleared bool        `json:"citations_cleared,omitempty"`
+}
+
 // AgentFinalAnswerData represents final answer streaming data
 type AgentFinalAnswerData struct {
 	// Replace retracts only this event ID after explicit provider protocol evidence.
