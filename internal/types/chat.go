@@ -298,6 +298,9 @@ const (
 	// MemoryRecalled: the long-term memories injected into this answer, so
 	// the UI can show and let the user delete what influenced it.
 	ResponseTypeMemoryRecalled ResponseType = "memory_recalled"
+	// ResponseTypeAgriStats carries structured deterministic DuckDB agricultural
+	// statistics results (table rows, SQL, source provenance, and ChartSpec).
+	ResponseTypeAgriStats ResponseType = "agristats"
 	// ResponseTypeSteer is the per-run control signal a client POSTs while a
 	// turn is still running. It rides the same StreamManager keyspace as the
 	// stop event but in a dedicated sub-list (AppendSteerEvents/GetSteerEvents)

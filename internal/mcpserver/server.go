@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/Tencent/WeKnora/internal/config"
+	"github.com/Tencent/WeKnora/internal/cropcanon/agristats"
 	"github.com/Tencent/WeKnora/internal/logger"
 	"github.com/Tencent/WeKnora/internal/ratelimit"
 	"github.com/Tencent/WeKnora/internal/types"
@@ -58,6 +59,9 @@ type Server struct {
 	db               *gorm.DB
 	cfg              *config.Config
 
+	agristatsMu     sync.RWMutex
+	agristatsEngine *agristats.Engine
+
 	limiter   *ratelimit.Limiter
 	lastTouch sync.Map // endpoint id -> time.Time of the last last_used_at write
 
@@ -84,6 +88,10 @@ func NewServer(
 	fileService interfaces.FileService,
 	storageResolver interfaces.StorageBackendResolver,
 ) *Server {
+	agriEngine, err := agristats.LoadEngineFromEnv()
+	if err != nil {
+		logger.Warnf(context.Background(), "[mcpserver] failed to load agristats catalog from env: %v", err)
+	}
 	s := &Server{
 		kbService:        kbService,
 		knowledgeService: knowledgeService,
@@ -97,6 +105,7 @@ func NewServer(
 		endpointRepo:     endpointRepo,
 		db:               db,
 		cfg:              cfg,
+		agristatsEngine:  agriEngine,
 		resourceCatalog:  resourceCatalog,
 		fileService:      fileService,
 		storageResolver:  storageResolver,
@@ -126,6 +135,20 @@ func NewServer(
 // caller must run MCPEndpointAuth first; the handler trusts the context.
 func (s *Server) Handler() http.Handler {
 	return s.handler
+}
+
+// SetAgriStatsEngine attaches or replaces the deterministic multi-table
+// agricultural statistics engine used by cropcanon_agristats_query.
+func (s *Server) SetAgriStatsEngine(engine *agristats.Engine) {
+	s.agristatsMu.Lock()
+	s.agristatsEngine = engine
+	s.agristatsMu.Unlock()
+}
+
+func (s *Server) getAgriStatsEngine() *agristats.Engine {
+	s.agristatsMu.RLock()
+	defer s.agristatsMu.RUnlock()
+	return s.agristatsEngine
 }
 
 const serverInstructions = "WeKnora knowledge workspace. Start with list_knowledge_bases to see what is in scope, " +
@@ -211,6 +234,7 @@ func (s *Server) toolCatalog() []server.ServerTool {
 		{Tool: grepChunksTool(), Handler: s.handleGrepChunks},
 		{Tool: listDocumentsTool(), Handler: s.handleListDocuments},
 		{Tool: readDocumentTool(), Handler: s.handleReadDocument},
+		{Tool: cropcanonAgriStatsQueryTool(), Handler: s.handleCropCanonAgriStatsQuery},
 		{Tool: askTool(), Handler: s.handleAsk},
 		{Tool: wikiSearchTool(), Handler: s.handleWikiSearch},
 		{Tool: wikiReadPageTool(), Handler: s.handleWikiReadPage},

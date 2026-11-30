@@ -9,6 +9,8 @@ import (
 	"strings"
 
 	"github.com/Tencent/WeKnora/internal/agent/tools"
+	"github.com/Tencent/WeKnora/internal/cropcanon/agristats"
+	"github.com/Tencent/WeKnora/internal/event"
 	"github.com/Tencent/WeKnora/internal/logger"
 	"github.com/Tencent/WeKnora/internal/models/chat"
 	"github.com/Tencent/WeKnora/internal/types"
@@ -25,6 +27,7 @@ type PluginDataAnalysis struct {
 	tenantService        interfaces.TenantService
 	db                   *sql.DB
 	storageResolver      interfaces.StorageBackendResolver
+	agristatsEngine      *agristats.Engine
 }
 
 func NewPluginDataAnalysis(
@@ -38,6 +41,10 @@ func NewPluginDataAnalysis(
 	db *sql.DB,
 	storageResolver interfaces.StorageBackendResolver,
 ) *PluginDataAnalysis {
+	engine, err := agristats.LoadEngineFromEnv()
+	if err != nil {
+		logger.Warnf(context.Background(), "[DataAnalysis] Failed to load agristats catalog from env: %v", err)
+	}
 	p := &PluginDataAnalysis{
 		modelService:         modelService,
 		knowledgeBaseService: knowledgeBaseService,
@@ -47,9 +54,32 @@ func NewPluginDataAnalysis(
 		tenantService:        tenantService,
 		db:                   db,
 		storageResolver:      storageResolver,
+		agristatsEngine:      engine,
 	}
 	eventManager.Register(p)
 	return p
+}
+
+// WithAgriStatsEngine attaches a deterministic multi-table agricultural
+// statistics engine to PluginDataAnalysis.
+func (p *PluginDataAnalysis) WithAgriStatsEngine(engine *agristats.Engine) *PluginDataAnalysis {
+	p.agristatsEngine = engine
+	return p
+}
+
+func emitAgriStatsResult(
+	ctx context.Context, bus types.EventBusInterface, sessionID string, result *agristats.AgriStatsResult,
+) {
+	if bus == nil || result == nil {
+		return
+	}
+	if err := bus.Emit(ctx, types.Event{
+		Type:      types.EventType(event.EventAgriStats),
+		SessionID: sessionID,
+		Data:      event.AgriStatsData{Result: result},
+	}); err != nil {
+		pipelineWarn(ctx, "DataAnalysis", "agristats_emit_failed", map[string]interface{}{"error": err.Error()})
+	}
 }
 
 func (p *PluginDataAnalysis) ActivationEvents() []types.EventType {
@@ -65,7 +95,59 @@ func (p *PluginDataAnalysis) OnEvent(
 	if !chatManage.NeedsRetrieval() {
 		return next()
 	}
-	// 1. Check if there are any CSV/Excel files in MergeResult
+
+	// 0. Prioritize the deterministic multi-table CropCanon agristats engine
+	// before falling back to legacy single-file dataFiles[0] LLM SQL generation.
+	if p.agristatsEngine != nil && p.agristatsEngine.HasTables() {
+		queryText := strings.TrimSpace(chatManage.Query)
+		if queryText == "" {
+			queryText = strings.TrimSpace(chatManage.RewriteQuery)
+		}
+		if queryText != "" {
+			agriRes, err := p.agristatsEngine.Query(ctx, queryText)
+			if err != nil {
+				pipelineWarn(ctx, "DataAnalysis", "agristats_failed", map[string]interface{}{
+					"error": err.Error(),
+				})
+			} else if agriRes != nil && agriRes.Matched {
+				chatManage.AgriStatsResult = agriRes
+				emitAgriStatsResult(ctx, chatManage.EventBus, chatManage.SessionID, agriRes)
+
+				// Filter out raw table column and table summary chunks from MergeResult.
+				chatManage.MergeResult = filterOutTableChunks(chatManage.MergeResult)
+
+				meta := map[string]string{
+					"agristats_scope": string(agriRes.Scope),
+					"agristats_sql":   agriRes.SQL,
+				}
+				if rawJSON, mErr := json.Marshal(agriRes); mErr == nil {
+					meta["agristats_json"] = string(rawJSON)
+				}
+				analysisResult := &types.SearchResult{
+					ID:                "agristats_deterministic",
+					Content:           agriRes.SummaryMarkdown,
+					Score:             1.0,
+					MatchType:         types.MatchTypeDataAnalysis,
+					KnowledgeID:       "agristats:" + strings.Join(agriRes.TablesUsed, ","),
+					KnowledgeTitle:    agriRes.Source.DisplayTitle(),
+					KnowledgeFilename: strings.Join(agriRes.TablesUsed, ", "),
+					KnowledgeSource:   strings.Join(agriRes.Source.Sources, "; "),
+					Metadata:          meta,
+				}
+				chatManage.MergeResult = append([]*types.SearchResult{analysisResult}, chatManage.MergeResult...)
+				pipelineInfo(ctx, "DataAnalysis", "agristats_matched", map[string]interface{}{
+					"scope":       agriRes.Scope,
+					"tables_used": agriRes.TablesUsed,
+					"row_count":   agriRes.RowCount,
+					"out_of_range": agriRes.OutOfRange,
+				})
+				return next()
+			}
+		}
+	}
+
+	// 1. Lossless fallback to legacy single-file CSV/Excel DuckDB analysis when
+	// the query does not match any canonical registered agricultural statistics table.
 	var dataFiles []*types.SearchResult
 	for _, result := range chatManage.MergeResult {
 		if isDataFile(result.KnowledgeFilename) {

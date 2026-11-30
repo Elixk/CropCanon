@@ -28,9 +28,10 @@ const (
 	MCPEndpointToolWikiSearch         = "wiki_search"
 	MCPEndpointToolWikiReadPage       = "wiki_read_page"
 	MCPEndpointToolWikiIndex          = "wiki_index"
-	MCPEndpointToolAddDocument        = "add_document"
-	MCPEndpointToolUpdateDocument     = "update_document"
-	MCPEndpointToolDeleteDocument     = "delete_document"
+	MCPEndpointToolAddDocument             = "add_document"
+	MCPEndpointToolUpdateDocument          = "update_document"
+	MCPEndpointToolDeleteDocument          = "delete_document"
+	MCPEndpointToolCropCanonAgriStatsQuery = "cropcanon_agristats_query"
 )
 
 // MCPEndpointToolDefinition is the settings-facing description of one tool.
@@ -51,6 +52,7 @@ var mcpEndpointToolCatalog = []MCPEndpointToolDefinition{
 	{Name: MCPEndpointToolGrepChunks, Group: MCPEndpointToolGroupRetrieve},
 	{Name: MCPEndpointToolListDocuments, Group: MCPEndpointToolGroupRetrieve},
 	{Name: MCPEndpointToolReadDocument, Group: MCPEndpointToolGroupRetrieve},
+	{Name: MCPEndpointToolCropCanonAgriStatsQuery, Group: MCPEndpointToolGroupRetrieve},
 	{Name: MCPEndpointToolAsk, Group: MCPEndpointToolGroupChat},
 	{Name: MCPEndpointToolWikiSearch, Group: MCPEndpointToolGroupWiki},
 	{Name: MCPEndpointToolWikiReadPage, Group: MCPEndpointToolGroupWiki},

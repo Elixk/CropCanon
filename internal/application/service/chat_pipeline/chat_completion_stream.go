@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/Tencent/WeKnora/internal/cropcanon/agristats"
 	"github.com/Tencent/WeKnora/internal/event"
 	"github.com/Tencent/WeKnora/internal/types"
 	"github.com/Tencent/WeKnora/internal/types/interfaces"
@@ -55,6 +56,32 @@ func (p *PluginChatCompletionStream) ActivationEvents() []types.EventType {
 func (p *PluginChatCompletionStream) OnEvent(ctx context.Context,
 	eventType types.EventType, chatManage *types.ChatManage, next func() *PluginError,
 ) *PluginError {
+	// Deterministic short-circuit: when PluginDataAnalysis matched a canonical
+	// agricultural statistics query, emit the verified DuckDB summary directly
+	// without invoking the LLM to estimate or re-synthesize numbers.
+	if agriRes, ok := chatManage.AgriStatsResult.(*agristats.AgriStatsResult); ok &&
+		agriRes != nil && agriRes.Matched && strings.TrimSpace(agriRes.SummaryMarkdown) != "" {
+		if chatManage.EventBus == nil {
+			return ErrModelCall.WithError(errors.New("EventBus is required for streaming"))
+		}
+		answerID := fmt.Sprintf("%s-agristats", uuid.New().String()[:8])
+		_ = chatManage.EventBus.Emit(ctx, types.Event{
+			ID:        answerID,
+			Type:      types.EventType(event.EventAgentFinalAnswer),
+			SessionID: chatManage.SessionID,
+			Data: event.AgentFinalAnswerData{
+				Content: agriRes.SummaryMarkdown,
+				Done:    true,
+			},
+		})
+		pipelineInfo(ctx, "Stream", "agristats_short_circuit", map[string]interface{}{
+			"session_id":  chatManage.SessionID,
+			"tables_used": agriRes.TablesUsed,
+			"row_count":   agriRes.RowCount,
+		})
+		return next()
+	}
+
 	pipelineInfo(ctx, "Stream", "input", map[string]interface{}{
 		"session_id":     chatManage.SessionID,
 		"user_question":  chatManage.UserContent,

@@ -164,6 +164,7 @@ func (h *AgentStreamHandler) Subscribe() {
 	h.eventBus.On(event.EventAgentCommandOutput, h.handleCommandOutput)
 	h.eventBus.On(event.EventAgentReferences, h.handleReferences)
 	h.eventBus.On(event.EventMemoryRecalled, h.handleMemoryRecalled)
+	h.eventBus.On(event.EventAgriStats, h.handleAgriStats)
 	h.eventBus.On(event.EventContextCompacted, h.handleContextCompacted)
 	h.eventBus.On(event.EventUserMessageInjected, h.handleUserMessageInjected)
 	h.eventBus.On(event.EventAgentFinalAnswer, h.handleFinalAnswer)
@@ -624,6 +625,25 @@ func (h *AgentStreamHandler) handleMemoryRecalled(ctx context.Context, evt event
 		Data:      map[string]interface{}{"memories": used},
 	}); err != nil {
 		logger.GetLogger(h.ctx).Error("Append memory recalled event to stream failed", "error", err)
+	}
+	return nil
+}
+
+// handleAgriStats forwards structured deterministic agricultural statistics
+// results (rows, auditable SQL, provenance, and ChartSpec) to the SSE stream.
+func (h *AgentStreamHandler) handleAgriStats(_ context.Context, evt event.Event) error {
+	data, ok := evt.Data.(event.AgriStatsData)
+	if !ok || data.Result == nil {
+		return nil
+	}
+	if err := h.streamManager.AppendEvent(h.ctx, h.sessionID, h.assistantMessageID, interfaces.StreamEvent{
+		ID:        evt.ID,
+		Type:      types.ResponseTypeAgriStats,
+		Done:      false,
+		Timestamp: time.Now(),
+		Data:      map[string]interface{}{"agristats": data.Result},
+	}); err != nil {
+		logger.GetLogger(h.ctx).Error("Append agristats event to stream failed", "error", err)
 	}
 	return nil
 }

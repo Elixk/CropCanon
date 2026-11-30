@@ -217,6 +217,10 @@ type PipelineState struct {
 	UsedMemories UsedMemories `json:"-"`
 	// RerankDiagnostics records what the rerank stage did this turn.
 	RerankDiagnostics *RerankDiagnostics `json:"-"`
+	// AgriStatsResult holds a matched deterministic agricultural statistics
+	// result (*agristats.AgriStatsResult) when PluginDataAnalysis routes the
+	// turn through the canonical multi-table DuckDB engine.
+	AgriStatsResult any `json:"-"`
 }
 
 // PipelineContext holds runtime context for the current pipeline execution.
