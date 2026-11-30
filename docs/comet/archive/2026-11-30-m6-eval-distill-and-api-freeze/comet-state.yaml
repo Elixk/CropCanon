@@ -1,0 +1,165 @@
+schema: comet.native.v4
+name: m6-eval-distill-and-api-freeze
+language: zh-CN
+phase: archive
+status: done
+state_version: 1
+brief: brief.md
+spec_changes: []
+workspace:
+  isolation: worktree
+  change_branch: comet/supervisor/cropcanon-platform-v1/m6-eval-distill-and-api-freeze
+  target_branch: main
+  finish: merge
+loop:
+  stage: done
+  goal_cycle: 1
+  iteration: 1
+  attempt: 1
+  retry_epoch: 0
+  failed_iteration_count: 0
+  no_progress_count: 0
+  execution_failure_count: 0
+  previous_unresolved_ids: []
+  next_action: null
+acceptance:
+  - id: A6
+    source: brief.md
+    text: "**M6 持久化农学评测、专著蒸馏与契约冻结**：评测任务与逐题 `PipelineTrace` 持久化至 Postgres
+      且重启不丢失，支持导入农学 Bench 数据集并输出跨版本指标对比；长专著滚动记忆蒸馏支持从 SHA-256 检查点无损续跑；冻结的
+      `docs/api/cropcanon-v1-contract.md` 覆盖全部 M1–M6 REST/SSE 契约且 `threel verify
+      --root .` 全项通过。"
+    result: passed
+    reason:
+      text: "All A6 requirements and prior round security/contract fixes verified at
+        HEAD bfc654da9997b35c67f395954b23ff2df0076e49: evaluation_runs and
+        evaluation_case_results persisted via migrations 000135/000052 with
+        evaluationMemoryStorage absent; DatasetService.imported keyed by
+        tenantID:datasetID; book-distill enforces tenant_id (401/403), rejects
+        client checkpoint_dir (400), and confines paths under
+        tenant_<id>/<safe_book_id>.checkpoint.json;
+        docs/api/cropcanon-v1-contract.md sections 1-7 align with real M1-M6
+        code; both Runtime check logs and threel verify (6/6 exit 0) verified."
+      truncated: false
+builder_handoff:
+  candidate_id: bfc654da9997b35c67f395954b23ff2df0076e49
+  identity_provider: skill-coordinated
+  builder_execution_ref: m6-repair-carbon-01
+  iteration: 1
+  summary:
+    text: "Independent read-only audit of HEAD
+      bfc654da9997b35c67f395954b23ff2df0076e49 passed: both Runtime check log
+      SHA-256 hashes (6a423e0e... and 79d34fd1...) and test outputs verified,
+      book-distill multi-tenant isolation & path confinement verified across
+      distiller/handler/router/container, DatasetService tenant scoping
+      verified, evaluationMemoryStorage completely retired,
+      docs/api/cropcanon-v1-contract.md sections 1-7 verified line-by-line
+      against M1-M6 Go/Python/YAML code, and git diff hygiene verified clean."
+    truncated: false
+  addressed_acceptance_ids:
+    - A6
+  checks:
+    - name:
+        text: M6 Go database migrations, persistent Agronomy Bench evaluation,
+          bookdistill tenant/path isolation & rolling memory,
+          handler/container/router tests and server build
+        truncated: false
+      result: passed
+      note: null
+    - name:
+        text: M6 frozen API contract completeness, threel verify 6 checks, and diff
+          sanitization audit
+        truncated: false
+      result: passed
+      note: null
+  checks_truncated: false
+  known_limits: []
+  known_limits_truncated: false
+  review: null
+  submitted_at: 2026-11-30T19:49:14.301Z
+blockers: []
+verification:
+  candidate_id: bfc654da9997b35c67f395954b23ff2df0076e49
+  identity_provider: skill-coordinated
+  verifier_execution_ref: m6-verify-hydrogen-02
+  iteration: 1
+  attempt: 1
+  assurance: skill-coordinated
+  verdict: pass
+  checks:
+    - id: m6-go-db-eval-bookdistill-and-build
+      name:
+        text: M6 Go database migrations, persistent Agronomy Bench evaluation,
+          bookdistill tenant/path isolation & rolling memory,
+          handler/container/router tests and server build
+        truncated: false
+      argv_display:
+        - text: -NoProfile
+          truncated: false
+        - text: -Command
+          truncated: false
+        - text: git archive --format=tar HEAD | ssh -o BatchMode=yes linux5
+            'SCRIPT=/tmp/m6-run-$$.sh; echo
+            c2V0IC1ldW8gcGlwZWZhaWwKbWtkaXIgLXAgL3RtcC9zcmMKdGFyIC14ZiAtIC1DIC90bXAvc3JjCmNkIC90bXAvc3JjCmdvIHRlc3QgLWNvdW50PTEgLXYgLi9pbnRlcm5hbC9jcm9wY2Fub24vYm9va2Rpc3RpbGwvLi4uCmdvIHRlc3QgLWNvdW50PTEgLXYgLXJ1biAnVGVzdC4qRXZhbHVhdGlvbnxUZXN0LipCb29rRGlzdGlsbHxUZXN0LipBZ3Jvbm9teXxUZXN0LipSb2xsaW5nTWVtb3J5fFRlc3QuKlNjaGVtYXxUZXN0LipNaWdyYXRpb258VGVzdC4qRGF0YXNldHxUZXN0LipUZW5hbnRJbmZyYXN0cnVjdHVyZVJvdXRlc0RlY2xhcmVTcGVjaWZpY0NhcGFiaWxpdGllcycgLi9pbnRlcm5hbC9kYXRhYmFzZS8uLi4gLi9pbnRlcm5hbC9jb250YWluZXIvLi4uIC4vaW50ZXJuYWwvaGFuZGxlciAuL2ludGVybmFsL2FwcGxpY2F0aW9uL3NlcnZpY2UgLi9pbnRlcm5hbC9yb3V0ZXIKZ28gYnVpbGQgLW8gL3RtcC9jcm9wY2Fub24tc2VydmVyIC4vY21kL3NlcnZlcgpybSAtZiAvdG1wL2Nyb3BjYW5vbi1zZXJ2ZXI=
+            | base64 -d > $SCRIPT; docker run --rm -i -e CGO_ENABLED=1 -e
+            GOPROXY=https://goproxy.cn,direct -v cropcanon_gomod:/go/pkg/mod -v
+            cropcanon_gocache:/root/.cache/go-build -v $SCRIPT:/tmp/m6-run.sh:ro
+            cropcanon-golang:1.26-bookworm bash /tmp/m6-run.sh; CODE=$?; rm -f
+            $SCRIPT; exit $CODE'
+          truncated: false
+      argv_truncated: false
+      cwd_ref: .
+      status: passed
+      exit_code: 0
+      duration_ms: 53369
+    - id: m6-contract-and-threel-verify
+      name:
+        text: M6 frozen API contract completeness, threel verify 6 checks, and diff
+          sanitization audit
+        truncated: false
+      argv_display:
+        - text: -NoProfile
+          truncated: false
+        - text: -Command
+          truncated: false
+        - text: if (-not (Test-Path 'docs/api/cropcanon-v1-contract.md')) { throw 'Missing
+            docs/api/cropcanon-v1-contract.md' }; node
+            threel verify
+            --root .; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; $diff =
+            git diff 3f6b52220fa8b2acdebf94b0343633b52393a622..HEAD; if ($diff
+            -match '<local-user>|172\.21\.72\.28|linux5|C:\\Users|D:\\user') { throw
+            'Sensitive pattern detected in M6 commit diff' }
+          truncated: false
+      argv_truncated: false
+      cwd_ref: .
+      status: passed
+      exit_code: 0
+      duration_ms: 3896
+  summary:
+    text: "Independent read-only audit of HEAD
+      bfc654da9997b35c67f395954b23ff2df0076e49 passed: both Runtime check log
+      SHA-256 hashes (6a423e0e... and 79d34fd1...) and test outputs verified,
+      book-distill multi-tenant isolation & path confinement verified across
+      distiller/handler/router/container, DatasetService tenant scoping
+      verified, evaluationMemoryStorage completely retired,
+      docs/api/cropcanon-v1-contract.md sections 1-7 verified line-by-line
+      against M1-M6 Go/Python/YAML code, and git diff hygiene verified clean."
+    truncated: false
+  risks: []
+  risks_truncated: false
+  completed_at: 2026-11-30T19:59:42.759Z
+history: []
+history_overflow:
+  dropped_entries: 0
+  first_dropped_at: null
+  last_dropped_at: null
+  outcome_counts:
+    pass: 0
+    fail: 0
+    blocked: 0
+    execution-error: 0
+    recovery: 0
+verification_result: pass
+verification_report: verification.md
+archived: true
+created_at: 2026-11-30T19:49:14.301Z
