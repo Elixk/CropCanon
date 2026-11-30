@@ -1,8 +1,11 @@
 package handler
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	stderrors "errors"
+	"io"
 	"net/http"
 	"strings"
 
@@ -23,10 +26,25 @@ type EvaluationHandler struct {
 
 // NewEvaluationHandler creates a new EvaluationHandler instance
 func NewEvaluationHandler(evaluationService interfaces.EvaluationService) *EvaluationHandler {
+	return NewEvaluationHandlerWithDistiller(evaluationService, bookdistill.NewDistiller(nil, ""))
+}
+
+// NewEvaluationHandlerWithDistiller creates an EvaluationHandler with an injected Distiller instance.
+func NewEvaluationHandlerWithDistiller(evaluationService interfaces.EvaluationService, distiller *bookdistill.Distiller) *EvaluationHandler {
+	if distiller == nil {
+		distiller = bookdistill.NewDistiller(nil, "")
+	}
 	return &EvaluationHandler{
 		evaluationService: evaluationService,
-		bookDistiller:     bookdistill.NewDistiller(nil, ""),
+		bookDistiller:     distiller,
 	}
+}
+
+func (e *EvaluationHandler) getBookDistiller() *bookdistill.Distiller {
+	if e != nil && e.bookDistiller != nil {
+		return e.bookDistiller
+	}
+	return bookdistill.NewDistiller(nil, "")
 }
 
 func evaluationContextWithTenant(c *gin.Context) (context.Context, uint64, bool) {
@@ -269,25 +287,51 @@ func (e *EvaluationHandler) ImportDataset(c *gin.Context) {
 
 // RunBookDistill triggers or resumes rolling-memory monograph distillation with SHA-256 checkpoint verification.
 func (e *EvaluationHandler) RunBookDistill(c *gin.Context) {
-	ctx, _, ok := evaluationContextWithTenant(c)
-	if !ok {
+	ctx, tenantID, ok := evaluationContextWithTenant(c)
+	if !ok || tenantID == 0 {
 		c.Error(errors.NewUnauthorizedError("Unauthorized"))
 		return
 	}
 
-	var req bookdistill.DistillRequest
-	if err := c.ShouldBindJSON(&req); err != nil {
+	if _, hasQueryCP := c.GetQuery("checkpoint_dir"); hasQueryCP {
+		c.Error(errors.NewBadRequestError("checkpoint_dir override is not permitted"))
+		return
+	}
+
+	if c.Request == nil || c.Request.Body == nil {
+		c.Error(errors.NewBadRequestError("Invalid book-distill request"))
+		return
+	}
+	rawBody, err := io.ReadAll(c.Request.Body)
+	if err != nil {
 		c.Error(errors.NewBadRequestError("Invalid book-distill request").WithDetails(err.Error()))
 		return
 	}
 
-	distiller := e.bookDistiller
-	if distiller == nil {
-		distiller = bookdistill.NewDistiller(nil, "")
+	var rawFields map[string]json.RawMessage
+	if err := json.Unmarshal(rawBody, &rawFields); err != nil {
+		c.Error(errors.NewBadRequestError("Invalid book-distill request").WithDetails(err.Error()))
+		return
+	}
+	if _, hasBodyCP := rawFields["checkpoint_dir"]; hasBodyCP {
+		c.Error(errors.NewBadRequestError("checkpoint_dir override is not permitted"))
+		return
 	}
 
-	res, err := distiller.Distill(ctx, req)
+	var req bookdistill.DistillRequest
+	if err := json.Unmarshal(rawBody, &req); err != nil {
+		c.Error(errors.NewBadRequestError("Invalid book-distill request").WithDetails(err.Error()))
+		return
+	}
+	req.TenantID = tenantID
+	req.CheckpointDir = ""
+
+	res, err := e.getBookDistiller().Distill(ctx, req)
 	if err != nil {
+		if stderrors.Is(err, bookdistill.ErrTenantMismatch) {
+			c.Error(errors.NewForbiddenError("Forbidden"))
+			return
+		}
 		c.Error(errors.NewBadRequestError("Book distillation stopped or failed").WithDetails(err.Error()))
 		return
 	}
@@ -300,10 +344,26 @@ func (e *EvaluationHandler) RunBookDistill(c *gin.Context) {
 
 // GetBookDistillStatus retrieves the persisted SHA-256 checkpoint status for a monograph distillation job.
 func (e *EvaluationHandler) GetBookDistillStatus(c *gin.Context) {
-	_, _, ok := evaluationContextWithTenant(c)
-	if !ok {
+	_, tenantID, ok := evaluationContextWithTenant(c)
+	if !ok || tenantID == 0 {
 		c.Error(errors.NewUnauthorizedError("Unauthorized"))
 		return
+	}
+
+	if _, hasQueryCP := c.GetQuery("checkpoint_dir"); hasQueryCP {
+		c.Error(errors.NewBadRequestError("checkpoint_dir override is not permitted"))
+		return
+	}
+	if c.Request != nil && c.Request.Body != nil && c.Request.ContentLength != 0 {
+		if rawBody, err := io.ReadAll(c.Request.Body); err == nil && len(bytes.TrimSpace(rawBody)) > 0 {
+			var rawFields map[string]json.RawMessage
+			if json.Unmarshal(rawBody, &rawFields) == nil {
+				if _, hasBodyCP := rawFields["checkpoint_dir"]; hasBodyCP {
+					c.Error(errors.NewBadRequestError("checkpoint_dir override is not permitted"))
+					return
+				}
+			}
+		}
 	}
 
 	bookID := strings.TrimSpace(c.Param("book_id"))
@@ -315,13 +375,16 @@ func (e *EvaluationHandler) GetBookDistillStatus(c *gin.Context) {
 		return
 	}
 
-	distiller := e.bookDistiller
-	if distiller == nil {
-		distiller = bookdistill.NewDistiller(nil, "")
-	}
-
-	state, err := distiller.LoadCheckpoint(secutils.SanitizeForLog(bookID), c.Query("checkpoint_dir"))
+	state, err := e.getBookDistiller().LoadCheckpoint(tenantID, secutils.SanitizeForLog(bookID), "")
 	if err != nil {
+		if stderrors.Is(err, bookdistill.ErrTenantMismatch) {
+			c.Error(errors.NewForbiddenError("Forbidden"))
+			return
+		}
+		if stderrors.Is(err, bookdistill.ErrInvalidBookPath) {
+			c.Error(errors.NewBadRequestError("Invalid book_id"))
+			return
+		}
 		c.Error(errors.NewNotFoundError("Book distillation checkpoint not found"))
 		return
 	}

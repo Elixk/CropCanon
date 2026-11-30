@@ -35,6 +35,10 @@ var (
 	ErrSHA256Mismatch = errors.New("bookdistill: input content SHA-256 does not match existing checkpoint; rerun with reset=true")
 	// ErrInterrupted indicates the distillation job was intentionally stopped at a page boundary.
 	ErrInterrupted = errors.New("bookdistill: distillation interrupted at checkpoint boundary")
+	// ErrTenantMismatch indicates a checkpoint's persisted tenant_id does not match the caller's tenant_id.
+	ErrTenantMismatch = errors.New("bookdistill: checkpoint tenant_id does not match request tenant_id")
+	// ErrInvalidBookPath indicates a book_id or checkpoint path failed confinement validation.
+	ErrInvalidBookPath = errors.New("bookdistill: invalid or unconfined checkpoint path")
 )
 
 // PageGistEntry holds a single page gist in the rolling window.
@@ -85,6 +89,7 @@ type PageCheckpointRecord struct {
 
 // CheckpointState is the durable on-disk JSON state saved atomically after every completed page.
 type CheckpointState struct {
+	TenantID             uint64                 `json:"tenant_id,omitempty"`
 	BookID               string                 `json:"book_id"`
 	BookTitle            string                 `json:"book_title"`
 	CropDomain           string                 `json:"crop_domain,omitempty"`
@@ -145,12 +150,13 @@ type DistillationResult struct {
 
 // DistillRequest configures a book distillation execution.
 type DistillRequest struct {
+	TenantID      uint64   `json:"-"`
 	BookID        string   `json:"book_id"`
 	BookTitle     string   `json:"book_title"`
 	CropDomain    string   `json:"crop_domain,omitempty"`
 	Pages         []string `json:"pages"`
 	RawFileBytes  []byte   `json:"-"`
-	CheckpointDir string   `json:"checkpoint_dir,omitempty"`
+	CheckpointDir string   `json:"-"`
 	Reset         bool     `json:"reset,omitempty"`
 	StopAfterPage int      `json:"stop_after_page,omitempty"`
 }
@@ -326,24 +332,70 @@ func BuildUnderstandingPrompt(bookTitle string, pageNum int, totalPages int, pre
 	)
 }
 
-func (d *Distiller) checkpointPath(dir, bookID string) string {
-	safeID := regexp.MustCompile(`[^a-zA-Z0-9._-]+`).ReplaceAllString(strings.TrimSpace(bookID), "_")
-	if safeID == "" {
-		safeID = "monograph"
+var unsafeBookIDCharsRe = regexp.MustCompile(`[^a-zA-Z0-9._-]+`)
+
+// SanitizeBookID strips directory separators, traversal tokens, and unsafe filename characters.
+func SanitizeBookID(bookID string) string {
+	cleaned := strings.TrimSpace(bookID)
+	cleaned = strings.ReplaceAll(cleaned, "\\", "_")
+	cleaned = strings.ReplaceAll(cleaned, "/", "_")
+	for strings.Contains(cleaned, "..") {
+		cleaned = strings.ReplaceAll(cleaned, "..", "_")
 	}
-	return filepath.Join(dir, safeID+".checkpoint.json")
+	safeID := unsafeBookIDCharsRe.ReplaceAllString(cleaned, "_")
+	safeID = strings.Trim(safeID, "._-")
+	if safeID == "" || safeID == "." || safeID == ".." {
+		return "monograph"
+	}
+	return safeID
 }
 
-// LoadCheckpoint reads an existing checkpoint for bookID from checkpointDir.
-func (d *Distiller) LoadCheckpoint(bookID string, checkpointDir string) (*CheckpointState, error) {
-	d.mu.RLock()
-	defer d.mu.RUnlock()
+func verifyPathConfinement(baseDir string, targetPath string, requireDirectChild bool) (string, error) {
+	absBase, err := filepath.Abs(baseDir)
+	if err != nil {
+		return "", fmt.Errorf("%w: %v", ErrInvalidBookPath, err)
+	}
+	absTarget, err := filepath.Abs(targetPath)
+	if err != nil {
+		return "", fmt.Errorf("%w: %v", ErrInvalidBookPath, err)
+	}
+	rel, err := filepath.Rel(absBase, absTarget)
+	if err != nil {
+		return "", fmt.Errorf("%w: %v", ErrInvalidBookPath, err)
+	}
+	if rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
+		return "", fmt.Errorf("%w: target escapes base directory", ErrInvalidBookPath)
+	}
+	if requireDirectChild && strings.Contains(rel, string(filepath.Separator)) {
+		return "", fmt.Errorf("%w: target must reside directly inside tenant directory", ErrInvalidBookPath)
+	}
+	return absTarget, nil
+}
 
-	dir := strings.TrimSpace(checkpointDir)
+func (d *Distiller) checkpointPath(baseDir string, tenantID uint64, bookID string) (string, error) {
+	dir := strings.TrimSpace(baseDir)
 	if dir == "" {
 		dir = d.checkpointDir
 	}
-	cpPath := d.checkpointPath(dir, bookID)
+	tenantDirCandidate := filepath.Join(dir, fmt.Sprintf("tenant_%d", tenantID))
+	absTenantDir, err := verifyPathConfinement(dir, tenantDirCandidate, true)
+	if err != nil {
+		return "", err
+	}
+	safeID := SanitizeBookID(bookID)
+	cpCandidate := filepath.Join(absTenantDir, safeID+".checkpoint.json")
+	return verifyPathConfinement(absTenantDir, cpCandidate, true)
+}
+
+// LoadCheckpoint reads an existing tenant-scoped checkpoint for bookID and verifies tenant ownership.
+func (d *Distiller) LoadCheckpoint(tenantID uint64, bookID string, checkpointDir string) (*CheckpointState, error) {
+	d.mu.RLock()
+	defer d.mu.RUnlock()
+
+	cpPath, err := d.checkpointPath(checkpointDir, tenantID, bookID)
+	if err != nil {
+		return nil, err
+	}
 	data, err := os.ReadFile(cpPath)
 	if err != nil {
 		return nil, err
@@ -351,6 +403,9 @@ func (d *Distiller) LoadCheckpoint(bookID string, checkpointDir string) (*Checkp
 	var state CheckpointState
 	if err := json.Unmarshal(data, &state); err != nil {
 		return nil, fmt.Errorf("failed to parse checkpoint %s: %w", cpPath, err)
+	}
+	if state.TenantID != tenantID {
+		return nil, fmt.Errorf("%w: checkpoint tenant %d != requested tenant %d", ErrTenantMismatch, state.TenantID, tenantID)
 	}
 	return &state, nil
 }
@@ -379,10 +434,11 @@ func (d *Distiller) Distill(ctx context.Context, req DistillRequest) (*Distillat
 	if len(req.Pages) == 0 {
 		return nil, errors.New("bookdistill: pages cannot be empty")
 	}
-	bookID := strings.TrimSpace(req.BookID)
-	if bookID == "" {
-		bookID = "default-monograph"
+	rawBookID := strings.TrimSpace(req.BookID)
+	if rawBookID == "" {
+		rawBookID = "default-monograph"
 	}
+	bookID := SanitizeBookID(rawBookID)
 	bookTitle := strings.TrimSpace(req.BookTitle)
 	if bookTitle == "" {
 		bookTitle = bookID
@@ -391,7 +447,10 @@ func (d *Distiller) Distill(ctx context.Context, req DistillRequest) (*Distillat
 	if dir == "" {
 		dir = d.checkpointDir
 	}
-	cpPath := d.checkpointPath(dir, bookID)
+	cpPath, err := d.checkpointPath(dir, req.TenantID, rawBookID)
+	if err != nil {
+		return nil, err
+	}
 
 	var contentSHA string
 	if len(req.RawFileBytes) > 0 {
@@ -407,7 +466,14 @@ func (d *Distiller) Distill(ctx context.Context, req DistillRequest) (*Distillat
 	var state *CheckpointState
 	resumedFromPage := 0
 
-	if existing, err := d.LoadCheckpoint(bookID, dir); err == nil && existing != nil {
+	existing, loadErr := d.LoadCheckpoint(req.TenantID, rawBookID, dir)
+	if loadErr != nil && !errors.Is(loadErr, os.ErrNotExist) {
+		return nil, loadErr
+	}
+	if loadErr == nil && existing != nil {
+		if existing.TenantID != req.TenantID {
+			return nil, fmt.Errorf("%w: checkpoint tenant %d != request tenant %d", ErrTenantMismatch, existing.TenantID, req.TenantID)
+		}
 		if existing.ContentSHA256 != contentSHA {
 			return nil, fmt.Errorf("%w (checkpoint=%s, current=%s)", ErrSHA256Mismatch, existing.ContentSHA256, contentSHA)
 		}
@@ -415,6 +481,7 @@ func (d *Distiller) Distill(ctx context.Context, req DistillRequest) (*Distillat
 		resumedFromPage = existing.LastCompletedPage
 	} else {
 		state = &CheckpointState{
+			TenantID:      req.TenantID,
 			BookID:        bookID,
 			BookTitle:     bookTitle,
 			CropDomain:    strings.TrimSpace(req.CropDomain),

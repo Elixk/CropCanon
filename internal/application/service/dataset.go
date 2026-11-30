@@ -261,7 +261,17 @@ func ParseAgronomyBenchDataset(datasetID string, format string, payload []byte) 
 	return pairs, nil
 }
 
-// ImportDataset parses and registers an Agronomy Bench dataset under datasetID.
+func importedDatasetKey(ctx context.Context, datasetID string) string {
+	var tenantID uint64
+	if ctx != nil {
+		if tid, ok := types.TenantIDFromContext(ctx); ok {
+			tenantID = tid
+		}
+	}
+	return fmt.Sprintf("%d:%s", tenantID, strings.TrimSpace(datasetID))
+}
+
+// ImportDataset parses and registers an Agronomy Bench dataset under tenant-scoped datasetID.
 func (d *DatasetService) ImportDataset(ctx context.Context, datasetID string, format string, payload []byte) ([]*types.QAPair, error) {
 	datasetID = strings.TrimSpace(datasetID)
 	if datasetID == "" {
@@ -271,29 +281,37 @@ func (d *DatasetService) ImportDataset(ctx context.Context, datasetID string, fo
 	if err != nil {
 		return nil, err
 	}
+	key := importedDatasetKey(ctx, datasetID)
 	d.mu.Lock()
 	if d.imported == nil {
 		d.imported = make(map[string][]*types.QAPair)
 	}
-	d.imported[datasetID] = pairs
+	d.imported[key] = pairs
 	d.mu.Unlock()
 	logger.Infof(ctx, "Imported Agronomy Bench dataset %s (format=%s) with %d cases", datasetID, NormalizeAgronomyDatasetFormat(format), len(pairs))
 	return pairs, nil
 }
 
-// GetDatasetByID retrieves QA pairs from dataset by ID.
+// GetDatasetByID retrieves QA pairs from dataset by tenant-scoped ID.
 func (d *DatasetService) GetDatasetByID(ctx context.Context, datasetID string) ([]*types.QAPair, error) {
 	logger.Info(ctx, "Start getting dataset by ID")
 	logger.Infof(ctx, "Getting dataset with ID: %s", datasetID)
 
+	trimmedID := strings.TrimSpace(datasetID)
+	key := importedDatasetKey(ctx, trimmedID)
+
 	d.mu.RLock()
-	if pairs, ok := d.imported[datasetID]; ok && len(pairs) > 0 {
+	if pairs, ok := d.imported[key]; ok && len(pairs) > 0 {
 		cloned := make([]*types.QAPair, len(pairs))
 		copy(cloned, pairs)
 		d.mu.RUnlock()
 		return cloned, nil
 	}
 	d.mu.RUnlock()
+
+	if trimmedID != "" && !strings.EqualFold(trimmedID, "default") {
+		return nil, fmt.Errorf("dataset %q not found for tenant", trimmedID)
+	}
 
 	dataset := DefaultDataset()
 	dataset.PrintStats(ctx)

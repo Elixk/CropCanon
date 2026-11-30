@@ -143,6 +143,19 @@ func TestDatasetImportAllAgronomyBenchFormats(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, pairs4, 1)
 	require.Equal(t, types.DatasetFormatStats, pairs4[0].DatasetFormat)
+
+	// 5. Multi-tenant dataset isolation: Tenant 10's imported dataset cannot leak to Tenant 20
+	ctxTenant10 := context.WithValue(context.Background(), types.TenantIDContextKey, uint64(10))
+	ctxTenant20 := context.WithValue(context.Background(), types.TenantIDContextKey, uint64(20))
+	_, err = ds.ImportDataset(ctxTenant10, "tenant-private-bench", "SugarcaneLit", sugarcaneJSONL)
+	require.NoError(t, err)
+
+	gotTenant10, err := ds.GetDatasetByID(ctxTenant10, "tenant-private-bench")
+	require.NoError(t, err)
+	require.Len(t, gotTenant10, 2)
+
+	_, err = ds.GetDatasetByID(ctxTenant20, "tenant-private-bench")
+	require.ErrorContains(t, err, "not found for tenant")
 }
 
 func TestEvaluationPersistenceAcrossRestartAndCrossVersionComparison(t *testing.T) {

@@ -5,6 +5,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -155,4 +157,74 @@ func TestRollingMemoryWindowBoundsAndEvery20PageCompression(t *testing.T) {
 		require.NotEmpty(t, draft.PageCitations)
 	}
 	require.False(t, errors.Is(err, ErrInterrupted))
+}
+
+func TestDistillerMultiTenantIsolationAndPathConfinement(t *testing.T) {
+	baseDir := t.TempDir()
+	distiller := NewDistiller(nil, baseDir)
+
+	// 1. Same book_id across Tenant 101 and Tenant 202 with different content: zero SHA-256 collision, separate tenant_<id> dirs
+	resA, err := distiller.Distill(context.Background(), DistillRequest{
+		TenantID:   101,
+		BookID:     "shared-sugarcane-handbook",
+		BookTitle:  "Tenant A Sugarcane Handbook",
+		CropDomain: "sugarcane",
+		Pages:      []string{"# 第一章 桂糖42号\n亩产 6.80 吨。"},
+	})
+	require.NoError(t, err)
+
+	resB, err := distiller.Distill(context.Background(), DistillRequest{
+		TenantID:   202,
+		BookID:     "shared-sugarcane-handbook",
+		BookTitle:  "Tenant B Rice Handbook",
+		CropDomain: "rice",
+		Pages:      []string{"# 第一章 野香优莉丝\n亩产 0.58 吨。"},
+	})
+	require.NoError(t, err)
+	require.NotEqual(t, resA.ContentSHA256, resB.ContentSHA256)
+	require.Contains(t, resA.CheckpointPath, filepath.Join("tenant_101", "shared-sugarcane-handbook.checkpoint.json"))
+	require.Contains(t, resB.CheckpointPath, filepath.Join("tenant_202", "shared-sugarcane-handbook.checkpoint.json"))
+
+	// Tenant 303 has no checkpoint for shared-sugarcane-handbook
+	_, err = distiller.LoadCheckpoint(303, "shared-sugarcane-handbook", baseDir)
+	require.ErrorIs(t, err, os.ErrNotExist)
+
+	// Fail-closed tenant_id verification if a checkpoint file belongs to another tenant
+	rawCheckpointA, err := os.ReadFile(resA.CheckpointPath)
+	require.NoError(t, err)
+	tenant303Dir := filepath.Join(baseDir, "tenant_303")
+	require.NoError(t, os.MkdirAll(tenant303Dir, 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(tenant303Dir, "shared-sugarcane-handbook.checkpoint.json"), rawCheckpointA, 0o600))
+
+	_, err = distiller.LoadCheckpoint(303, "shared-sugarcane-handbook", baseDir)
+	require.ErrorIs(t, err, ErrTenantMismatch)
+
+	_, err = distiller.Distill(context.Background(), DistillRequest{
+		TenantID: 303,
+		BookID:   "shared-sugarcane-handbook",
+		Pages:    []string{"# 第一章 桂糖42号\n亩产 6.80 吨。"},
+	})
+	require.ErrorIs(t, err, ErrTenantMismatch)
+
+	// 2. Traversal book_id ("../../escape") stays strictly confined inside <base>/tenant_101/
+	resTraversal, err := distiller.Distill(context.Background(), DistillRequest{
+		TenantID:   101,
+		BookID:     "../../escape",
+		BookTitle:  "Traversal Attempt",
+		CropDomain: "sugarcane",
+		Pages:      []string{"Safe page text"},
+	})
+	require.NoError(t, err)
+
+	absTenant101, err := filepath.Abs(filepath.Join(baseDir, "tenant_101"))
+	require.NoError(t, err)
+	rel, err := filepath.Rel(absTenant101, resTraversal.CheckpointPath)
+	require.NoError(t, err)
+	require.Equal(t, "escape.checkpoint.json", rel)
+	_, statOutsideErr := os.Stat(filepath.Join(baseDir, "escape.checkpoint.json"))
+	require.ErrorIs(t, statOutsideErr, os.ErrNotExist)
+
+	// Direct confinement guard rejects escaping paths
+	_, err = verifyPathConfinement(absTenant101, filepath.Join(absTenant101, "..", "escape.checkpoint.json"), true)
+	require.ErrorIs(t, err, ErrInvalidBookPath)
 }

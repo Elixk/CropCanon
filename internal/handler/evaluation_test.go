@@ -6,9 +6,14 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strconv"
 	"testing"
 
+	"github.com/Tencent/WeKnora/internal/cropcanon/bookdistill"
 	"github.com/Tencent/WeKnora/internal/errors"
+	"github.com/Tencent/WeKnora/internal/middleware"
 	"github.com/Tencent/WeKnora/internal/types"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/require"
@@ -99,10 +104,21 @@ func TestEvaluationHandlerCompareAndImportDataset(t *testing.T) {
 	svc.runs["run-2"] = &types.EvaluationDetail{
 		Task: &types.EvaluationTask{ID: "run-2", TenantID: 7, DatasetID: "sugarcane-bench"},
 	}
-	h := NewEvaluationHandler(svc)
+	cpDir := t.TempDir()
+	h := NewEvaluationHandlerWithDistiller(svc, bookdistill.NewDistiller(nil, cpDir))
 
 	r := gin.New()
+	r.Use(middleware.ErrorHandler())
 	r.Use(func(c *gin.Context) {
+		if hdr := c.GetHeader("X-Test-Tenant-ID"); hdr != "" {
+			if parsed, err := strconv.ParseUint(hdr, 10, 64); err == nil {
+				if parsed > 0 {
+					c.Set(string(types.TenantIDContextKey), parsed)
+				}
+				c.Next()
+				return
+			}
+		}
 		c.Set(string(types.TenantIDContextKey), uint64(7))
 		c.Next()
 	})
@@ -110,6 +126,8 @@ func TestEvaluationHandlerCompareAndImportDataset(t *testing.T) {
 	r.POST("/api/v1/evaluation/runs/compare", h.CompareEvaluationRuns)
 	r.POST("/api/v1/evaluation/datasets/import", h.ImportDataset)
 	r.GET("/api/v1/evaluation/runs", h.ListEvaluationRuns)
+	r.POST("/api/v1/evaluation/book-distill", h.RunBookDistill)
+	r.GET("/api/v1/evaluation/book-distill/:book_id", h.GetBookDistillStatus)
 	r.POST("/api/v1/cropcanon/book-distill", h.RunBookDistill)
 	r.GET("/api/v1/cropcanon/book-distill/:book_id/status", h.GetBookDistillStatus)
 
@@ -142,15 +160,13 @@ func TestEvaluationHandlerCompareAndImportDataset(t *testing.T) {
 	r.ServeHTTP(w3, req3)
 	require.Equal(t, http.StatusOK, w3.Code)
 
-	// 4. POST book-distill & GET status
-	cpDir := t.TempDir()
+	// 4. POST book-distill & GET status (server-managed tenant-scoped checkpoint)
 	w4 := httptest.NewRecorder()
 	body4, _ := json.Marshal(map[string]any{
-		"book_id":        "book-sc-1",
-		"book_title":     "甘蔗栽培学",
-		"crop_domain":    "sugarcane",
-		"pages":          []string{"# 第一章 甘蔗品种\nROC22亩产6.45吨。", "第二页：宿根蔗管理技术。"},
-		"checkpoint_dir": cpDir,
+		"book_id":     "book-sc-1",
+		"book_title":  "甘蔗栽培学",
+		"crop_domain": "sugarcane",
+		"pages":       []string{"# 第一章 甘蔗品种\nROC22亩产6.45吨。", "第二页：宿根蔗管理技术。"},
 	})
 	req4 := httptest.NewRequest(http.MethodPost, "/api/v1/cropcanon/book-distill", bytes.NewReader(body4))
 	req4.Header.Set("Content-Type", "application/json")
@@ -158,7 +174,128 @@ func TestEvaluationHandlerCompareAndImportDataset(t *testing.T) {
 	require.Equal(t, http.StatusOK, w4.Code)
 
 	w5 := httptest.NewRecorder()
-	req5 := httptest.NewRequest(http.MethodGet, "/api/v1/cropcanon/book-distill/book-sc-1/status?checkpoint_dir="+cpDir, nil)
+	req5 := httptest.NewRequest(http.MethodGet, "/api/v1/cropcanon/book-distill/book-sc-1/status", nil)
 	r.ServeHTTP(w5, req5)
 	require.Equal(t, http.StatusOK, w5.Code)
+}
+
+func TestEvaluationHandlerBookDistillSecurityAndTenantIsolation(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	cpBase := t.TempDir()
+	h := NewEvaluationHandlerWithDistiller(newFakeEvaluationService(), bookdistill.NewDistiller(nil, cpBase))
+
+	r := gin.New()
+	r.Use(middleware.ErrorHandler())
+	r.Use(func(c *gin.Context) {
+		if hdr := c.GetHeader("X-Test-Tenant-ID"); hdr != "" {
+			if parsed, err := strconv.ParseUint(hdr, 10, 64); err == nil && parsed > 0 {
+				c.Set(string(types.TenantIDContextKey), parsed)
+			}
+		}
+		c.Next()
+	})
+	r.POST("/api/v1/cropcanon/book-distill", h.RunBookDistill)
+	r.GET("/api/v1/cropcanon/book-distill/:book_id/status", h.GetBookDistillStatus)
+	r.POST("/api/v1/evaluation/book-distill", h.RunBookDistill)
+	r.GET("/api/v1/evaluation/book-distill/:book_id", h.GetBookDistillStatus)
+
+	// 1. Missing/zero tenantID must be rejected with 401 Unauthorized
+	wUnauth := httptest.NewRecorder()
+	reqUnauth := httptest.NewRequest(http.MethodPost, "/api/v1/cropcanon/book-distill",
+		bytes.NewBufferString(`{"book_id":"b1","pages":["p1"]}`))
+	reqUnauth.Header.Set("Content-Type", "application/json")
+	r.ServeHTTP(wUnauth, reqUnauth)
+	require.Equal(t, http.StatusUnauthorized, wUnauth.Code)
+
+	// 2. Client supplying checkpoint_dir in POST body or GET query must fail with 400 Bad Request
+	wBadPostBody := httptest.NewRecorder()
+	reqBadPostBody := httptest.NewRequest(http.MethodPost, "/api/v1/cropcanon/book-distill",
+		bytes.NewBufferString(`{"book_id":"b1","pages":["p1"],"checkpoint_dir":"../escape"}`))
+	reqBadPostBody.Header.Set("Content-Type", "application/json")
+	reqBadPostBody.Header.Set("X-Test-Tenant-ID", "10")
+	r.ServeHTTP(wBadPostBody, reqBadPostBody)
+	require.Equal(t, http.StatusBadRequest, wBadPostBody.Code)
+	require.Contains(t, wBadPostBody.Body.String(), "checkpoint_dir override is not permitted")
+
+	wBadPostQuery := httptest.NewRecorder()
+	reqBadPostQuery := httptest.NewRequest(http.MethodPost, "/api/v1/evaluation/book-distill?checkpoint_dir=/tmp/evil",
+		bytes.NewBufferString(`{"book_id":"b1","pages":["p1"]}`))
+	reqBadPostQuery.Header.Set("Content-Type", "application/json")
+	reqBadPostQuery.Header.Set("X-Test-Tenant-ID", "10")
+	r.ServeHTTP(wBadPostQuery, reqBadPostQuery)
+	require.Equal(t, http.StatusBadRequest, wBadPostQuery.Code)
+	require.Contains(t, wBadPostQuery.Body.String(), "checkpoint_dir override is not permitted")
+
+	wBadGetQuery := httptest.NewRecorder()
+	reqBadGetQuery := httptest.NewRequest(http.MethodGet, "/api/v1/cropcanon/book-distill/b1/status?checkpoint_dir=../escape", nil)
+	reqBadGetQuery.Header.Set("X-Test-Tenant-ID", "10")
+	r.ServeHTTP(wBadGetQuery, reqBadGetQuery)
+	require.Equal(t, http.StatusBadRequest, wBadGetQuery.Code)
+	require.Contains(t, wBadGetQuery.Body.String(), "checkpoint_dir override is not permitted")
+
+	// 3. Tenant A (10) distills "shared-monograph"; Tenant B (20) cannot read Tenant A's status (404) and can distill same book_id with zero SHA-256 collision
+	wTenantA := httptest.NewRecorder()
+	reqTenantA := httptest.NewRequest(http.MethodPost, "/api/v1/cropcanon/book-distill",
+		bytes.NewBufferString(`{"book_id":"shared-monograph","book_title":"Tenant A Book","pages":["Tenant A page 1 content"]}`))
+	reqTenantA.Header.Set("Content-Type", "application/json")
+	reqTenantA.Header.Set("X-Test-Tenant-ID", "10")
+	r.ServeHTTP(wTenantA, reqTenantA)
+	require.Equal(t, http.StatusOK, wTenantA.Code)
+
+	wTenantBPeek := httptest.NewRecorder()
+	reqTenantBPeek := httptest.NewRequest(http.MethodGet, "/api/v1/cropcanon/book-distill/shared-monograph/status", nil)
+	reqTenantBPeek.Header.Set("X-Test-Tenant-ID", "20")
+	r.ServeHTTP(wTenantBPeek, reqTenantBPeek)
+	require.Equal(t, http.StatusNotFound, wTenantBPeek.Code)
+
+	wTenantBPeekAlias := httptest.NewRecorder()
+	reqTenantBPeekAlias := httptest.NewRequest(http.MethodGet, "/api/v1/evaluation/book-distill/shared-monograph", nil)
+	reqTenantBPeekAlias.Header.Set("X-Test-Tenant-ID", "20")
+	r.ServeHTTP(wTenantBPeekAlias, reqTenantBPeekAlias)
+	require.Equal(t, http.StatusNotFound, wTenantBPeekAlias.Code)
+
+	wTenantB := httptest.NewRecorder()
+	reqTenantB := httptest.NewRequest(http.MethodPost, "/api/v1/evaluation/book-distill",
+		bytes.NewBufferString(`{"book_id":"shared-monograph","book_title":"Tenant B Book","pages":["Tenant B completely different page 1"]}`))
+	reqTenantB.Header.Set("Content-Type", "application/json")
+	reqTenantB.Header.Set("X-Test-Tenant-ID", "20")
+	r.ServeHTTP(wTenantB, reqTenantB)
+	require.Equal(t, http.StatusOK, wTenantB.Code)
+
+	var statusRespA, statusRespB struct {
+		Success bool                        `json:"success"`
+		Data    bookdistill.CheckpointState `json:"data"`
+	}
+	wGetA := httptest.NewRecorder()
+	reqGetA := httptest.NewRequest(http.MethodGet, "/api/v1/cropcanon/book-distill/shared-monograph/status", nil)
+	reqGetA.Header.Set("X-Test-Tenant-ID", "10")
+	r.ServeHTTP(wGetA, reqGetA)
+	require.Equal(t, http.StatusOK, wGetA.Code)
+	require.NoError(t, json.Unmarshal(wGetA.Body.Bytes(), &statusRespA))
+	require.Equal(t, uint64(10), statusRespA.Data.TenantID)
+	require.Equal(t, "Tenant A Book", statusRespA.Data.BookTitle)
+
+	wGetB := httptest.NewRecorder()
+	reqGetB := httptest.NewRequest(http.MethodGet, "/api/v1/evaluation/book-distill/shared-monograph", nil)
+	reqGetB.Header.Set("X-Test-Tenant-ID", "20")
+	r.ServeHTTP(wGetB, reqGetB)
+	require.Equal(t, http.StatusOK, wGetB.Code)
+	require.NoError(t, json.Unmarshal(wGetB.Body.Bytes(), &statusRespB))
+	require.Equal(t, uint64(20), statusRespB.Data.TenantID)
+	require.Equal(t, "Tenant B Book", statusRespB.Data.BookTitle)
+	require.NotEqual(t, statusRespA.Data.ContentSHA256, statusRespB.Data.ContentSHA256)
+
+	// 4. book_id traversal attempt ("../../escape") stays confined inside <cpBase>/tenant_10/
+	wTraversal := httptest.NewRecorder()
+	reqTraversal := httptest.NewRequest(http.MethodPost, "/api/v1/cropcanon/book-distill",
+		bytes.NewBufferString(`{"book_id":"../../escape","book_title":"Traversal","pages":["Page 1"]}`))
+	reqTraversal.Header.Set("Content-Type", "application/json")
+	reqTraversal.Header.Set("X-Test-Tenant-ID", "10")
+	r.ServeHTTP(wTraversal, reqTraversal)
+	require.Equal(t, http.StatusOK, wTraversal.Code)
+
+	_, outsideErr := os.Stat(filepath.Join(cpBase, "escape.checkpoint.json"))
+	require.ErrorIs(t, outsideErr, os.ErrNotExist)
+	_, insideErr := os.Stat(filepath.Join(cpBase, "tenant_10", "escape.checkpoint.json"))
+	require.NoError(t, insideErr)
 }
