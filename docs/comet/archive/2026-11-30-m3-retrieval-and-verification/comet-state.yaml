@@ -1,0 +1,203 @@
+schema: comet.native.v4
+name: m3-retrieval-and-verification
+language: zh-CN
+phase: archive
+status: done
+state_version: 1
+brief: brief.md
+spec_changes: []
+workspace:
+  isolation: worktree
+  change_branch: comet/supervisor/cropcanon-platform-v1/m3-retrieval-and-verification
+  target_branch: main
+  finish: merge
+loop:
+  stage: done
+  goal_cycle: 1
+  iteration: 1
+  attempt: 1
+  retry_epoch: 0
+  failed_iteration_count: 0
+  no_progress_count: 0
+  execution_failure_count: 0
+  previous_unresolved_ids: []
+  next_action: null
+acceptance:
+  - id: A3
+    source: brief.md
+    text: "**M3 农学检索、多跳与防幻觉核验**：单作物查询严格隔离他作物库且明确比较查询可跨作物桥接；基于
+      `Planteome`+甘蔗词典的同义词扩展在跨语种农学测试集上保持原词优先并提升召回；按需 SAG2 多跳在预算上限与 Reranker
+      异常时稳定 fail-open；前后双防幻觉核验对数值篡改、10 倍量级误差、否定词翻转与无证据 4 类测试桩实现 100%
+      拦截或拒答（拒答时清空引用），并经 SSE 输出 `verification` 结构化载荷。"
+    result: passed
+    reason:
+      text: "Verified router.go + crop_domain_route.go + search.go +
+        knowledgebase_search.go + postgres/repository.go (single-crop isolation,
+        cross-crop bridging, ParseRisk & version_status=superseded exclusion),
+        taxonomy.go + seed_entries.go + query_expansion.go (Planteome +
+        sugarcane weighted expansion keeping exact hit #1), multihop_sag2.go
+        (BM25 + reranker reuse, MaxRerankBudget cap, fail-open round-1
+        preservation), dpp_diversity.go + rerank.go (DPP page diversity +
+        recency boost), doc_outline.go + tool policy/registration wiring,
+        evidence_registry.go ([S1]/[S2] multi-turn stability), evidence_gate.go
+        (pre-LLM abstention & AgriStats preservation), post_verifier.go +
+        answer_verify.go + lettuce_hook.go (all 4 hallucination stubs caught
+        100% + fail-open LettuceDetect), and agent_stream_handler.go (SSE
+        verification event + citation clearing on abstention)."
+      truncated: false
+builder_handoff:
+  candidate_id: fd9a128ee605f4fdb1f70f3705622ef8dc4e0f8e
+  identity_provider: skill-coordinated
+  builder_execution_ref: alilas-carbon-m3-builder-1
+  iteration: 1
+  summary:
+    text: "Independent read-only verification passed for
+      m3-retrieval-and-verification (A3) at candidateCommit
+      fd9a128ee605f4fdb1f70f3705622ef8dc4e0f8e. Request review: M3 scope aligns
+      with brief.md (D6/R1-R3) and spec cropcanon-retrieval-verification/spec.md
+      (UI redesign deferred per D4/R4). Verified git HEAD, clean working tree,
+      author 安钰 <anyu@noreply.local>, 0 private paths/usernames/IPs/SSH
+      aliases/secrets/GPL/AGPL across fb2da13d..HEAD, both action 33 runtime
+      check logs (exit 0 with matching SHA-256), domain routing isolation &
+      cross-crop bridging with ParseRisk/superseded exclusions flowing through
+      SearchParams/RetrieveParams/Postgres SQL WHERE and Rerank
+      defense-in-depth, Planteome+sugarcane weighted taxonomy expansion
+      preserving exact-query top rank, on-demand SAG2 multi-hop with scoring
+      budget cap and fail-open fallback, DPP diversity + recency rerank,
+      doc_outline tool wiring/policies, pre/post dual anti-hallucination gate
+      (EvidenceGate pre-LLM short-circuit preserving AgriStatsResult, stable
+      [S1] EvidenceRegistry, 70-char quote + 1/1e3/1e6/1e9 1%-tolerance +
+      numeric/10x-magnitude/negation/undisclosed-zero catching, optional
+      fail-open LettuceDetect hook, and SSE response_type=verification with
+      reference clearing on abstention), and anti-gaming test coverage. Minor
+      non-blocking note: builder's acceptanceReview summary text wrote
+      '[E1]/[E2]' and knownLimits wrote 'CROPCANON_LETTUCEDETECT_ENDPOINT',
+      whereas actual code and tests correctly use '[S1]'/'[S2]' per spec and
+      read CROPCANON_LETTUCEDETECT_URL / LETTUCEDETECT_ENDPOINT."
+    truncated: false
+  addressed_acceptance_ids:
+    - A3
+  checks:
+    - name:
+        text: M3 CropCanon router, taxonomy, verifier, chat_pipeline, and SSE handler
+          tests
+        truncated: false
+      result: passed
+      note: null
+    - name:
+        text: M3 doc_outline & read_vision_page tool tests, application service tests,
+          and cmd/server build
+        truncated: false
+      result: passed
+      note: null
+  checks_truncated: false
+  known_limits: []
+  known_limits_truncated: false
+  review: null
+  submitted_at: 2026-11-30T16:38:54.312Z
+blockers: []
+verification:
+  candidate_id: fd9a128ee605f4fdb1f70f3705622ef8dc4e0f8e
+  identity_provider: skill-coordinated
+  verifier_execution_ref: alilas-hydrogen-m3-verifier-1
+  iteration: 1
+  attempt: 1
+  assurance: skill-coordinated
+  verdict: pass
+  checks:
+    - id: m3-go-cropcanon-pipeline-and-sse
+      name:
+        text: M3 CropCanon router, taxonomy, verifier, chat_pipeline, and SSE handler
+          tests
+        truncated: false
+      argv_display:
+        - text: -NoProfile
+          truncated: false
+        - text: -Command
+          truncated: false
+        - text: git archive --format=tar HEAD | ssh -o BatchMode=yes linux5 'docker run
+            --rm -i -e CGO_ENABLED=1 -e GOPROXY=https://goproxy.cn,direct -v
+            cropcanon_gomod:/go/pkg/mod -v
+            cropcanon_gocache:/root/.cache/go-build
+            cropcanon-golang:1.26-bookworm bash -c "set -euo pipefail; mkdir -p
+            /src && tar -xf - -C /src && cd /src && go test -count=1
+            ./internal/cropcanon/...
+            ./internal/application/service/chat_pipeline/...
+            ./internal/types/... ./internal/event/...
+            ./internal/handler/session/... ./internal/modelcontext/..."'
+          truncated: false
+      argv_truncated: false
+      cwd_ref: .
+      status: passed
+      exit_code: 0
+      duration_ms: 35091
+    - id: m3-go-tools-service-and-build
+      name:
+        text: M3 doc_outline & read_vision_page tool tests, application service tests,
+          and cmd/server build
+        truncated: false
+      argv_display:
+        - text: -NoProfile
+          truncated: false
+        - text: -Command
+          truncated: false
+        - text: git archive --format=tar HEAD | ssh -o BatchMode=yes linux5 'docker run
+            --rm -i -e CGO_ENABLED=1 -e GOPROXY=https://goproxy.cn,direct -v
+            cropcanon_gomod:/go/pkg/mod -v
+            cropcanon_gocache:/root/.cache/go-build
+            cropcanon-golang:1.26-bookworm bash -c "set -euo pipefail; mkdir -p
+            /src && tar -xf - -C /src && cd /src && go test -count=1 -v -run
+            \"TestDocOutline|TestReadVisionPage|TestEveryBuiltInToolDeclaresAModelHandlePolicy|TestAvailableToolDefinitionsDeclareModelHandlePolicies|TestBuiltInToolSchemasAreValidJSON\"
+            ./internal/agent/tools && go test -count=1 -run
+            \"TestBuildRetrievalParams|TestBuildSearchResult|TestRegisterTools|TestBuildAgentConfig|TestSession\"
+            ./internal/application/service && go build -o /tmp/cropcanon-server
+            ./cmd/server && rm -f /tmp/cropcanon-server"'
+          truncated: false
+      argv_truncated: false
+      cwd_ref: .
+      status: passed
+      exit_code: 0
+      duration_ms: 57990
+  summary:
+    text: "Independent read-only verification passed for
+      m3-retrieval-and-verification (A3) at candidateCommit
+      fd9a128ee605f4fdb1f70f3705622ef8dc4e0f8e. Request review: M3 scope aligns
+      with brief.md (D6/R1-R3) and spec cropcanon-retrieval-verification/spec.md
+      (UI redesign deferred per D4/R4). Verified git HEAD, clean working tree,
+      author 安钰 <anyu@noreply.local>, 0 private paths/usernames/IPs/SSH
+      aliases/secrets/GPL/AGPL across fb2da13d..HEAD, both action 33 runtime
+      check logs (exit 0 with matching SHA-256), domain routing isolation &
+      cross-crop bridging with ParseRisk/superseded exclusions flowing through
+      SearchParams/RetrieveParams/Postgres SQL WHERE and Rerank
+      defense-in-depth, Planteome+sugarcane weighted taxonomy expansion
+      preserving exact-query top rank, on-demand SAG2 multi-hop with scoring
+      budget cap and fail-open fallback, DPP diversity + recency rerank,
+      doc_outline tool wiring/policies, pre/post dual anti-hallucination gate
+      (EvidenceGate pre-LLM short-circuit preserving AgriStatsResult, stable
+      [S1] EvidenceRegistry, 70-char quote + 1/1e3/1e6/1e9 1%-tolerance +
+      numeric/10x-magnitude/negation/undisclosed-zero catching, optional
+      fail-open LettuceDetect hook, and SSE response_type=verification with
+      reference clearing on abstention), and anti-gaming test coverage. Minor
+      non-blocking note: builder's acceptanceReview summary text wrote
+      '[E1]/[E2]' and knownLimits wrote 'CROPCANON_LETTUCEDETECT_ENDPOINT',
+      whereas actual code and tests correctly use '[S1]'/'[S2]' per spec and
+      read CROPCANON_LETTUCEDETECT_URL / LETTUCEDETECT_ENDPOINT."
+    truncated: false
+  risks: []
+  risks_truncated: false
+  completed_at: 2026-11-30T16:47:25.674Z
+history: []
+history_overflow:
+  dropped_entries: 0
+  first_dropped_at: null
+  last_dropped_at: null
+  outcome_counts:
+    pass: 0
+    fail: 0
+    blocked: 0
+    execution-error: 0
+    recovery: 0
+verification_result: pass
+verification_report: verification.md
+archived: true
+created_at: 2026-11-30T16:38:54.312Z
