@@ -1,0 +1,207 @@
+schema: comet.native.v4
+name: m4-agristats-duckdb
+language: zh-CN
+phase: archive
+status: done
+state_version: 1
+brief: brief.md
+spec_changes: []
+workspace:
+  isolation: worktree
+  change_branch: comet/supervisor/cropcanon-platform-v1/m4-agristats-duckdb
+  target_branch: main
+  finish: merge
+loop:
+  stage: done
+  goal_cycle: 1
+  iteration: 1
+  attempt: 1
+  retry_epoch: 0
+  failed_iteration_count: 0
+  no_progress_count: 0
+  execution_failure_count: 0
+  previous_unresolved_ids: []
+  next_action: null
+acceptance:
+  - id: A4
+    source: brief.md
+    text: "**M4 多表确定性农业统计引擎**：`agristats` 基于内嵌 DuckDB 支持多统计表注册与 Join 规划，在
+      `STATS-01..08` 及新增多表单位换算测试集上达成 100% 数值精确度并输出含明细表、执行 SQL、出处与图表 Spec
+      的结构化载荷；非规范统计查询无损回退原单表 DuckDB 分析。"
+    result: passed
+    reason:
+      text: "All A4 requirements verified directly from source, git diff, Runtime
+        check logs (cropcanon-platform-v1:16), and independent Linux amd64 CGO
+        DuckDB execution: (1) Multi-table registry, Join Key Graph &
+        deterministic routing/conversions:
+        internal/cropcanon/agristats/registry.go:81-244,534-675 defines exact
+        big.Int rational unit conversions (1 ha=15 mu, 1 10k_mu=2000/3 ha, 1
+        10k_ton=10000 t, kg/mu<->t/ha, derived production/area yield without
+        lossy repeating decimals) and Dijkstra/tree Join planning;
+        router.go:235-265,321-449,660-799 enforces longest-first masked alias
+        matching (no 印度尼西亚->印度 collision), China province overriding country
+        alias, ASEAN priority routing, BETWEEN year range extraction, and
+        dynamic LIMIT (no hardcoded LIMIT 5);
+        planner.go:48-144,177-275,310-366,530-663,672-707 builds parameterized
+        read-only DuckDB SQL with cross-table INNER/LEFT joins, year coverage
+        clamping/OutOfRange reporting, and ValidateReadOnlySQL
+        injection/file-function/table-allowlist guards;
+        executor.go:15,40,161-297 executes real github.com/duckdb/duckdb-go/v2
+        SQL (zero mocked answers or lookup tables) verified 100% exact on
+        STATS-01..08, 2-table/3-table Join derived yield & benchmark, and edge
+        cases in agristats_test.go:194-851. (2) Structured payload,
+        pipeline/tool/MCP wiring & lossless fallback: payload.go:85-333 builds
+        auditable AgriStatsResult (rows, DisplaySQL, SourceAttribution,
+        UnitConversions, ChartSpec, SummaryMarkdown);
+        chat_pipeline/data_analysis.go:99-145, chat_completion.go:38-50,
+        chat_completion_stream.go:62-83, event/event.go:86,
+        event/event_data.go:214, types/chat.go:303,
+        handler/session/agent_stream_handler.go:167,634-649, and
+        helpers.go:191-234 emit SSE response_type=agristats with structured
+        payload and deterministic short-circuit answer without LLM numeric
+        guesswork; agent/tools/data_analysis.go:179-183,326-357 prioritizes
+        agristats and falls back losslessly to single-file DuckDB CSV/XLSX
+        analysis when unmatched; mcpserver/server.go:237,
+        mcpserver/tools_agristats.go:12-55, and
+        types/mcp_endpoint_tools.go:34,55 expose read-only
+        cropcanon_agristats_query returning structuredContent (rows, sql,
+        source, chart_spec) and matched=false on ad-hoc CSV queries."
+      truncated: false
+builder_handoff:
+  candidate_id: 1b366223563d12e37333b116564a456086a446e5
+  identity_provider: skill-coordinated
+  builder_execution_ref: subagent-m4-agristats-builder-1
+  iteration: 1
+  summary:
+    text: "Independent read-only verification PASSED for child m4-agristats-duckdb
+      (candidateCommit 1b366223563d12e37333b116564a456086a446e5, base
+      7512d94e44b9934bb15a35873df19ad28a1547da, clean worktree, author 安钰
+      <anyu@noreply.local>, 23 M4-scoped files 100% disjoint from M2, 0 personal
+      path/username/private IP/SSH alias/secret leaks). Request review confirmed
+      full alignment with original request, user-confirmed Shape (D1-D6/R1-R4),
+      and specs/cropcanon-agristats/spec.md (A4) with no unauthorized scope
+      exclusions. Verified Runtime check logs for cropcanon-platform-v1:16
+      (SHA256 exact match: m4-linux-amd64-duckdb-test-and-build exit 0 covering
+      real embedded DuckDB STATS-01..08, multi-table Join, conversions,
+      chat_pipeline, mcpserver, handler/session, types, event, router,
+      agent/tools, and cmd/server build; m4-hygiene-and-clean-tree exit 0
+      CLEAN_AND_SANITIZED) and executed independent read-only Linux amd64
+      container verification confirming go vet clean across all 6 touched
+      package trees and verbose PASS across agristats, chat_pipeline, mcpserver,
+      handler/session, and agent/tools M4 suites."
+    truncated: false
+  addressed_acceptance_ids:
+    - A4
+  checks:
+    - name:
+        text: M4 Linux amd64 CGO DuckDB tests and cmd/server build
+        truncated: false
+      result: passed
+      note: null
+    - name:
+        text: M4 clean worktree and anti-doxxing hygiene scan
+        truncated: false
+      result: passed
+      note: null
+  checks_truncated: false
+  known_limits: []
+  known_limits_truncated: false
+  review: null
+  submitted_at: 2026-11-30T13:46:05.712Z
+blockers: []
+verification:
+  candidate_id: 1b366223563d12e37333b116564a456086a446e5
+  identity_provider: skill-coordinated
+  verifier_execution_ref: subagent-m4-agristats-verifier-1
+  iteration: 1
+  attempt: 1
+  assurance: skill-coordinated
+  verdict: pass
+  checks:
+    - id: m4-linux-amd64-duckdb-test-and-build
+      name:
+        text: M4 Linux amd64 CGO DuckDB tests and cmd/server build
+        truncated: false
+      argv_display:
+        - text: -NoProfile
+          truncated: false
+        - text: -Command
+          truncated: false
+        - text: git archive --format=tar HEAD | ssh -o BatchMode=yes linux5 'docker run
+            --rm -i -e CGO_ENABLED=1 -e GOPROXY=https://goproxy.cn,direct -v
+            cropcanon_gomod:/go/pkg/mod -v
+            cropcanon_gocache:/root/.cache/go-build
+            cropcanon-golang:1.26-bookworm bash -c "set -euo pipefail; mkdir -p
+            /src && tar -xf - -C /src && cd /src && go test -count=1 -v
+            ./internal/cropcanon/agristats/... && go test -count=1
+            ./internal/application/service/chat_pipeline/...
+            ./internal/mcpserver/... ./internal/types/... ./internal/event/...
+            ./internal/handler/session/... ./internal/router/... && go test
+            -count=1 -v -run
+            \"TestDataAnalysisToolPrioritizesAgriStats|TestValidateDataAnalysisSQL|TestExecuteSingleQuery|TestDataAnalysisRegistryRetriesFailedCSVLoad|TestToolPolicy|TestCatalog|TestMCPCatalog\"
+            ./internal/agent/tools/... && go build -o /tmp/cropcanon-server
+            ./cmd/server"'
+          truncated: false
+      argv_truncated: false
+      cwd_ref: .
+      status: passed
+      exit_code: 0
+      duration_ms: 113574
+    - id: m4-hygiene-and-clean-tree
+      name:
+        text: M4 clean worktree and anti-doxxing hygiene scan
+        truncated: false
+      argv_display:
+        - text: -NoProfile
+          truncated: false
+        - text: -Command
+          truncated: false
+        - text: "$st = git status --porcelain; if ($st) { Write-Error \"dirty tree: $st\";
+            exit 1 }; $files = git diff --name-only
+            7512d94e44b9934bb15a35873df19ad28a1547da..HEAD; $hits =
+            Select-String -Path $files -Pattern
+            '<local-user>|172\\.21\\.72\\.28|linux5|sk-[A-Za-z0-9]{16,}|C:\\\\Users|D:\
+            \\\\user' -CaseSensitive:$false; if ($hits) { Write-Error \"hygiene
+            leak: $hits\"; exit 1 }; Write-Output \"CLEAN_AND_SANITIZED\""
+          truncated: false
+      argv_truncated: false
+      cwd_ref: .
+      status: passed
+      exit_code: 0
+      duration_ms: 1635
+  summary:
+    text: "Independent read-only verification PASSED for child m4-agristats-duckdb
+      (candidateCommit 1b366223563d12e37333b116564a456086a446e5, base
+      7512d94e44b9934bb15a35873df19ad28a1547da, clean worktree, author 安钰
+      <anyu@noreply.local>, 23 M4-scoped files 100% disjoint from M2, 0 personal
+      path/username/private IP/SSH alias/secret leaks). Request review confirmed
+      full alignment with original request, user-confirmed Shape (D1-D6/R1-R4),
+      and specs/cropcanon-agristats/spec.md (A4) with no unauthorized scope
+      exclusions. Verified Runtime check logs for cropcanon-platform-v1:16
+      (SHA256 exact match: m4-linux-amd64-duckdb-test-and-build exit 0 covering
+      real embedded DuckDB STATS-01..08, multi-table Join, conversions,
+      chat_pipeline, mcpserver, handler/session, types, event, router,
+      agent/tools, and cmd/server build; m4-hygiene-and-clean-tree exit 0
+      CLEAN_AND_SANITIZED) and executed independent read-only Linux amd64
+      container verification confirming go vet clean across all 6 touched
+      package trees and verbose PASS across agristats, chat_pipeline, mcpserver,
+      handler/session, and agent/tools M4 suites."
+    truncated: false
+  risks: []
+  risks_truncated: false
+  completed_at: 2026-11-30T14:00:48.438Z
+history: []
+history_overflow:
+  dropped_entries: 0
+  first_dropped_at: null
+  last_dropped_at: null
+  outcome_counts:
+    pass: 0
+    fail: 0
+    blocked: 0
+    execution-error: 0
+    recovery: 0
+verification_result: pass
+verification_report: verification.md
+archived: true
+created_at: 2026-11-30T13:46:05.712Z
