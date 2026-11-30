@@ -65,6 +65,7 @@ var ToolCapabilityRequirements = map[string]ToolRequirement{
 	// ---- RAG / chunk retrieval (need at least one chunk-indexed KB) ----
 	"search_knowledge":      {AnyOf: []KBCapability{CapVector, CapKeyword}, ConsumesFiles: true},
 	"read_document":         documentReaderRequirement,
+	"read_vision_page":      documentReaderRequirement,
 	"list_documents":        documentReaderRequirement,
 	"query_knowledge_graph": {AllOf: []KBCapability{CapGraph}, ConsumesFiles: true},
 	"database_query":        {AnyOf: []KBCapability{CapVector, CapKeyword}, ConsumesFiles: true},

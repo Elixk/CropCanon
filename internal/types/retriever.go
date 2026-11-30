@@ -36,6 +36,10 @@ const (
 	WebSearchRetrieverType RetrieverType = "websearch" // Web search retriever
 )
 
+// DefaultParseRiskTagID is the deterministic quarantine tag ID assigned to
+// chunks and index entries of documents flagged with parse_risk=true.
+const DefaultParseRiskTagID = "parse_risk"
+
 // RetrieveParams represents the parameters for retrieval
 type RetrieveParams struct {
 	// Query text
@@ -48,6 +52,9 @@ type RetrieveParams struct {
 	KnowledgeIDs []string
 	// Tag IDs for filtering (used for FAQ priority filtering)
 	TagIDs []string
+	// ExcludeTagIDs drops rows whose tag_id matches any listed tag ID in SQL
+	// WHERE before LIMIT TopK is applied (e.g. ParseRisk quarantine isolation).
+	ExcludeTagIDs []string
 	// ExcludeGeneratedQuestionKBIDs drops generated-question index rows for
 	// these knowledge bases before TopK is applied. Document knowledge bases
 	// with question generation turned off are listed here so historical
@@ -58,6 +65,9 @@ type RetrieveParams struct {
 	ExcludeKnowledgeIDs []string
 	// Excluded chunk IDs
 	ExcludeChunkIDs []string
+	// AuditMode disables default ParseRisk quarantine filtering when true so
+	// auditors can explicitly recall and inspect quarantined documents.
+	AuditMode bool
 	// Number of results to return
 	TopK int
 	// Similarity threshold
@@ -68,6 +78,49 @@ type RetrieveParams struct {
 	AdditionalParams map[string]interface{}
 	// Retriever type
 	RetrieverType RetrieverType // Retriever type
+}
+
+// ApplyParseRiskFilter enforces quarantine tag exclusion when AuditMode is
+// false, and removes the quarantine tag exclusion when AuditMode is true.
+func (p *RetrieveParams) ApplyParseRiskFilter(quarantineTagIDs ...string) {
+	if p == nil {
+		return
+	}
+	if len(quarantineTagIDs) == 0 {
+		quarantineTagIDs = []string{DefaultParseRiskTagID}
+	}
+	qSet := make(map[string]struct{}, len(quarantineTagIDs))
+	for _, id := range quarantineTagIDs {
+		if id != "" {
+			qSet[id] = struct{}{}
+		}
+	}
+	if p.AuditMode {
+		if len(p.ExcludeTagIDs) == 0 {
+			return
+		}
+		kept := make([]string, 0, len(p.ExcludeTagIDs))
+		for _, id := range p.ExcludeTagIDs {
+			if _, isQuarantine := qSet[id]; !isQuarantine {
+				kept = append(kept, id)
+			}
+		}
+		p.ExcludeTagIDs = kept
+		return
+	}
+	existing := make(map[string]struct{}, len(p.ExcludeTagIDs))
+	for _, id := range p.ExcludeTagIDs {
+		existing[id] = struct{}{}
+	}
+	for _, id := range quarantineTagIDs {
+		if id == "" {
+			continue
+		}
+		if _, ok := existing[id]; !ok {
+			p.ExcludeTagIDs = append(p.ExcludeTagIDs, id)
+			existing[id] = struct{}{}
+		}
+	}
 }
 
 // RetrieverEngineParams represents the parameters for retriever engine

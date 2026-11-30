@@ -5,7 +5,7 @@ package tools
 // a file write must finish before the next shell or skill call starts.
 func CanRunConcurrently(name string) bool {
 	switch name {
-	case ToolSearchKnowledge, ToolReadDocument, ToolListDocuments,
+	case ToolSearchKnowledge, ToolReadDocument, ToolReadVisionPage, ToolListDocuments,
 		ToolQueryKnowledgeGraph, ToolSearchConversations,
 		ToolSearchMemory, ToolDataSchema, ToolWebSearch, ToolWebFetch,
 		ToolReadFile, ToolListSandboxFiles,

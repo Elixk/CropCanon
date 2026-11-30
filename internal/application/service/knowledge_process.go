@@ -18,6 +18,7 @@ import (
 	chatpipeline "github.com/Tencent/WeKnora/internal/application/service/chat_pipeline"
 	"github.com/Tencent/WeKnora/internal/application/service/retriever"
 	"github.com/Tencent/WeKnora/internal/common"
+	"github.com/Tencent/WeKnora/internal/cropcanon/quarantine"
 	werrors "github.com/Tencent/WeKnora/internal/errors"
 	"github.com/Tencent/WeKnora/internal/infrastructure/chunker"
 	"github.com/Tencent/WeKnora/internal/infrastructure/docparser"
@@ -575,6 +576,28 @@ func (s *knowledgeService) processChunks(ctx context.Context,
 		}
 	}
 
+	// Persist ParseRisk quality diagnostics into Knowledge.Metadata and resolve
+	// deterministic quarantine TagID ("parse_risk") when parse_risk == true.
+	quarantineTagID := ""
+	if len(options.Metadata) > 0 {
+		assessment := quarantine.EvaluateFromReadMetadata(options.Metadata)
+		appliedTagID, metaErr := quarantine.ApplyToKnowledge(knowledge, assessment)
+		if metaErr != nil {
+			logger.Warnf(ctx, "Failed to persist ParseRisk metadata for knowledge %s: %v", knowledge.ID, metaErr)
+		} else {
+			quarantineTagID = appliedTagID
+			if assessment.ParseRisk {
+				logger.Warnf(ctx, "[Quarantine] Document %s flagged parse_risk=true (score=%.4f, tag=%s, reasons=%v)",
+					knowledge.ID, assessment.ParseQualityScore, quarantineTagID, assessment.RiskReasons)
+			}
+		}
+	} else {
+		existingAssessment := quarantine.ExtractFromKnowledge(knowledge)
+		if existingAssessment.ParseRisk {
+			quarantineTagID = existingAssessment.QuarantineTagID
+		}
+	}
+
 	// === Parent-Child Chunking: create parent chunks first ===
 	hasParentChild := len(options.ParentChunks) > 0
 	var parentDBChunks []*types.Chunk // indexed by ParsedParentChunk position
@@ -586,6 +609,7 @@ func (s *knowledgeService) processChunks(ctx context.Context,
 				TenantID:        knowledge.TenantID,
 				KnowledgeID:     knowledge.ID,
 				KnowledgeBaseID: knowledge.KnowledgeBaseID,
+				TagID:           quarantineTagID,
 				Content:         pc.Content,
 				ChunkIndex:      pc.Seq,
 				IsEnabled:       true,
@@ -626,6 +650,7 @@ func (s *knowledgeService) processChunks(ctx context.Context,
 			TenantID:        knowledge.TenantID,
 			KnowledgeID:     knowledge.ID,
 			KnowledgeBaseID: knowledge.KnowledgeBaseID,
+			TagID:           quarantineTagID,
 			Content:         chunkData.Content,
 			ContextHeader:   chunkData.ContextHeader,
 			ChunkIndex:      int(chunkData.Seq),
@@ -738,6 +763,7 @@ func (s *knowledgeService) processChunks(ctx context.Context,
 				ChunkID:         chunk.ID,
 				KnowledgeID:     knowledge.ID,
 				KnowledgeBaseID: knowledge.KnowledgeBaseID,
+				TagID:           chunk.TagID,
 				IsEnabled:       true,
 			})
 		}

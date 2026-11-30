@@ -272,10 +272,15 @@ type SearchParams struct {
 	// Turns vector matching off, leaving keyword matching only.
 	DisableVectorMatch bool `json:"disable_vector_match" extensions:"x-agent"`
 	// Limits the search to these documents of the knowledge base.
-	KnowledgeIDs    []string `json:"knowledge_ids" extensions:"x-agent,x-agent-maximum=20"`
-	TagIDs          []string `json:"tag_ids"` // Tag IDs for filtering (used for FAQ priority filtering)
-	ScopeTagIDs     []string `json:"scope_tag_ids,omitempty"`
-	OnlyRecommended bool     `json:"only_recommended"`
+	KnowledgeIDs        []string `json:"knowledge_ids" extensions:"x-agent,x-agent-maximum=20"`
+	ExcludeKnowledgeIDs []string `json:"exclude_knowledge_ids,omitempty"`
+	TagIDs              []string `json:"tag_ids"` // Tag IDs for filtering (used for FAQ priority filtering)
+	ExcludeTagIDs       []string `json:"exclude_tag_ids,omitempty"`
+	ScopeTagIDs         []string `json:"scope_tag_ids,omitempty"`
+	// AuditMode allows recalling quarantined ParseRisk documents with explicit
+	// parse_risk and risk_reasons metadata. Defaults to false (zero-leak quarantine).
+	AuditMode       bool `json:"audit_mode,omitempty" extensions:"x-agent"`
+	OnlyRecommended bool `json:"only_recommended"`
 	// KnowledgeBaseIDs overrides the single KB ID passed to HybridSearch,
 	// allowing a single retrieval call to span multiple KBs that share the
 	// same embedding model. When empty, HybridSearch uses its own id parameter.

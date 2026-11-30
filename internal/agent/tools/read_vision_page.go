@@ -1,0 +1,448 @@
+package tools
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"regexp"
+	"strconv"
+	"strings"
+
+	"github.com/Tencent/WeKnora/internal/types"
+	"github.com/Tencent/WeKnora/internal/types/interfaces"
+)
+
+const readVisionPageDescription = "" +
+	"Inspect a specific 1-based page of a PDF or document visually during Q&A, " +
+	"especially when the page is classified as GRAPHIC, SCAN, TABLE, or flagged with parse_risk=true. " +
+	"Returns the page's visual inspection summary (via VLM when configured) together with stored rendered " +
+	"page images, OCR/caption text, page classification, and ParseRisk diagnostics."
+
+var readVisionPageSchema = json.RawMessage(`{
+  "type": "object",
+  "properties": {
+    "id": {
+      "type": "string",
+      "description": "doc://N document handle or knowledge_id of the document in scope",
+      "minLength": 1
+    },
+    "page": {
+      "type": "integer",
+      "description": "1-based page number to inspect visually",
+      "minimum": 1
+    },
+    "question": {
+      "type": "string",
+      "description": "Optional specific visual verification prompt (e.g., verify numbers in Table 2 or chart axis units)"
+    }
+  },
+  "required": ["id", "page"],
+  "additionalProperties": false
+}`)
+
+// ReadVisionPageInput holds parsed arguments for read_vision_page.
+type ReadVisionPageInput struct {
+	ID       string `json:"id"`
+	Page     int    `json:"page"`
+	Question string `json:"question,omitempty"`
+}
+
+// PageVisionRequest describes one on-demand visual page inspection request.
+type PageVisionRequest struct {
+	KnowledgeID string   `json:"knowledge_id"`
+	FileName    string   `json:"file_name,omitempty"`
+	FilePath    string   `json:"file_path,omitempty"`
+	Page        int      `json:"page"`
+	PageClass   string   `json:"page_class,omitempty"`
+	Question    string   `json:"question,omitempty"`
+	ImageURLs   []string `json:"image_urls,omitempty"`
+}
+
+// PageVisionObservation holds the visual reading result for a single page.
+type PageVisionObservation struct {
+	KnowledgeID   string   `json:"knowledge_id"`
+	Title         string   `json:"title,omitempty"`
+	Page          int      `json:"page"`
+	PageClass     string   `json:"page_class,omitempty"`
+	ImageURLs     []string `json:"image_urls,omitempty"`
+	VisionSummary string   `json:"vision_summary"`
+	OCRText       string   `json:"ocr_text,omitempty"`
+	TextExcerpt   string   `json:"text_excerpt,omitempty"`
+	ParseRisk     bool     `json:"parse_risk"`
+	RiskReasons   []string `json:"risk_reasons,omitempty"`
+	Source        string   `json:"source"` // "vlm_inspector" | "stored_page_images" | "page_chunks_fallback"
+}
+
+// PageVisionInspector allows plugging in a live VLM/page-rendering backend.
+type PageVisionInspector interface {
+	InspectPage(ctx context.Context, req PageVisionRequest) (*PageVisionObservation, error)
+}
+
+// PageVisionInspectorFunc adapts a function to PageVisionInspector.
+type PageVisionInspectorFunc func(ctx context.Context, req PageVisionRequest) (*PageVisionObservation, error)
+
+func (f PageVisionInspectorFunc) InspectPage(ctx context.Context, req PageVisionRequest) (*PageVisionObservation, error) {
+	return f(ctx, req)
+}
+
+// ReadVisionPageTool inspects a specific page visually on demand during QA.
+type ReadVisionPageTool struct {
+	BaseTool
+	knowledgeService interfaces.KnowledgeService
+	chunkService     interfaces.ChunkService
+	searchTargets    types.SearchTargets
+	inspector        PageVisionInspector
+}
+
+// NewReadVisionPageTool constructs a read_vision_page tool.
+func NewReadVisionPageTool(
+	knowledgeService interfaces.KnowledgeService,
+	chunkService interfaces.ChunkService,
+	searchTargets types.SearchTargets,
+) *ReadVisionPageTool {
+	return &ReadVisionPageTool{
+		BaseTool:         NewBaseTool(ToolReadVisionPage, readVisionPageDescription, readVisionPageSchema),
+		knowledgeService: knowledgeService,
+		chunkService:     chunkService,
+		searchTargets:    searchTargets,
+	}
+}
+
+// WithVisionInspector attaches an optional live VLM page inspector.
+func (t *ReadVisionPageTool) WithVisionInspector(inspector PageVisionInspector) *ReadVisionPageTool {
+	t.inspector = inspector
+	return t
+}
+
+var pageImageNumberRe = regexp.MustCompile(`(?:_page_|_p)(\d+)(?:[_\.]|$)`)
+
+// Execute implements types.Tool.
+func (t *ReadVisionPageTool) Execute(ctx context.Context, args json.RawMessage) (*types.ToolResult, error) {
+	var input ReadVisionPageInput
+	if err := json.Unmarshal(args, &input); err != nil {
+		return &types.ToolResult{Success: false, Error: fmt.Sprintf("invalid arguments: %v", err)}, err
+	}
+	id := strings.TrimSpace(input.ID)
+	if id == "" {
+		return &types.ToolResult{Success: false, Error: "id is required"}, fmt.Errorf("missing id")
+	}
+	if input.Page < 1 {
+		return &types.ToolResult{Success: false, Error: "page must be >= 1"}, fmt.Errorf("invalid page %d", input.Page)
+	}
+	if t.knowledgeService == nil || t.chunkService == nil {
+		return &types.ToolResult{Success: false, Error: "document services are unavailable"}, fmt.Errorf("services unavailable")
+	}
+
+	knowledge, err := t.knowledgeService.GetKnowledgeByIDOnly(ctx, id)
+	if err != nil || knowledge == nil {
+		return &types.ToolResult{
+			Success: false,
+			Error:   fmt.Sprintf("document %s not found in current scope", id),
+		}, fmt.Errorf("document not found: %s", id)
+	}
+	authorized, authErr := authorizeLoadedKnowledge(ctx, t.searchTargets, knowledge, t.knowledgeService)
+	if authErr != nil {
+		return &types.ToolResult{
+			Success: false,
+			Error:   fmt.Sprintf("document is not accessible: %v", authErr),
+		}, authErr
+	}
+	knowledge = authorized
+
+	meta := knowledge.GetMetadata()
+	parseRisk := strings.EqualFold(strings.TrimSpace(meta["parse_risk"]), "true")
+	riskReasons := parseRiskReasonsMetadata(meta["risk_reasons"])
+	pageClass := extractPageClassMetadata(meta["page_classes"], input.Page)
+
+	tenantID := knowledge.TenantID
+	if tenantID == 0 {
+		tenantID = t.searchTargets.GetTenantIDForKB(knowledge.KnowledgeBaseID)
+	}
+
+	// Collect chunks on the requested page (text + image OCR/caption chunks)
+	enabled := true
+	allChunks, _, listErr := t.chunkService.GetRepository().ListPagedChunksByKnowledgeID(
+		ctx,
+		tenantID,
+		knowledge.ID,
+		&types.Pagination{Page: 1, PageSize: 200},
+		[]types.ChunkType{
+			types.ChunkTypeText,
+			types.ChunkTypeImageOCR,
+			types.ChunkTypeImageCaption,
+		},
+		nil, "", "", "", "", &enabled,
+	)
+	if listErr != nil {
+		return &types.ToolResult{
+			Success: false,
+			Error:   fmt.Sprintf("failed to load chunks for page %d: %v", input.Page, listErr),
+		}, listErr
+	}
+
+	var imageURLs []string
+	seenURL := map[string]struct{}{}
+	var ocrParts []string
+	var captionParts []string
+	var textParts []string
+
+	addImageURL := func(u string) {
+		u = strings.TrimSpace(u)
+		if u == "" {
+			return
+		}
+		if _, ok := seenURL[u]; ok {
+			return
+		}
+		seenURL[u] = struct{}{}
+		imageURLs = append(imageURLs, u)
+	}
+
+	for _, ch := range allChunks {
+		onPage := chunkMatchesPage(ch, input.Page)
+		imgs := parseChunkImages(ch.ImageInfo)
+		if !onPage {
+			for _, img := range imgs {
+				if imageURLMatchesPage(img.URL, input.Page) || imageURLMatchesPage(img.OriginalURL, input.Page) {
+					onPage = true
+					break
+				}
+			}
+		}
+		if !onPage {
+			continue
+		}
+		for _, img := range imgs {
+			addImageURL(img.URL)
+			if img.URL == "" {
+				addImageURL(img.OriginalURL)
+			}
+			if s := strings.TrimSpace(img.Caption); s != "" {
+				captionParts = append(captionParts, s)
+			}
+			if s := strings.TrimSpace(img.OCRText); s != "" {
+				ocrParts = append(ocrParts, s)
+			}
+		}
+		switch ch.ChunkType {
+		case types.ChunkTypeImageOCR:
+			if s := strings.TrimSpace(ch.Content); s != "" {
+				ocrParts = append(ocrParts, s)
+			}
+		case types.ChunkTypeImageCaption:
+			if s := strings.TrimSpace(ch.Content); s != "" {
+				captionParts = append(captionParts, s)
+			}
+		default:
+			if s := strings.TrimSpace(ch.Content); s != "" {
+				textParts = append(textParts, s)
+			}
+		}
+	}
+
+	obs := &PageVisionObservation{
+		KnowledgeID: knowledge.ID,
+		Title:       knowledge.Title,
+		Page:        input.Page,
+		PageClass:   pageClass,
+		ImageURLs:   imageURLs,
+		OCRText:     strings.Join(dedupNonEmpty(ocrParts), "\n"),
+		TextExcerpt: truncateString(strings.Join(textParts, "\n\n"), 2000),
+		ParseRisk:   parseRisk,
+		RiskReasons: riskReasons,
+	}
+
+	// Prefer live VLM page inspector when configured.
+	if t.inspector != nil {
+		inspected, inspErr := t.inspector.InspectPage(ctx, PageVisionRequest{
+			KnowledgeID: knowledge.ID,
+			FileName:    knowledge.FileName,
+			FilePath:    knowledge.FilePath,
+			Page:        input.Page,
+			PageClass:   pageClass,
+			Question:    strings.TrimSpace(input.Question),
+			ImageURLs:   imageURLs,
+		})
+		if inspErr == nil && inspected != nil {
+			obs.VisionSummary = strings.TrimSpace(inspected.VisionSummary)
+			if len(inspected.ImageURLs) > 0 {
+				obs.ImageURLs = inspected.ImageURLs
+			}
+			if inspected.OCRText != "" {
+				obs.OCRText = inspected.OCRText
+			}
+			if inspected.PageClass != "" {
+				obs.PageClass = inspected.PageClass
+			}
+			obs.Source = "vlm_inspector"
+		} else if inspErr != nil {
+			obs.RiskReasons = append(obs.RiskReasons, fmt.Sprintf("vision_inspector_error:%v", inspErr))
+		}
+	}
+
+	if obs.VisionSummary == "" {
+		if len(captionParts) > 0 || len(ocrParts) > 0 || len(imageURLs) > 0 {
+			obs.Source = "stored_page_images"
+			var summary []string
+			if len(captionParts) > 0 {
+				summary = append(summary, "Captions: "+strings.Join(dedupNonEmpty(captionParts), " | "))
+			}
+			if obs.OCRText != "" {
+				summary = append(summary, "OCR: "+truncateString(obs.OCRText, 1200))
+			}
+			if len(summary) == 0 {
+				summary = append(summary, fmt.Sprintf("Page %d has %d rendered page image(s) available for visual inspection.", input.Page, len(imageURLs)))
+			}
+			obs.VisionSummary = strings.Join(summary, "\n")
+		} else {
+			obs.Source = "page_chunks_fallback"
+			if obs.TextExcerpt != "" {
+				obs.VisionSummary = fmt.Sprintf("No stored visual image for page %d; returning extracted text layer for verification.", input.Page)
+			} else {
+				obs.VisionSummary = fmt.Sprintf("No rendered image or extracted text found for page %d.", input.Page)
+			}
+		}
+	}
+
+	var out strings.Builder
+	fmt.Fprintf(&out, "Document: %s (%s)\n", firstNonEmptyString(knowledge.Title, knowledge.FileName, knowledge.ID), knowledge.ID)
+	fmt.Fprintf(&out, "Page: %d", obs.Page)
+	if obs.PageClass != "" {
+		fmt.Fprintf(&out, " | Class: %s", obs.PageClass)
+	}
+	fmt.Fprintf(&out, " | Source: %s | ParseRisk: %t\n", obs.Source, obs.ParseRisk)
+	if len(obs.RiskReasons) > 0 {
+		fmt.Fprintf(&out, "RiskReasons: %s\n", strings.Join(obs.RiskReasons, "; "))
+	}
+	if len(obs.ImageURLs) > 0 {
+		fmt.Fprintf(&out, "PageImages: %s\n", strings.Join(obs.ImageURLs, ", "))
+	}
+	fmt.Fprintf(&out, "\nVision Summary:\n%s\n", obs.VisionSummary)
+	if obs.TextExcerpt != "" {
+		fmt.Fprintf(&out, "\nExtracted Page Text:\n%s\n", obs.TextExcerpt)
+	}
+
+	return &types.ToolResult{
+		Success: true,
+		Output:  out.String(),
+		Data: map[string]interface{}{
+			"knowledge_id":   obs.KnowledgeID,
+			"page":           obs.Page,
+			"page_class":     obs.PageClass,
+			"image_urls":     obs.ImageURLs,
+			"vision_summary": obs.VisionSummary,
+			"ocr_text":       obs.OCRText,
+			"text_excerpt":   obs.TextExcerpt,
+			"parse_risk":     obs.ParseRisk,
+			"risk_reasons":   obs.RiskReasons,
+			"source":         obs.Source,
+		},
+	}, nil
+}
+
+func chunkMatchesPage(ch *types.Chunk, page int) bool {
+	if ch == nil {
+		return false
+	}
+	for _, loc := range ch.SourceLocators {
+		if loc.Page == page {
+			return true
+		}
+	}
+	return false
+}
+
+func imageURLMatchesPage(u string, page int) bool {
+	if u == "" {
+		return false
+	}
+	matches := pageImageNumberRe.FindAllStringSubmatch(u, -1)
+	for _, m := range matches {
+		if len(m) >= 2 {
+			if n, err := strconv.Atoi(m[1]); err == nil && n == page {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func parseChunkImages(raw string) []types.ImageInfo {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return nil
+	}
+	var list []types.ImageInfo
+	if err := json.Unmarshal([]byte(raw), &list); err == nil {
+		return list
+	}
+	var single types.ImageInfo
+	if err := json.Unmarshal([]byte(raw), &single); err == nil && (single.URL != "" || single.OriginalURL != "") {
+		return []types.ImageInfo{single}
+	}
+	return nil
+}
+
+func extractPageClassMetadata(raw string, page int) string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return ""
+	}
+	var m map[string]string
+	if err := json.Unmarshal([]byte(raw), &m); err == nil {
+		return m[strconv.Itoa(page)]
+	}
+	return ""
+}
+
+func parseRiskReasonsMetadata(raw string) []string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" || raw == "[]" {
+		return nil
+	}
+	var list []string
+	if err := json.Unmarshal([]byte(raw), &list); err == nil {
+		return list
+	}
+	parts := strings.Split(raw, ";")
+	out := make([]string, 0, len(parts))
+	for _, p := range parts {
+		if s := strings.TrimSpace(p); s != "" {
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+func dedupNonEmpty(items []string) []string {
+	seen := make(map[string]struct{}, len(items))
+	out := make([]string, 0, len(items))
+	for _, s := range items {
+		s = strings.TrimSpace(s)
+		if s == "" {
+			continue
+		}
+		if _, ok := seen[s]; ok {
+			continue
+		}
+		seen[s] = struct{}{}
+		out = append(out, s)
+	}
+	return out
+}
+
+func firstNonEmptyString(vals ...string) string {
+	for _, v := range vals {
+		if s := strings.TrimSpace(v); s != "" {
+			return s
+		}
+	}
+	return ""
+}
+
+func truncateString(s string, maxLen int) string {
+	if len(s) <= maxLen {
+		return s
+	}
+	return s[:maxLen] + "..."
+}

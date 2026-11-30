@@ -27,6 +27,8 @@ const (
 	PaddleOCRVLEngineName = "paddleocr_vl"
 	// PaddleOCRVLCloudEngineName is the PaddleOCR-VL AI Studio cloud API.
 	PaddleOCRVLCloudEngineName = "paddleocr_vl_cloud"
+	// GrobidEngineName is a self-hosted external GROBID TEI XML academic PDF parser.
+	GrobidEngineName = "grobid"
 )
 
 func init() {
@@ -39,6 +41,7 @@ func init() {
 	RegisterEngine(&mineruCloudEngine{})
 	RegisterEngine(&paddleOCRVLEngine{})
 	RegisterEngine(&paddleOCRVLCloudEngine{})
+	RegisterEngine(&grobidEngine{})
 }
 
 // preferAnydocWhenAvailable is the type-level default override: when the
@@ -293,4 +296,32 @@ func (e *paddleOCRVLCloudEngine) NewReader(
 	_ context.Context, deps ReaderDeps,
 ) (interfaces.DocReader, error) {
 	return NewPaddleOCRVLCloudReader(deps.Overrides), nil
+}
+
+// ---------------------------------------------------------------------------
+// grobid — Go-native, calls an external self-hosted GROBID TEI XML service
+// ---------------------------------------------------------------------------
+
+type grobidEngine struct{}
+
+func (e *grobidEngine) Name() string { return GrobidEngineName }
+
+func (e *grobidEngine) Description() string {
+	return "GROBID external scholarly PDF TEI XML parser (section tree + separated references)"
+}
+
+func (e *grobidEngine) FileTypes(_ bool) []string {
+	return []string{"pdf"}
+}
+
+func (e *grobidEngine) CheckAvailable(_ bool, overrides map[string]string) (bool, string) {
+	endpoint := resolveGrobidEndpoint(overrides)
+	if endpoint == "" {
+		return false, "GROBID service not configured"
+	}
+	return PingGrobid(endpoint)
+}
+
+func (e *grobidEngine) NewReader(_ context.Context, deps ReaderDeps) (interfaces.DocReader, error) {
+	return NewGrobidReader(deps.Overrides, deps.Remote), nil
 }

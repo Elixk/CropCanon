@@ -19,18 +19,32 @@ self-sufficient using pypdfium2 + the Go-side OCR that already exists.
 import base64
 from collections import Counter, deque
 import io
+import json
 import logging
 import os
 import re
 import statistics
 import threading
-from typing import Iterator
+import unicodedata
+from typing import Any, Callable, Iterator, Optional
 
 from docreader.config import CONFIG
 from docreader.models.document import Document
 from docreader.parser.base_parser import BaseParser
 from docreader.parser.concurrency import parser_worker_limit
-from docreader.parser.source_locator import PageGeometry, page_blocks
+from docreader.parser.preflight import (
+    PreflightConfig,
+    PreflightError,
+    analyze_pua_spans,
+    analyze_pua_text,
+    preflight_pdf,
+    scan_text_quality,
+)
+from docreader.parser.source_locator import (
+    PageGeometry,
+    annotate_section_types,
+    page_blocks,
+)
 from docreader.parser.stream import ParsedDocumentStream, StreamedImage
 
 logger = logging.getLogger(__name__)
@@ -190,17 +204,389 @@ def _normalize_image_quality(quality: int) -> int:
     return min(95, max(1, quality))
 
 
-def _classify_page(image_area_ratio: float, text_len: int) -> str:
-    """Classify a page as ``"scanned"`` or ``"text"``.
+# --- 5-way quality-aware page routing & VLM half-split fallback --------------
+PAGE_CLASS_TEXT = "TEXT"
+PAGE_CLASS_TABLE = "TABLE"
+PAGE_CLASS_GARBLED = "GARBLED"
+PAGE_CLASS_SCAN = "SCAN"
+PAGE_CLASS_GRAPHIC = "GRAPHIC"
+BLIND_PAGE_CLASSES = frozenset(
+    {PAGE_CLASS_GARBLED, PAGE_CLASS_SCAN, PAGE_CLASS_GRAPHIC}
+)
 
-    Image-area coverage is the primary signal; a sparse text layer combined with
-    some image content is the secondary signal.
+GRAPHIC_MIN_TEXT_CHARS = _env_int("DOCREADER_PDF_GRAPHIC_MIN_TEXT_CHARS", 50)
+GRAPHIC_IMAGE_AREA_RATIO = _env_float("DOCREADER_PDF_GRAPHIC_IMAGE_RATIO", 0.25)
+VLM_TRANSCRIBE_DPI = _env_int("DOCREADER_PDF_VLM_DPI", 150)
+VLM_TRANSCRIBE_BATCH_SIZE = _env_int("DOCREADER_PDF_VLM_BATCH_SIZE", 4)
+VLM_TRANSCRIBE_MAX_EDGE = _env_int("DOCREADER_PDF_VLM_MAX_EDGE", 3600)
+
+_CID_LEAK_RE = re.compile(r"\(cid:\d+\)", re.IGNORECASE)
+_COMMON_EN_WORDS = frozenset(
+    {
+        "the", "and", "for", "that", "with", "from", "this", "are", "was",
+        "were", "have", "has", "not", "can", "but", "also", "which", "their",
+        "into", "between", "under", "results", "data", "table", "figure",
+        "yield", "crop", "soil", "water", "nitrogen", "plant", "study",
+        "method", "methods", "analysis", "using", "based", "mean", "total",
+    }
+)
+
+
+def _detect_garbled_page_text(
+    text: str,
+    spans: Optional[list[str]] = None,
+) -> tuple[bool, list[str]]:
+    """Detect PUA-corrupted or mojibake/broken-font PDF page text.
+
+    Clean-room implementation combining span-level PUA thresholds
+    (``pua_count >= 2`` and consecutive ``>= 2`` or ratio ``>= 5%``),
+    replacement/control character density, CID leaks, and English/CJK
+    mojibake heuristics.
     """
+    reasons: list[str] = []
+    if not text and not spans:
+        return False, reasons
+
+    if spans:
+        pua_garbled, pua_stats = analyze_pua_spans(spans)
+    else:
+        pua_stats = analyze_pua_text(text)
+        pua_garbled = pua_stats.is_garbled
+    if pua_garbled:
+        reasons.append(
+            f"pua_span_garbled:count={pua_stats.pua_count},run={pua_stats.max_consecutive},ratio={pua_stats.pua_ratio:.3f}"
+        )
+
+    non_ws = sum(1 for ch in text if not ch.isspace())
+    if non_ws > 0:
+        rep_count = text.count("\ufffd")
+        rep_ratio = rep_count / non_ws
+        if rep_count >= 5 or (rep_count >= 2 and rep_ratio >= 0.02):
+            reasons.append(f"replacement_char_high:{rep_count}/{non_ws}")
+
+        ctrl_count = sum(
+            1
+            for ch in text
+            if ch not in ("\n", "\r", "\t") and unicodedata.category(ch) == "Cc"
+        )
+        ctrl_ratio = ctrl_count / non_ws
+        if ctrl_count >= 5 or (ctrl_count >= 2 and ctrl_ratio >= 0.01):
+            reasons.append(f"control_char_high:{ctrl_count}/{non_ws}")
+
+        cid_hits = len(_CID_LEAK_RE.findall(text))
+        if cid_hits >= 3:
+            reasons.append(f"cid_glyph_leak:{cid_hits}")
+
+        # Chinese / CJK vs English mojibake heuristics
+        cjk_count = sum(1 for ch in text if "\u4e00" <= ch <= "\u9fff")
+        latin1_ext = sum(1 for ch in text if "\u00c0" <= ch <= "\u00ff")
+        if non_ws >= 60 and latin1_ext >= 8 and (latin1_ext / non_ws) >= 0.10:
+            reasons.append(f"latin1_mojibake:{latin1_ext}/{non_ws}")
+
+        if non_ws >= 80 and (cjk_count / non_ws) < 0.05:
+            en_tokens = re.findall(r"[a-zA-Z]{2,}", text.lower())
+            if len(en_tokens) >= 25:
+                hits = len(set(en_tokens) & _COMMON_EN_WORDS)
+                if hits < 3:
+                    reasons.append(
+                        f"english_gibberish:words={len(en_tokens)},common_hits={hits}"
+                    )
+
+    return bool(reasons), reasons
+
+
+def _page_looks_like_table(text: str, table_hint: bool = False) -> bool:
+    """Return True when a native text page is dominated by tabular structure."""
+    if table_hint:
+        return True
+    if not text:
+        return False
+    lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+    pipe_rows = sum(1 for ln in lines if ln.count("|") >= 2)
+    if pipe_rows >= 2:
+        return True
+    if len(_structured_numeric_rows(text)) >= 3:
+        return True
+    return False
+
+
+def classify_page_5way(
+    image_area_ratio: float,
+    text_len: int,
+    *,
+    text: str = "",
+    spans: Optional[list[str]] = None,
+    table_hint: bool = False,
+    vector_figure_count: int = 0,
+) -> tuple[str, list[str]]:
+    """Classify one PDF page into TEXT, TABLE, GARBLED, SCAN, or GRAPHIC."""
+    garbled, garbled_reasons = _detect_garbled_page_text(text, spans=spans)
+    if garbled:
+        return PAGE_CLASS_GARBLED, garbled_reasons
+
+    if image_area_ratio >= SCAN_IMAGE_AREA_RATIO:
+        return PAGE_CLASS_SCAN, [f"image_area_ratio={image_area_ratio:.2f}"]
+
+    if text_len < GRAPHIC_MIN_TEXT_CHARS:
+        if image_area_ratio >= GRAPHIC_IMAGE_AREA_RATIO or (
+            vector_figure_count > 0 and text_len < GRAPHIC_MIN_TEXT_CHARS
+        ):
+            return PAGE_CLASS_GRAPHIC, [
+                f"low_text_graphic:chars={text_len},img_ratio={image_area_ratio:.2f}"
+            ]
+        if text_len < SCAN_MIN_CHARS_PER_PAGE and image_area_ratio >= _LOW_TEXT_IMAGE_RATIO:
+            return PAGE_CLASS_SCAN, [
+                f"sparse_text_image:chars={text_len},img_ratio={image_area_ratio:.2f}"
+            ]
+
+    if _page_looks_like_table(text, table_hint=table_hint):
+        return PAGE_CLASS_TABLE, []
+
+    return PAGE_CLASS_TEXT, []
+
+
+def _classify_page(
+    image_area_ratio: float,
+    text_len: int,
+    *,
+    text: Optional[str] = None,
+    spans: Optional[list[str]] = None,
+    table_hint: bool = False,
+    vector_figure_count: int = 0,
+    five_way: bool = False,
+) -> str:
+    """Classify a PDF page using 5-way routing (or 2-arg legacy compatibility).
+
+    When any 5-way signal (``text``, ``spans``, ``table_hint``,
+    ``vector_figure_count``, or ``five_way=True``) is supplied, returns one of
+    ``TEXT``, ``TABLE``, ``GARBLED``, ``SCAN``, ``GRAPHIC``. Legacy 2-argument
+    callers continue receiving ``"scanned"`` / ``"text"``.
+    """
+    use_5way = (
+        five_way
+        or text is not None
+        or spans is not None
+        or table_hint
+        or vector_figure_count > 0
+    )
+    if use_5way:
+        route, _reasons = classify_page_5way(
+            image_area_ratio,
+            text_len,
+            text=text or "",
+            spans=spans,
+            table_hint=table_hint,
+            vector_figure_count=vector_figure_count,
+        )
+        return route
+
     if image_area_ratio >= SCAN_IMAGE_AREA_RATIO:
         return "scanned"
     if text_len < SCAN_MIN_CHARS_PER_PAGE and image_area_ratio >= _LOW_TEXT_IMAGE_RATIO:
         return "scanned"
     return "text"
+
+
+def _extract_document_spans_by_page(content: bytes, page_count: int) -> dict[int, list[str]]:
+    """Extract font-run text spans per 0-based page index via PyMuPDF when available."""
+    spans_by_page: dict[int, list[str]] = {}
+    try:
+        import fitz  # type: ignore
+
+        with fitz.open(stream=content, filetype="pdf") as doc:
+            for idx in range(min(page_count, len(doc))):
+                page_spans: list[str] = []
+                raw_dict = doc[idx].get_text("dict")
+                for block in raw_dict.get("blocks", []):
+                    for line in block.get("lines", []):
+                        for span in line.get("spans", []):
+                            st = span.get("text") or ""
+                            if st.strip():
+                                page_spans.append(st)
+                spans_by_page[idx] = page_spans
+    except Exception:
+        return {}
+    return spans_by_page
+
+
+_VLM_PROMPTS: dict[str, str] = {
+    PAGE_CLASS_GARBLED: (
+        "You are reading a rendered PDF page whose embedded text layer is garbled. "
+        "Transcribe the complete page verbatim in Markdown, preserving tables and numbers. "
+        "Prefix each page with [Page N] when multiple pages are provided."
+    ),
+    PAGE_CLASS_SCAN: (
+        "Perform complete verbatim OCR on this scanned academic PDF page in Markdown, "
+        "preserving headings, tables, units, and numeric values. "
+        "Prefix each page with [Page N] when multiple pages are provided."
+    ),
+    PAGE_CLASS_GRAPHIC: (
+        "Transcribe this figure/diagram/chart PDF page into structured Markdown: "
+        "extract all labels, axis titles, legend items, numeric values with units, and a concise description. "
+        "Prefix each page with [Page N] when multiple pages are provided."
+    ),
+}
+
+
+def _build_http_vlm_transcriber(
+    endpoint: str,
+    api_key: str,
+    model: str,
+    timeout_sec: float = 60.0,
+) -> Optional[Callable[[list[tuple[int, str, bytes]]], dict[int, str]]]:
+    """Create an OpenAI-compatible VLM batch transcriber when endpoint+model are configured."""
+    endpoint = (endpoint or "").strip().rstrip("/")
+    model = (model or "").strip()
+    if not endpoint or not model:
+        return None
+    chat_url = endpoint if endpoint.endswith("/chat/completions") else f"{endpoint}/chat/completions"
+
+    def _call_batch(batch: list[tuple[int, str, bytes]]) -> dict[int, str]:
+        import httpx
+
+        classes = {cls for _p, cls, _img in batch}
+        prompt = _VLM_PROMPTS.get(
+            next(iter(classes)) if len(classes) == 1 else PAGE_CLASS_GARBLED,
+            _VLM_PROMPTS[PAGE_CLASS_GARBLED],
+        )
+        content_parts: list[dict[str, Any]] = [{"type": "text", "text": prompt}]
+        for page_num, page_cls, img_bytes in batch:
+            content_parts.append(
+                {"type": "text", "text": f"[Page {page_num}] ({page_cls})"}
+            )
+            b64 = base64.b64encode(img_bytes).decode("ascii")
+            content_parts.append(
+                {
+                    "type": "image_url",
+                    "image_url": {"url": f"data:image/jpeg;base64,{b64}"},
+                }
+            )
+
+        headers = {"Content-Type": "application/json"}
+        if api_key:
+            headers["Authorization"] = f"Bearer {api_key}"
+
+        payload = {
+            "model": model,
+            "messages": [{"role": "user", "content": content_parts}],
+            "temperature": 0.0,
+        }
+        with httpx.Client(timeout=timeout_sec) as client:
+            resp = client.post(chat_url, headers=headers, json=payload)
+            resp.raise_for_status()
+            data = resp.json()
+
+        raw_text = (
+            ((data.get("choices") or [{}])[0].get("message") or {}).get("content") or ""
+        ).strip()
+        if not raw_text:
+            raise RuntimeError("VLM returned empty transcription")
+
+        out: dict[int, str] = {}
+        segs = re.split(r"\[(?:Page|第)\s*(\d+)\s*(?:页)?\]", raw_text)
+        for j in range(1, len(segs), 2):
+            try:
+                pno = int(segs[j])
+            except ValueError:
+                continue
+            body = segs[j + 1].strip() if j + 1 < len(segs) else ""
+            if body:
+                out[pno] = body
+        if len(batch) == 1 and batch[0][0] not in out and raw_text:
+            out[batch[0][0]] = raw_text
+        return out
+
+    return _call_batch
+
+
+def transcribe_blind_pages_with_half_split(
+    page_items: list[tuple[int, str, bytes]],
+    transcribe_batch_fn: Optional[Callable[[list[tuple[int, str, bytes]]], dict[int, str]]],
+    *,
+    batch_size: int = VLM_TRANSCRIBE_BATCH_SIZE,
+) -> dict[str, Any]:
+    """Transcribe GARBLED/SCAN/GRAPHIC pages in batches with automatic half-split retry.
+
+    When a batch of size ``N > 1`` raises an error or yields incomplete results,
+    the failed batch is split in half (``N//2`` and ``N - N//2``) and retried
+    recursively down to single-page granularity. Pages that still fail at
+    ``N == 1`` are recorded in ``failed`` and never silently dropped.
+    """
+    recovered: dict[int, str] = {}
+    failed: dict[int, str] = {}
+    split_events: list[list[int]] = []
+
+    if not page_items:
+        return {"recovered": recovered, "failed": failed, "split_events": split_events}
+
+    if transcribe_batch_fn is None:
+        for page_num, page_cls, _img in page_items:
+            failed[page_num] = f"{page_cls}:vlm_unavailable"
+        return {"recovered": recovered, "failed": failed, "split_events": split_events}
+
+    effective_batch = max(1, int(batch_size or 1))
+
+    def _run_subset(subset: list[tuple[int, str, bytes]]) -> None:
+        if not subset:
+            return
+        try:
+            res = transcribe_batch_fn(subset) or {}
+        except Exception as exc:
+            if len(subset) > 1:
+                mid = len(subset) // 2
+                left, right = subset[:mid], subset[mid:]
+                split_events.append([len(subset), len(left), len(right)])
+                logger.warning(
+                    "VLM batch of %d pages failed (%s); half-splitting into %d + %d",
+                    len(subset),
+                    exc,
+                    len(left),
+                    len(right),
+                )
+                _run_subset(left)
+                _run_subset(right)
+                return
+            page_num, page_cls, _img = subset[0]
+            failed[page_num] = f"{page_cls}:vlm_failed:{type(exc).__name__}:{exc}"
+            return
+
+        missing: list[tuple[int, str, bytes]] = []
+        for item in subset:
+            page_num, page_cls, _img = item
+            txt = (res.get(page_num) or "").strip()
+            if txt:
+                recovered[page_num] = txt
+            else:
+                missing.append(item)
+
+        if missing:
+            if len(subset) > 1:
+                if len(missing) == len(subset):
+                    mid = len(missing) // 2
+                    left, right = missing[:mid], missing[mid:]
+                    split_events.append([len(missing), len(left), len(right)])
+                    _run_subset(left)
+                    _run_subset(right)
+                elif len(missing) > 1:
+                    mid = len(missing) // 2
+                    left, right = missing[:mid], missing[mid:]
+                    split_events.append([len(missing), len(left), len(right)])
+                    _run_subset(left)
+                    _run_subset(right)
+                else:
+                    _run_subset(missing)
+            else:
+                page_num, page_cls, _img = missing[0]
+                failed[page_num] = f"{page_cls}:vlm_empty_output"
+
+    for start in range(0, len(page_items), effective_batch):
+        _run_subset(page_items[start : start + effective_batch])
+
+    return {
+        "recovered": recovered,
+        "failed": failed,
+        "split_events": split_events,
+    }
 
 
 def _page_image_area_ratio(page, raw) -> float:
@@ -2185,8 +2571,38 @@ class PDFParser(BaseParser):
     """
 
     def __init__(self, file_name: str = "", file_type=None, **kwargs):
-        # Capture per-upload override before BaseParser consumes kwargs.
+        # Capture per-upload overrides before BaseParser consumes kwargs.
         raw = kwargs.pop("pdf_force_scanned", None)
+        self._vlm_transcribe_fn = kwargs.pop("vlm_transcribe_fn", None)
+        self._vlm_endpoint = kwargs.pop("vlm_endpoint", None) or os.environ.get(
+            "DOCREADER_VLM_ENDPOINT", ""
+        )
+        self._vlm_api_key = kwargs.pop("vlm_api_key", None) or os.environ.get(
+            "DOCREADER_VLM_API_KEY", ""
+        )
+        self._vlm_model = kwargs.pop("vlm_model", None) or os.environ.get(
+            "DOCREADER_VLM_MODEL", ""
+        )
+        raw_batch = kwargs.pop("vlm_batch_size", None)
+        try:
+            self._vlm_batch_size = max(1, int(raw_batch)) if raw_batch is not None else VLM_TRANSCRIBE_BATCH_SIZE
+        except (TypeError, ValueError):
+            self._vlm_batch_size = VLM_TRANSCRIBE_BATCH_SIZE
+        raw_strict_cover = kwargs.pop("preflight_strict_cover", None)
+        if raw_strict_cover is None:
+            raw_strict_cover = kwargs.pop("preflight_reject_suspect_cover", None)
+        self._preflight_overrides = {
+            k: kwargs.pop(k)
+            for k in list(kwargs.keys())
+            if k.startswith("preflight_") or k.startswith("quality_")
+        }
+        if raw_strict_cover is not None:
+            self._preflight_overrides["preflight_reject_suspect_cover"] = raw_strict_cover
+        else:
+            # Direct PDFParser unit callers (without Parser facade) still enforce
+            # CAJ/%PDF/%%EOF integrity, while Parser.parse_file enforces full cover rules.
+            self._preflight_overrides.setdefault("preflight_reject_suspect_cover", False)
+
         super().__init__(file_name=file_name, file_type=file_type, **kwargs)
         # Priority: per-upload override > global env > default (False).
         if raw is not None:
@@ -2196,7 +2612,30 @@ class PDFParser(BaseParser):
         else:
             self._force_scanned = FORCE_SCANNED_PDF
 
+    def _run_preflight(self, content: bytes) -> None:
+        cfg = PreflightConfig.from_overrides(self._preflight_overrides)
+        if cfg.enabled:
+            preflight_pdf(
+                content,
+                file_name=self.file_name,
+                config=cfg,
+                raise_on_error=True,
+            )
+
+    def _resolve_vlm_transcriber(
+        self,
+    ) -> Optional[Callable[[list[tuple[int, str, bytes]]], dict[int, str]]]:
+        if callable(self._vlm_transcribe_fn):
+            return self._vlm_transcribe_fn
+        return _build_http_vlm_transcriber(
+            self._vlm_endpoint,
+            self._vlm_api_key,
+            self._vlm_model,
+        )
+
     def parse_into_text(self, content: bytes) -> Document:
+        self._run_preflight(content)
+
         # Force-scanned short-circuit: render every page as an image.
         if self._force_scanned:
             logger.info(
@@ -2214,23 +2653,38 @@ class PDFParser(BaseParser):
                 "text_page_count": 0,
                 "embedded_image_count": 0,
                 "vector_figure_count": 0,
+                "page_classes": {str(i + 1): PAGE_CLASS_SCAN for i in range(page_count)},
+                "page_class_counts": {PAGE_CLASS_SCAN: page_count} if page_count else {},
+                "parse_risk": page_count > 0,
+                "parse_quality_score": 0.5 if page_count > 0 else 1.0,
+                "risk_reasons": [f"page_{i + 1}:SCAN:force_scanned" for i in range(page_count)],
             })
             return doc
 
         try:
             return self._route(content)
+        except PreflightError:
+            raise
         except Exception:
             logger.exception(
                 "PDFParser: per-page routing failed for %s; "
                 "falling back to full image rendering",
                 self.file_name,
             )
-            return PDFScannedParser(
+            doc = PDFScannedParser(
                 file_name=self.file_name, file_type=self.file_type
             ).parse_into_text(content)
+            doc.metadata.update({
+                "parse_risk": True,
+                "parse_quality_score": 0.3,
+                "risk_reasons": ["pdf_router_exception_fallback_to_scanned"],
+            })
+            return doc
 
     def parse_stream(self, content: bytes) -> ParsedDocumentStream:
         """Prepare PDF metadata, then render scanned pages only as consumed."""
+        self._run_preflight(content)
+
         if self._force_scanned:
             stream = PDFScannedParser(
                 file_name=self.file_name, file_type=self.file_type
@@ -2242,6 +2696,11 @@ class PDFParser(BaseParser):
                     "text_page_count": 0,
                     "embedded_image_count": 0,
                     "vector_figure_count": 0,
+                    "page_classes": {str(i + 1): PAGE_CLASS_SCAN for i in range(page_count)},
+                    "page_class_counts": {PAGE_CLASS_SCAN: page_count} if page_count else {},
+                    "parse_risk": page_count > 0,
+                    "parse_quality_score": 0.5 if page_count > 0 else 1.0,
+                    "risk_reasons": [f"page_{i + 1}:SCAN:force_scanned" for i in range(page_count)],
                 }
             )
             return stream
@@ -2251,6 +2710,8 @@ class PDFParser(BaseParser):
                 document, scanned_indices = self._route_locked(
                     content, include_scanned_images=False
                 )
+        except PreflightError:
+            raise
         except Exception:
             logger.exception(
                 "PDFParser: per-page streaming preparation failed for %s; "
@@ -2305,16 +2766,21 @@ class PDFParser(BaseParser):
 
         base_name = os.path.splitext(self.file_name or "document")[0]
         scale = max(1, CONFIG.pdf_render_dpi) / 72
+        vlm_scale = max(1, VLM_TRANSCRIBE_DPI) / 72
         quality = _normalize_image_quality(CONFIG.pdf_jpeg_quality)
+        vlm_transcriber = self._resolve_vlm_transcriber()
 
         pdf = pdfium.PdfDocument(content)
         images: dict = {}
         try:
             page_count = len(pdf)
+            spans_by_page = _extract_document_spans_by_page(content, page_count)
 
-            # Pass 1: cheap text extraction + image-area classification.
+            # Pass 1: text extraction + 5-way quality-aware page classification.
             texts: list = []
-            classes: list = []
+            classes: list = []  # legacy "text"/"scanned" view for embedded-image/header helpers
+            page_routes: list[str] = []  # 5-way TEXT/TABLE/GARBLED/SCAN/GRAPHIC
+            page_route_reasons: dict[int, list[str]] = {}
             vector_clips: dict = {}
             line_boxes: dict = {}
             geometries: dict = {}
@@ -2324,10 +2790,18 @@ class PDFParser(BaseParser):
                     geometries[i] = _page_geometry(page)
                     plain = _extract_page_text(page)
                     ratio = _page_image_area_ratio(page, pdfium_r)
-                    cls = _classify_page(ratio, len(plain.strip()))
+                    page_spans = spans_by_page.get(i) or plain.splitlines()
+
+                    initial_route, initial_reasons = classify_page_5way(
+                        ratio,
+                        len(plain.strip()),
+                        text=plain,
+                        spans=page_spans,
+                    )
+                    table_hint = False
                     # Layout reconstruction only pays off (and is only spent) on
-                    # native text pages; scanned pages are rendered, not read.
-                    if cls == "text" and LAYOUT_ORDERING:
+                    # native text/table pages; blind pages are routed to VLM/render.
+                    if initial_route not in BLIND_PAGE_CLASSES and LAYOUT_ORDERING:
                         plain_well_formed = _plain_is_well_formed(plain)
                         if plain_well_formed and not _page_has_filtered_text(
                             page, pdfium_r
@@ -2338,10 +2812,6 @@ class PDFParser(BaseParser):
                                 page, pdfium_r, return_metadata=True
                             )
                             if filtered_text:
-                                # The plain layer may contain hidden or
-                                # off-page prompt-injection text.  Once the
-                                # layout path proves that filtering occurred,
-                                # never re-introduce that layer as a fallback.
                                 text = layout
                             elif layout and not _should_prefer_plain(
                                 plain, layout, allow_structured_rows=table_hint
@@ -2351,7 +2821,8 @@ class PDFParser(BaseParser):
                                 text = plain
                     else:
                         text = plain
-                    if cls == "text":
+
+                    if initial_route not in BLIND_PAGE_CLASSES:
                         clips = _extract_vector_figure_clips(
                             page,
                             i,
@@ -2366,6 +2837,18 @@ class PDFParser(BaseParser):
                             vector_clips[i] = clips
                             for ref_path, b64, _y, _cap in clips:
                                 images[ref_path] = b64
+
+                    # Finalize 5-way page route after layout/table/vector-figure signals
+                    route, route_reasons = classify_page_5way(
+                        ratio,
+                        len(plain.strip()),
+                        text=text if initial_route not in BLIND_PAGE_CLASSES else plain,
+                        spans=page_spans,
+                        table_hint=table_hint,
+                        vector_figure_count=len(vector_clips.get(i, [])),
+                    )
+                    cls = "scanned" if route in BLIND_PAGE_CLASSES else "text"
+
                     text = _postprocess_pdf_text(text)
                     if cls == "text" and SOURCE_BOXES:
                         line_boxes[i] = _page_line_boxes(page, pdfium_r)
@@ -2377,28 +2860,73 @@ class PDFParser(BaseParser):
                     _close_pdfium_resource(page)
                 texts.append(text)
                 classes.append(cls)
+                page_routes.append(route)
+                if route_reasons:
+                    page_route_reasons[i] = route_reasons
 
             texts = _strip_repeating_lines(texts, classes)
-            scanned_indices = [i for i, c in enumerate(classes) if c == "scanned"]
+            blind_indices = [
+                i for i, r in enumerate(page_routes) if r in BLIND_PAGE_CLASSES
+            ]
 
-            # Pass 2: render only the scanned pages (heavy work, rate-limited).
-            # ReadStream defers this work until after its metadata frame and
-            # renders pages incrementally; unary Read keeps the materialized
-            # response path for compatibility.
-            if scanned_indices and include_scanned_images:
+            # Pass 2: 150dpi VLM transcription (with automatic half-split retry)
+            # for blind pages (GARBLED/SCAN/GRAPHIC) when a VLM transcriber is available.
+            vlm_recovered: dict[int, str] = {}
+            vlm_failed: dict[int, str] = {}
+            vlm_split_events: list[list[int]] = []
+            rendered_blind: dict[int, bytes] = {}
+
+            if blind_indices and vlm_transcriber is not None:
                 with parser_worker_limit("pdf_render", CONFIG.pdf_render_max_workers):
-                    rendered = _render_scanned_pages(
+                    rendered_blind = _render_scanned_pages(
                         pdf,
                         content,
-                        scanned_indices,
-                        scale,
+                        blind_indices,
+                        vlm_scale,
                         quality,
-                        CONFIG.pdf_render_max_edge,
+                        VLM_TRANSCRIBE_MAX_EDGE,
                     )
-                images.update(_encode_rendered_page_images(rendered, base_name))
+                page_items = [
+                    (i + 1, page_routes[i], rendered_blind[i])
+                    for i in blind_indices
+                    if i in rendered_blind
+                ]
+                vlm_outcome = transcribe_blind_pages_with_half_split(
+                    page_items,
+                    vlm_transcriber,
+                    batch_size=self._vlm_batch_size,
+                )
+                vlm_recovered = vlm_outcome["recovered"]
+                vlm_failed = vlm_outcome["failed"]
+                vlm_split_events = vlm_outcome["split_events"]
 
-            # Pass 3: extract embedded figures from native text pages so the Go
-            # App can OCR/caption them (logos/watermarks/tiny images filtered).
+            # Unrecovered blind pages remain in scanned_indices so they are NEVER
+            # silently dropped (rendered as images + flagged with parse_risk=True).
+            scanned_indices = [
+                i for i in blind_indices if (i + 1) not in vlm_recovered
+            ]
+
+            if scanned_indices and include_scanned_images:
+                missing_render = [i for i in scanned_indices if i not in rendered_blind]
+                if missing_render:
+                    with parser_worker_limit("pdf_render", CONFIG.pdf_render_max_workers):
+                        rendered_extra = _render_scanned_pages(
+                            pdf,
+                            content,
+                            missing_render,
+                            scale,
+                            quality,
+                            CONFIG.pdf_render_max_edge,
+                        )
+                    rendered_blind.update(rendered_extra)
+                unrecovered_rendered = {
+                    i: rendered_blind[i] for i in scanned_indices if i in rendered_blind
+                }
+                images.update(
+                    _encode_rendered_page_images(unrecovered_rendered, base_name)
+                )
+
+            # Pass 3: extract embedded figures from native text/table pages.
             embedded: dict = {}
             if EXTRACT_EMBEDDED_IMAGES:
                 embedded = _extract_embedded_images(
@@ -2410,12 +2938,13 @@ class PDFParser(BaseParser):
         finally:
             _close_pdfium_resource(pdf)
 
-        # Assemble markdown in reading order, recording where each page's
-        # text lands so citations can point back at the page (and paragraph).
+        # Assemble markdown in reading order, preserving [0,1] BBox on native pages
+        # and never silently dropping blind/failed pages.
         embedded_count = 0
         vector_figure_count = 0
         blocks = []
         source_blocks = []
+        risk_reasons: list[str] = []
         offset = 0
 
         def place(part: str) -> int:
@@ -2428,27 +2957,56 @@ class PDFParser(BaseParser):
             return start
 
         for i in range(page_count):
-            page_only = {"type": "pdf", "page": i + 1, "mapping": "exact"}
-            if classes[i] == "scanned":
-                page_filename = f"{base_name}_page_{i+1}.jpg"
-                part = f"![{page_filename}](images/{page_filename})"
-                start = place(part)
-                source_blocks.append(
-                    {"start": start, "end": start + len(part), "locator": page_only}
-                )
+            page_num = i + 1
+            route = page_routes[i]
+            page_only: dict[str, Any] = {
+                "type": "pdf",
+                "page": page_num,
+                "mapping": "exact",
+                "page_class": route,
+            }
+            if route in BLIND_PAGE_CLASSES:
+                if page_num in vlm_recovered:
+                    part = vlm_recovered[page_num].strip()
+                    start = place(part)
+                    loc = dict(page_only)
+                    loc["transcribed_by"] = "vlm"
+                    source_blocks.append(
+                        {"start": start, "end": start + len(part), "locator": loc}
+                    )
+                else:
+                    page_filename = f"{base_name}_page_{page_num}.jpg"
+                    part = f"![{page_filename}](images/{page_filename})"
+                    start = place(part)
+                    loc = dict(page_only)
+                    loc["parse_risk"] = True
+                    source_blocks.append(
+                        {"start": start, "end": start + len(part), "locator": loc}
+                    )
+                    detail_parts = list(page_route_reasons.get(i, []))
+                    if page_num in vlm_failed:
+                        detail_parts.append(vlm_failed[page_num])
+                    else:
+                        detail_parts.append("vlm_unavailable")
+                    risk_reasons.append(
+                        f"page_{page_num}:{route}:{'|'.join(detail_parts)}"
+                    )
             else:
                 stripped = texts[i].strip()
                 if stripped:
                     start = place(stripped)
-                    source_blocks.extend(
-                        page_blocks(
-                            stripped,
-                            start,
-                            i + 1,
-                            line_boxes.get(i) or [],
-                            geometries.get(i),
-                        )
+                    p_blocks = page_blocks(
+                        stripped,
+                        start,
+                        page_num,
+                        line_boxes.get(i) or [],
+                        geometries.get(i),
                     )
+                    for pb in p_blocks:
+                        pb_loc = pb.get("locator")
+                        if isinstance(pb_loc, dict):
+                            pb_loc["page_class"] = route
+                    source_blocks.extend(p_blocks)
                 vector_figure_count += len(vector_clips.get(i, []))
                 page_images = list(embedded.get(i, []))
                 page_images.sort(key=lambda item: item[2], reverse=True)
@@ -2461,28 +3019,49 @@ class PDFParser(BaseParser):
                     )
                     embedded_count += 1
 
-        # Every part is already stripped, so the join needs no trimming and
-        # the recorded offsets stay exact.
         content_text = "\n\n".join(blocks)
+        section_stats = annotate_section_types(content_text, source_blocks)
 
-        metadata = {
+        text_quality = scan_text_quality(content_text)
+        for reason in text_quality.risk_reasons:
+            if reason not in risk_reasons:
+                risk_reasons.append(reason)
+
+        # Compute overall parse quality score in [0.0, 1.0].
+        unrecovered_ratio = (len(scanned_indices) / page_count) if page_count > 0 else 0.0
+        quality_score = max(
+            0.0,
+            min(1.0, text_quality.quality_score * (1.0 - 0.65 * unrecovered_ratio)),
+        )
+        parse_risk = bool(scanned_indices or text_quality.parse_risk)
+
+        route_counts = dict(Counter(page_routes))
+        metadata: dict[str, Any] = {
             "page_count": page_count,
             "scanned_page_count": len(scanned_indices),
             "text_page_count": page_count - len(scanned_indices),
             "embedded_image_count": embedded_count,
             "vector_figure_count": vector_figure_count,
             "image_source_type": "scanned_pdf" if scanned_indices else "pdf_text_layer",
+            "page_classes": {str(i + 1): r for i, r in enumerate(page_routes)},
+            "page_class_counts": route_counts,
+            "section_stats": section_stats,
+            "parse_risk": parse_risk,
+            "parse_quality_score": round(quality_score, 4),
+            "risk_reasons": risk_reasons,
+            "vlm_recovered_pages": sorted(vlm_recovered.keys()),
+            "vlm_split_events": vlm_split_events,
         }
 
         logger.info(
-            "PDFParser: %s -> %d pages (%d scanned, %d text), "
-            "embedded_images=%d, content_len=%d",
+            "PDFParser: %s -> %d pages (routes=%s, unrecovered=%d, vlm_recovered=%d, parse_risk=%s, score=%.3f)",
             self.file_name,
             page_count,
+            route_counts,
             len(scanned_indices),
-            page_count - len(scanned_indices),
-            embedded_count,
-            len(content_text),
+            len(vlm_recovered),
+            parse_risk,
+            quality_score,
         )
         document = Document(
             content=content_text,
