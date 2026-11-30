@@ -60,6 +60,7 @@ import (
 	"github.com/Tencent/WeKnora/internal/browserskill"
 	"github.com/Tencent/WeKnora/internal/common"
 	"github.com/Tencent/WeKnora/internal/config"
+	"github.com/Tencent/WeKnora/internal/cropcanon/bookdistill"
 	"github.com/Tencent/WeKnora/internal/database"
 	"github.com/Tencent/WeKnora/internal/datasource"
 	academicConnector "github.com/Tencent/WeKnora/internal/datasource/connector/academic"
@@ -699,7 +700,11 @@ func BuildContainer(container *dig.Container) *dig.Container {
 		return handler.NewSandboxSkillHandler(s, streams)
 	}))
 	must(container.Provide(handler.NewMeEnvVarHandler))
-	must(container.Provide(handler.NewEvaluationHandler))
+	must(container.Provide(func() *bookdistill.Distiller {
+		cpRoot := strings.TrimSpace(os.Getenv("CROPCANON_BOOKDISTILL_CHECKPOINT_DIR"))
+		return bookdistill.NewDistiller(nil, cpRoot)
+	}))
+	must(container.Provide(handler.NewEvaluationHandlerWithDistiller))
 	must(container.Provide(handler.NewInitializationHandler))
 	must(container.Provide(handler.NewAuthHandler))
 	must(container.Provide(handler.NewSystemHandler))

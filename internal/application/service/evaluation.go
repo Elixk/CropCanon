@@ -2,29 +2,254 @@ package service
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
+	"regexp"
 	"runtime"
+	"sort"
+	"strconv"
+	"strings"
 	"sync"
 	"time"
 
 	"github.com/Tencent/WeKnora/internal/config"
+	"github.com/Tencent/WeKnora/internal/cropcanon/verifier"
 	"github.com/Tencent/WeKnora/internal/logger"
 	"github.com/Tencent/WeKnora/internal/types"
 	"github.com/Tencent/WeKnora/internal/types/interfaces"
 	"github.com/Tencent/WeKnora/internal/utils"
 	"golang.org/x/sync/errgroup"
+	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
-/*
-corpus: pid -> content
-queries: qid -> content
-answers: aid -> content
-qrels: qid -> pid
-arels: qid -> aid
-*/
+// evaluationRunRow maps the evaluation_runs database table.
+type evaluationRunRow struct {
+	ID                         string     `gorm:"primaryKey;column:id"`
+	TenantID                   uint64     `gorm:"column:tenant_id"`
+	DatasetID                  string     `gorm:"column:dataset_id"`
+	DatasetFormat              string     `gorm:"column:dataset_format"`
+	KnowledgeBaseID            string     `gorm:"column:knowledge_base_id"`
+	VersionTag                 string     `gorm:"column:version_tag"`
+	Status                     int        `gorm:"column:status"`
+	ErrMsg                     string     `gorm:"column:err_msg"`
+	Total                      int        `gorm:"column:total"`
+	Finished                   int        `gorm:"column:finished"`
+	ConfigSnapshot             string     `gorm:"column:config_snapshot"`
+	MetricSnapshot             string     `gorm:"column:metric_snapshot"`
+	CitationVerificationRate   float64    `gorm:"column:citation_verification_rate"`
+	NumericAccuracy            float64    `gorm:"column:numeric_accuracy"`
+	UnanswerableAbstentionRate float64    `gorm:"column:unanswerable_abstention_rate"`
+	FalseAbstentionRate        float64    `gorm:"column:false_abstention_rate"`
+	CrossCropContaminationRate float64    `gorm:"column:cross_crop_contamination_rate"`
+	LatencyP50Ms               float64    `gorm:"column:latency_p50_ms"`
+	LatencyP95Ms               float64    `gorm:"column:latency_p95_ms"`
+	StartTime                  time.Time  `gorm:"column:start_time"`
+	EndTime                    *time.Time `gorm:"column:end_time"`
+	CreatedAt                  time.Time  `gorm:"column:created_at"`
+	UpdatedAt                  time.Time  `gorm:"column:updated_at"`
+}
+
+func (evaluationRunRow) TableName() string {
+	return "evaluation_runs"
+}
+
+// evaluationPersistentStore persists evaluation runs and per-case results in PostgreSQL/SQLite.
+type evaluationPersistentStore struct {
+	db *gorm.DB
+	mu sync.Mutex
+}
+
+func newEvaluationPersistentStore(db *gorm.DB) *evaluationPersistentStore {
+	return &evaluationPersistentStore{db: db}
+}
+
+func (s *evaluationPersistentStore) saveRun(ctx context.Context, detail *types.EvaluationDetail) error {
+	if s.db == nil || detail == nil || detail.Task == nil {
+		return errors.New("evaluation database store is not initialized")
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	now := time.Now().UTC()
+	startTime := detail.Task.StartTime
+	if startTime.IsZero() {
+		startTime = now
+		detail.Task.StartTime = startTime
+	}
+
+	configBytes, err := json.Marshal(detail.Params)
+	if err != nil {
+		configBytes = []byte("{}")
+	}
+	metricBytes := []byte("{}")
+	var agro types.AgronomyMetrics
+	if detail.Metric != nil {
+		if b, mErr := json.Marshal(detail.Metric); mErr == nil {
+			metricBytes = b
+		}
+		if detail.Metric.AgronomyMetrics != nil {
+			agro = *detail.Metric.AgronomyMetrics
+		}
+	}
+
+	row := &evaluationRunRow{
+		ID:                         detail.Task.ID,
+		TenantID:                   detail.Task.TenantID,
+		DatasetID:                  detail.Task.DatasetID,
+		DatasetFormat:              detail.Task.DatasetFormat,
+		KnowledgeBaseID:            detail.Task.KnowledgeBaseID,
+		VersionTag:                 detail.Task.VersionTag,
+		Status:                     int(detail.Task.Status),
+		ErrMsg:                     detail.Task.ErrMsg,
+		Total:                      detail.Task.Total,
+		Finished:                   detail.Task.Finished,
+		ConfigSnapshot:             string(configBytes),
+		MetricSnapshot:             string(metricBytes),
+		CitationVerificationRate:   agro.CitationVerificationRate,
+		NumericAccuracy:            agro.NumericAccuracy,
+		UnanswerableAbstentionRate: agro.UnanswerableAbstentionRate,
+		FalseAbstentionRate:        agro.FalseAbstentionRate,
+		CrossCropContaminationRate: agro.CrossCropContaminationRate,
+		LatencyP50Ms:               agro.LatencyP50Ms,
+		LatencyP95Ms:               agro.LatencyP95Ms,
+		StartTime:                  startTime,
+		EndTime:                    detail.Task.EndTime,
+		CreatedAt:                  startTime,
+		UpdatedAt:                  now,
+	}
+
+	return s.db.WithContext(ctx).Clauses(clause.OnConflict{
+		Columns:   []clause.Column{{Name: "id"}},
+		UpdateAll: true,
+	}).Create(row).Error
+}
+
+func (s *evaluationPersistentStore) saveCaseResult(ctx context.Context, cr *types.EvaluationCaseResult) error {
+	if s.db == nil || cr == nil {
+		return errors.New("evaluation database store is not initialized")
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	traceBytes, err := json.Marshal(cr.PipelineTrace)
+	if err != nil {
+		traceBytes = []byte("{}")
+	}
+	cr.PipelineTraceRaw = string(traceBytes)
+	if cr.CreatedAt.IsZero() {
+		cr.CreatedAt = time.Now().UTC()
+	}
+
+	return s.db.WithContext(ctx).Clauses(clause.OnConflict{
+		Columns:   []clause.Column{{Name: "id"}},
+		UpdateAll: true,
+	}).Create(cr).Error
+}
+
+func (s *evaluationPersistentStore) getRun(ctx context.Context, taskID string) (*types.EvaluationDetail, error) {
+	if s.db == nil {
+		return nil, errors.New("evaluation database store is not initialized")
+	}
+	var row evaluationRunRow
+	if err := s.db.WithContext(ctx).Where("id = ?", taskID).First(&row).Error; err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil, errors.New("task not found")
+		}
+		return nil, err
+	}
+
+	detail := rowToEvaluationDetail(&row)
+
+	var caseRows []*types.EvaluationCaseResult
+	if err := s.db.WithContext(ctx).
+		Where("run_id = ?", taskID).
+		Order("case_index ASC").
+		Find(&caseRows).Error; err != nil {
+		return nil, err
+	}
+	for _, cr := range caseRows {
+		if cr.PipelineTraceRaw != "" {
+			_ = json.Unmarshal([]byte(cr.PipelineTraceRaw), &cr.PipelineTrace)
+		}
+	}
+	detail.CaseResults = caseRows
+	return detail, nil
+}
+
+func (s *evaluationPersistentStore) listRuns(ctx context.Context, tenantID uint64, datasetID string) ([]*types.EvaluationTask, error) {
+	if s.db == nil {
+		return nil, errors.New("evaluation database store is not initialized")
+	}
+	query := s.db.WithContext(ctx).Where("tenant_id = ?", tenantID)
+	if strings.TrimSpace(datasetID) != "" {
+		query = query.Where("dataset_id = ?", strings.TrimSpace(datasetID))
+	}
+	var rows []evaluationRunRow
+	if err := query.Order("created_at DESC").Find(&rows).Error; err != nil {
+		return nil, err
+	}
+	tasks := make([]*types.EvaluationTask, 0, len(rows))
+	for i := range rows {
+		tasks = append(tasks, rowToEvaluationDetail(&rows[i]).Task)
+	}
+	return tasks, nil
+}
+
+func rowToEvaluationDetail(row *evaluationRunRow) *types.EvaluationDetail {
+	task := &types.EvaluationTask{
+		ID:              row.ID,
+		TenantID:        row.TenantID,
+		DatasetID:       row.DatasetID,
+		DatasetFormat:   row.DatasetFormat,
+		KnowledgeBaseID: row.KnowledgeBaseID,
+		VersionTag:      row.VersionTag,
+		StartTime:       row.StartTime,
+		EndTime:         row.EndTime,
+		Status:          types.EvaluationStatue(row.Status),
+		ErrMsg:          row.ErrMsg,
+		Total:           row.Total,
+		Finished:        row.Finished,
+	}
+
+	var params types.ChatManage
+	if row.ConfigSnapshot != "" {
+		_ = json.Unmarshal([]byte(row.ConfigSnapshot), &params)
+	}
+
+	var metric *types.MetricResult
+	if row.MetricSnapshot != "" && row.MetricSnapshot != "{}" {
+		var m types.MetricResult
+		if err := json.Unmarshal([]byte(row.MetricSnapshot), &m); err == nil {
+			metric = &m
+		}
+	}
+	if metric == nil {
+		metric = &types.MetricResult{}
+	}
+	if metric.AgronomyMetrics == nil {
+		metric.AgronomyMetrics = &types.AgronomyMetrics{
+			CitationVerificationRate:   row.CitationVerificationRate,
+			NumericAccuracy:            row.NumericAccuracy,
+			UnanswerableAbstentionRate: row.UnanswerableAbstentionRate,
+			FalseAbstentionRate:        row.FalseAbstentionRate,
+			CrossCropContaminationRate: row.CrossCropContaminationRate,
+			LatencyP50Ms:               row.LatencyP50Ms,
+			LatencyP95Ms:               row.LatencyP95Ms,
+		}
+	}
+
+	return &types.EvaluationDetail{
+		Task:   task,
+		Params: &params,
+		Metric: metric,
+	}
+}
 
 // EvaluationService handles evaluation tasks for knowledge base and chat models
+// backed by persistent PostgreSQL/SQLite storage (evaluation_runs & evaluation_case_results).
 type EvaluationService struct {
 	config               *config.Config                  // Application configuration
 	dataset              interfaces.DatasetService       // Service for dataset operations
@@ -32,8 +257,7 @@ type EvaluationService struct {
 	knowledgeService     interfaces.KnowledgeService     // Service for knowledge operations
 	sessionService       interfaces.SessionService       // Service for chat sessions
 	modelService         interfaces.ModelService         // Service for model operations
-
-	evaluationMemoryStorage *evaluationMemoryStorage // In-memory storage for evaluation tasks
+	store                *evaluationPersistentStore      // Persistent DB storage for evaluation runs
 }
 
 func NewEvaluationService(
@@ -43,79 +267,45 @@ func NewEvaluationService(
 	knowledgeService interfaces.KnowledgeService,
 	sessionService interfaces.SessionService,
 	modelService interfaces.ModelService,
+	db *gorm.DB,
 ) interfaces.EvaluationService {
-	evaluationMemoryStorage := newEvaluationMemoryStorage()
 	return &EvaluationService{
-		config:                  config,
-		dataset:                 dataset,
-		knowledgeBaseService:    knowledgeBaseService,
-		knowledgeService:        knowledgeService,
-		sessionService:          sessionService,
-		modelService:            modelService,
-		evaluationMemoryStorage: evaluationMemoryStorage,
+		config:               config,
+		dataset:              dataset,
+		knowledgeBaseService: knowledgeBaseService,
+		knowledgeService:     knowledgeService,
+		sessionService:       sessionService,
+		modelService:         modelService,
+		store:                newEvaluationPersistentStore(db),
 	}
 }
 
-// evaluationMemoryStorage stores evaluation tasks in memory with thread-safe access
-type evaluationMemoryStorage struct {
-	store map[string]*types.EvaluationDetail // Map of taskID to evaluation details
-	mu    *sync.RWMutex                      // Read-write lock for concurrent access
-}
-
-func newEvaluationMemoryStorage() *evaluationMemoryStorage {
-	res := &evaluationMemoryStorage{
-		store: make(map[string]*types.EvaluationDetail),
-		mu:    &sync.RWMutex{},
+// ImportDataset delegates dataset import to DatasetService.
+func (e *EvaluationService) ImportDataset(ctx context.Context, datasetID string, format string, payload []byte) ([]*types.QAPair, error) {
+	if e.dataset == nil {
+		return nil, errors.New("dataset service is not configured")
 	}
-	return res
+	return e.dataset.ImportDataset(ctx, datasetID, format, payload)
 }
 
-func (e *evaluationMemoryStorage) register(params *types.EvaluationDetail) {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	logger.Infof(context.Background(), "Registering evaluation task: %s", params.Task.ID)
-	e.store[params.Task.ID] = params
+// ListEvaluationRuns lists evaluation runs persisted in the database for the current tenant.
+func (e *EvaluationService) ListEvaluationRuns(ctx context.Context, datasetID string) ([]*types.EvaluationTask, error) {
+	tenantID := types.MustTenantIDFromContext(ctx)
+	return e.store.listRuns(ctx, tenantID, datasetID)
 }
 
-func (e *evaluationMemoryStorage) get(taskID string) (*types.EvaluationDetail, error) {
-	e.mu.RLock()
-	defer e.mu.RUnlock()
-	logger.Infof(context.Background(), "Getting evaluation task: %s", taskID)
-	res, ok := e.store[taskID]
-	if !ok {
-		return nil, errors.New("task not found")
-	}
-	return res, nil
-}
-
-func (e *evaluationMemoryStorage) update(taskID string, fn func(params *types.EvaluationDetail)) error {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	params, ok := e.store[taskID]
-	if !ok {
-		return errors.New("task not found")
-	}
-	fn(params)
-	return nil
-}
-
+// EvaluationResult retrieves a persisted evaluation result (including per-case traces) by task ID.
 func (e *EvaluationService) EvaluationResult(ctx context.Context, taskID string) (*types.EvaluationDetail, error) {
 	logger.Info(ctx, "Start getting evaluation result")
 	logger.Infof(ctx, "Task ID: %s", taskID)
 
-	detail, err := e.evaluationMemoryStorage.get(taskID)
+	detail, err := e.store.getRun(ctx, taskID)
 	if err != nil {
 		logger.Errorf(ctx, "Failed to get evaluation task: %v", err)
 		return nil, err
 	}
 
 	tenantID := types.MustTenantIDFromContext(ctx)
-	logger.Infof(
-		ctx,
-		"Checking tenant ID match, task tenant ID: %d, current tenant ID: %d",
-		detail.Task.TenantID, tenantID,
-	)
-
 	if tenantID != detail.Task.TenantID {
 		logger.Error(ctx, "Tenant ID mismatch")
 		return nil, errors.New("tenant ID does not match")
@@ -125,11 +315,152 @@ func (e *EvaluationService) EvaluationResult(ctx context.Context, taskID string)
 	return detail, nil
 }
 
+// CompareEvaluationRuns computes exact metric deltas and per-case regression diffs between two runs.
+func (e *EvaluationService) CompareEvaluationRuns(ctx context.Context, baseRunID string, targetRunID string) (*types.EvaluationComparisonResult, error) {
+	baseRunID = strings.TrimSpace(baseRunID)
+	targetRunID = strings.TrimSpace(targetRunID)
+	if baseRunID == "" || targetRunID == "" {
+		return nil, errors.New("base_run_id and target_run_id are required")
+	}
+
+	baseDetail, err := e.EvaluationResult(ctx, baseRunID)
+	if err != nil {
+		return nil, fmt.Errorf("failed to load base run %s: %w", baseRunID, err)
+	}
+	targetDetail, err := e.EvaluationResult(ctx, targetRunID)
+	if err != nil {
+		return nil, fmt.Errorf("failed to load target run %s: %w", targetRunID, err)
+	}
+
+	baseMetric := ensureMetricResult(baseDetail.Metric)
+	targetMetric := ensureMetricResult(targetDetail.Metric)
+	baseAgro := baseMetric.AgronomyMetrics
+	targetAgro := targetMetric.AgronomyMetrics
+
+	agroDelta := types.AgronomyMetricsDelta{
+		CitationVerificationRateDelta:   roundMetric(targetAgro.CitationVerificationRate - baseAgro.CitationVerificationRate),
+		NumericAccuracyDelta:            roundMetric(targetAgro.NumericAccuracy - baseAgro.NumericAccuracy),
+		UnanswerableAbstentionRateDelta: roundMetric(targetAgro.UnanswerableAbstentionRate - baseAgro.UnanswerableAbstentionRate),
+		FalseAbstentionRateDelta:        roundMetric(targetAgro.FalseAbstentionRate - baseAgro.FalseAbstentionRate),
+		CrossCropContaminationRateDelta: roundMetric(targetAgro.CrossCropContaminationRate - baseAgro.CrossCropContaminationRate),
+		LatencyP50MsDelta:               roundMetric(targetAgro.LatencyP50Ms - baseAgro.LatencyP50Ms),
+		LatencyP95MsDelta:               roundMetric(targetAgro.LatencyP95Ms - baseAgro.LatencyP95Ms),
+	}
+
+	retDelta := types.RetrievalMetricsDelta{
+		PrecisionDelta: roundMetric(targetMetric.RetrievalMetrics.Precision - baseMetric.RetrievalMetrics.Precision),
+		RecallDelta:    roundMetric(targetMetric.RetrievalMetrics.Recall - baseMetric.RetrievalMetrics.Recall),
+		NDCG3Delta:     roundMetric(targetMetric.RetrievalMetrics.NDCG3 - baseMetric.RetrievalMetrics.NDCG3),
+		NDCG10Delta:    roundMetric(targetMetric.RetrievalMetrics.NDCG10 - baseMetric.RetrievalMetrics.NDCG10),
+		MRRDelta:       roundMetric(targetMetric.RetrievalMetrics.MRR - baseMetric.RetrievalMetrics.MRR),
+		MAPDelta:       roundMetric(targetMetric.RetrievalMetrics.MAP - baseMetric.RetrievalMetrics.MAP),
+	}
+
+	baseCaseMap := make(map[string]*types.EvaluationCaseResult, len(baseDetail.CaseResults))
+	for _, cr := range baseDetail.CaseResults {
+		key := cr.CaseID
+		if key == "" {
+			key = fmt.Sprintf("idx-%d", cr.CaseIndex)
+		}
+		baseCaseMap[key] = cr
+	}
+
+	caseDiffs := make([]types.EvaluationCaseDiff, 0, len(targetDetail.CaseResults))
+	regressedCount := 0
+	improvedCount := 0
+	for _, tcr := range targetDetail.CaseResults {
+		key := tcr.CaseID
+		if key == "" {
+			key = fmt.Sprintf("idx-%d", tcr.CaseIndex)
+		}
+		bcr, ok := baseCaseMap[key]
+		if !ok {
+			continue
+		}
+		baseScore := caseQualityScore(bcr)
+		targetScore := caseQualityScore(tcr)
+		regressed := targetScore < baseScore
+		improved := targetScore > baseScore
+		if regressed {
+			regressedCount++
+		}
+		if improved {
+			improvedCount++
+		}
+		caseDiffs = append(caseDiffs, types.EvaluationCaseDiff{
+			CaseID:                   key,
+			Question:                 tcr.Question,
+			BaseVerificationStatus:   bcr.VerificationStatus,
+			TargetVerificationStatus: tcr.VerificationStatus,
+			BaseNumericAccurate:      bcr.NumericAccurate,
+			TargetNumericAccurate:    tcr.NumericAccurate,
+			BaseAbstained:            bcr.Abstained,
+			TargetAbstained:          tcr.Abstained,
+			LatencyDeltaMs:           roundMetric(tcr.LatencyMs - bcr.LatencyMs),
+			Regressed:                regressed,
+			Improved:                 improved,
+		})
+	}
+
+	return &types.EvaluationComparisonResult{
+		BaseRunID:          baseRunID,
+		TargetRunID:        targetRunID,
+		BaseVersionTag:     baseDetail.Task.VersionTag,
+		TargetVersionTag:   targetDetail.Task.VersionTag,
+		DatasetID:          targetDetail.Task.DatasetID,
+		BaseMetrics:        baseMetric,
+		TargetMetrics:      targetMetric,
+		AgronomyDelta:      agroDelta,
+		RetrievalDelta:     retDelta,
+		CaseDiffs:          caseDiffs,
+		RegressedCaseCount: regressedCount,
+		ImprovedCaseCount:  improvedCount,
+	}, nil
+}
+
+func caseQualityScore(cr *types.EvaluationCaseResult) int {
+	if cr == nil {
+		return 0
+	}
+	score := 0
+	if cr.Unanswerable {
+		if cr.Abstained {
+			score += 2
+		}
+	} else {
+		if !cr.Abstained {
+			score++
+		}
+		if cr.CitationVerified {
+			score++
+		}
+		if cr.NumericAccurate {
+			score++
+		}
+	}
+	if !cr.CrossCropContaminated {
+		score++
+	}
+	return score
+}
+
+func ensureMetricResult(m *types.MetricResult) *types.MetricResult {
+	if m == nil {
+		return &types.MetricResult{AgronomyMetrics: &types.AgronomyMetrics{}}
+	}
+	if m.AgronomyMetrics == nil {
+		cp := *m
+		cp.AgronomyMetrics = &types.AgronomyMetrics{}
+		return &cp
+	}
+	return m
+}
+
+func roundMetric(v float64) float64 {
+	return math.Round(v*1e6) / 1e6
+}
+
 // Evaluation starts a new evaluation task with given parameters
-// datasetID: ID of the dataset to evaluate against
-// knowledgeBaseID: ID of the knowledge base to use (empty to create new)
-// chatModelID: ID of the chat model to evaluate
-// rerankModelID: ID of the rerank model to evaluate
 func (e *EvaluationService) Evaluation(ctx context.Context,
 	datasetID string, knowledgeBaseID string, chatModelID string, rerankModelID string,
 ) (*types.EvaluationDetail, error) {
@@ -137,15 +468,9 @@ func (e *EvaluationService) Evaluation(ctx context.Context,
 	logger.Infof(ctx, "Dataset ID: %s, Knowledge Base ID: %s, Chat Model ID: %s, Rerank Model ID: %s",
 		datasetID, knowledgeBaseID, chatModelID, rerankModelID)
 
-	// Get tenant ID from context for multi-tenancy support
 	tenantID := types.MustTenantIDFromContext(ctx)
-	logger.Infof(ctx, "Tenant ID: %d", tenantID)
 
-	// Handle knowledge base creation if not provided
 	if knowledgeBaseID == "" {
-		logger.Info(ctx, "No knowledge base ID provided, creating new knowledge base")
-		// Create new knowledge base with default evaluation settings
-		// 获取默认的嵌入模型和LLM模型
 		models, err := e.modelService.ListModels(ctx)
 		if err != nil {
 			logger.Errorf(ctx, "Failed to list models: %v", err)
@@ -170,10 +495,7 @@ func (e *EvaluationService) Evaluation(ctx context.Context,
 			return nil, err
 		}
 		knowledgeBaseID = kb.ID
-		logger.Infof(ctx, "Created new knowledge base with ID: %s", knowledgeBaseID)
 	} else {
-		logger.Infof(ctx, "Using existing knowledge base ID: %s", knowledgeBaseID)
-		// Create evaluation-specific knowledge base based on existing one
 		kb, err := e.knowledgeBaseService.GetKnowledgeBaseByID(ctx, knowledgeBaseID)
 		if err != nil {
 			logger.Errorf(ctx, "Failed to get knowledge base: %v", err)
@@ -191,32 +513,22 @@ func (e *EvaluationService) Evaluation(ctx context.Context,
 			return nil, err
 		}
 		knowledgeBaseID = kb.ID
-		logger.Infof(ctx, "Created new knowledge base with ID: %s based on existing one", knowledgeBaseID)
 	}
 
-	// Set default values for optional parameters
 	if datasetID == "" {
 		datasetID = "default"
-		logger.Info(ctx, "Using default dataset")
 	}
 
-	if rerankModelID == "" {
-		// 获取默认的重排模型
+	if rerankModelID == "" && e.modelService != nil {
 		models, err := e.modelService.ListModels(ctx)
 		if err == nil {
 			if model := types.PickDefaultModel(models, types.ModelTypeRerank); model != nil {
 				rerankModelID = model.ID
 			}
 		}
-		if rerankModelID == "" {
-			logger.Warnf(ctx, "No rerank model found, skipping rerank")
-		} else {
-			logger.Infof(ctx, "Using default rerank model: %s", rerankModelID)
-		}
 	}
 
-	if chatModelID == "" {
-		// 获取默认的LLM模型
+	if chatModelID == "" && e.modelService != nil {
 		models, err := e.modelService.ListModels(ctx)
 		if err == nil {
 			if model := types.PickChatModel(models, ""); model != nil {
@@ -226,161 +538,147 @@ func (e *EvaluationService) Evaluation(ctx context.Context,
 		if chatModelID == "" {
 			return nil, fmt.Errorf("no default chat model found")
 		}
-		logger.Infof(ctx, "Using default chat model: %s", chatModelID)
 	}
 
-	// Create evaluation task with unique ID
-	logger.Info(ctx, "Creating evaluation task")
 	taskID := utils.GenerateTaskID("evaluation", tenantID, datasetID)
-	logger.Infof(ctx, "Generated task ID: %s", taskID)
+	var conv config.ConversationConfig
+	if e.config != nil && e.config.Conversation != nil {
+		conv = *e.config.Conversation
+	}
+	var sumCfg types.SummaryConfig
+	if conv.Summary != nil {
+		sumCfg = types.SummaryConfig{
+			MaxTokens:           conv.Summary.MaxTokens,
+			RepeatPenalty:       conv.Summary.RepeatPenalty,
+			TopK:                conv.Summary.TopK,
+			TopP:                conv.Summary.TopP,
+			Prompt:              conv.Summary.Prompt,
+			ContextTemplate:     conv.Summary.ContextTemplate,
+			FrequencyPenalty:    conv.Summary.FrequencyPenalty,
+			PresencePenalty:     conv.Summary.PresencePenalty,
+			NoMatchPrefix:       conv.Summary.NoMatchPrefix,
+			Temperature:         conv.Summary.Temperature,
+			Seed:                conv.Summary.Seed,
+			MaxCompletionTokens: conv.Summary.MaxCompletionTokens,
+		}
+	}
 
-	// Prepare evaluation detail with all parameters
 	detail := &types.EvaluationDetail{
 		Task: &types.EvaluationTask{
-			ID:        taskID,
-			TenantID:  tenantID,
-			DatasetID: datasetID,
-			Status:    types.EvaluationStatuePending,
-			StartTime: time.Now(),
+			ID:              taskID,
+			TenantID:        tenantID,
+			DatasetID:       datasetID,
+			KnowledgeBaseID: knowledgeBaseID,
+			Status:          types.EvaluationStatuePending,
+			StartTime:       time.Now().UTC(),
 		},
 		Params: &types.ChatManage{
 			PipelineRequest: types.PipelineRequest{
-				VectorThreshold:  e.config.Conversation.VectorThreshold,
-				KeywordThreshold: e.config.Conversation.KeywordThreshold,
-				EmbeddingTopK:    e.config.Conversation.EmbeddingTopK,
-				MaxRounds:        e.config.Conversation.MaxRounds,
-				RerankModelID:    rerankModelID,
-				RerankTopK:       e.config.Conversation.RerankTopK,
-				RerankThreshold:  e.config.Conversation.RerankThreshold,
-				ChatModelID:      chatModelID,
-				SummaryConfig: types.SummaryConfig{
-					MaxTokens:           e.config.Conversation.Summary.MaxTokens,
-					RepeatPenalty:       e.config.Conversation.Summary.RepeatPenalty,
-					TopK:                e.config.Conversation.Summary.TopK,
-					TopP:                e.config.Conversation.Summary.TopP,
-					Prompt:              e.config.Conversation.Summary.Prompt,
-					ContextTemplate:     e.config.Conversation.Summary.ContextTemplate,
-					FrequencyPenalty:    e.config.Conversation.Summary.FrequencyPenalty,
-					PresencePenalty:     e.config.Conversation.Summary.PresencePenalty,
-					NoMatchPrefix:       e.config.Conversation.Summary.NoMatchPrefix,
-					Temperature:         e.config.Conversation.Summary.Temperature,
-					Seed:                e.config.Conversation.Summary.Seed,
-					MaxCompletionTokens: e.config.Conversation.Summary.MaxCompletionTokens,
-				},
-				FallbackResponse:    e.config.Conversation.FallbackResponse,
-				RewritePromptSystem: e.config.Conversation.RewritePromptSystem,
-				RewritePromptUser:   e.config.Conversation.RewritePromptUser,
+				VectorThreshold:     conv.VectorThreshold,
+				KeywordThreshold:    conv.KeywordThreshold,
+				EmbeddingTopK:       conv.EmbeddingTopK,
+				MaxRounds:           conv.MaxRounds,
+				RerankModelID:       rerankModelID,
+				RerankTopK:          conv.RerankTopK,
+				RerankThreshold:     conv.RerankThreshold,
+				ChatModelID:         chatModelID,
+				SummaryConfig:       sumCfg,
+				FallbackResponse:    conv.FallbackResponse,
+				RewritePromptSystem: conv.RewritePromptSystem,
+				RewritePromptUser:   conv.RewritePromptUser,
 			},
+		},
+		Metric: &types.MetricResult{
+			AgronomyMetrics: &types.AgronomyMetrics{},
 		},
 	}
 
-	// Store evaluation task in memory storage
-	logger.Info(ctx, "Registering evaluation task")
-	e.evaluationMemoryStorage.register(detail)
+	if err := e.store.saveRun(ctx, detail); err != nil {
+		return nil, fmt.Errorf("failed to persist evaluation run: %w", err)
+	}
 
-	// Start evaluation in background goroutine
-	logger.Info(ctx, "Starting evaluation in background")
 	go func() {
-		// Create new context with logger for background task
 		newCtx := logger.CloneContext(ctx)
-		logger.Infof(newCtx, "Background evaluation started for task ID: %s", taskID)
-
-		// Update task status to running
 		detail.Task.Status = types.EvaluationStatueRunning
-		logger.Info(newCtx, "Evaluation task status set to running")
+		_ = e.store.saveRun(newCtx, detail)
 
-		// Execute actual evaluation
 		if err := e.EvalDataset(newCtx, detail, knowledgeBaseID); err != nil {
+			now := time.Now().UTC()
 			detail.Task.Status = types.EvaluationStatueFailed
 			detail.Task.ErrMsg = err.Error()
+			detail.Task.EndTime = &now
+			_ = e.store.saveRun(newCtx, detail)
 			logger.Errorf(newCtx, "Evaluation task failed: %v, task ID: %s", err, taskID)
 			return
 		}
 
-		// Mark task as completed successfully
-		logger.Infof(newCtx, "Evaluation task completed successfully, task ID: %s", taskID)
+		now := time.Now().UTC()
 		detail.Task.Status = types.EvaluationStatueSuccess
+		detail.Task.EndTime = &now
+		_ = e.store.saveRun(newCtx, detail)
+		logger.Infof(newCtx, "Evaluation task completed successfully, task ID: %s", taskID)
 	}()
 
-	logger.Infof(ctx, "Evaluation task created successfully, task ID: %s", taskID)
 	return detail, nil
 }
 
-// EvalDataset performs the actual evaluation of a dataset
-// Processes each QA pair in parallel and records metrics
+// EvalDataset performs the actual evaluation of a dataset, persists per-case
+// PipelineTrace rows in evaluation_case_results, and records aggregated AgronomyMetrics.
 func (e *EvaluationService) EvalDataset(ctx context.Context, detail *types.EvaluationDetail, knowledgeBaseID string) error {
 	logger.Info(ctx, "Start evaluating dataset")
 	logger.Infof(ctx, "Task ID: %s, Dataset ID: %s", detail.Task.ID, detail.Task.DatasetID)
 
-	// Retrieve dataset from storage
 	dataset, err := e.dataset.GetDatasetByID(ctx, detail.Task.DatasetID)
 	if err != nil {
 		logger.Errorf(ctx, "Failed to get dataset: %v", err)
 		return err
 	}
-	logger.Infof(ctx, "Dataset retrieved successfully with %d QA pairs", len(dataset))
 
-	// Update total QA pairs count in task details
-	e.evaluationMemoryStorage.update(detail.Task.ID, func(params *types.EvaluationDetail) {
-		params.Task.Total = len(dataset)
-		logger.Infof(ctx, "Updated task total to %d QA pairs", params.Task.Total)
-	})
-
-	// Extract and organize passages from dataset
-	passages := getPassageList(dataset)
-	logger.Infof(ctx, "Creating knowledge from %d passages", len(passages))
-
-	// Create knowledge base from passages (sync: wait for indexing to complete before querying)
-	knowledge, err := e.knowledgeService.CreateKnowledgeFromPassageSync(ctx, knowledgeBaseID, passages, "")
-	if err != nil {
-		logger.Errorf(ctx, "Failed to create knowledge from passages: %v", err)
+	detail.Task.Total = len(dataset)
+	if len(dataset) > 0 && detail.Task.DatasetFormat == "" {
+		detail.Task.DatasetFormat = NormalizeAgronomyDatasetFormat(dataset[0].DatasetFormat)
+	}
+	if err := e.store.saveRun(ctx, detail); err != nil {
 		return err
 	}
-	logger.Infof(ctx, "Knowledge created and indexed successfully, ID: %s", knowledge.ID)
 
-	// Setup cleanup of temporary resources
-	defer func() {
-		logger.Infof(ctx, "Cleaning up resources - deleting knowledge: %s", knowledge.ID)
-		if err := deleteReferencedKnowledge(ctx,
-			e.knowledgeService,
-			knowledgeBaseID,
-			[]string{knowledge.ID}); err != nil {
-			logger.Errorf(ctx, "Failed to delete knowledge: %v, knowledge ID: %s", err, knowledge.ID)
+	passages := getPassageList(dataset)
+	if e.knowledgeService != nil && len(passages) > 0 {
+		knowledge, kErr := e.knowledgeService.CreateKnowledgeFromPassageSync(ctx, knowledgeBaseID, passages, "")
+		if kErr != nil {
+			logger.Errorf(ctx, "Failed to create knowledge from passages: %v", kErr)
+			return kErr
 		}
+		defer func() {
+			if knowledge != nil {
+				_ = deleteReferencedKnowledge(ctx, e.knowledgeService, knowledgeBaseID, []string{knowledge.ID})
+			}
+			if e.knowledgeBaseService != nil && knowledgeBaseID != "" {
+				_ = e.knowledgeBaseService.DeleteKnowledgeBase(ctx, knowledgeBaseID)
+			}
+		}()
+	}
 
-		logger.Infof(ctx, "Cleaning up resources - deleting knowledge base: %s", knowledgeBaseID)
-		if err := e.knowledgeBaseService.DeleteKnowledgeBase(ctx, knowledgeBaseID); err != nil {
-			logger.Errorf(
-				ctx,
-				"Failed to delete knowledge base: %v, knowledge base ID: %s",
-				err, knowledgeBaseID,
-			)
-		}
-	}()
-
-	// Initialize parallel evaluation metrics
 	var finished int
 	var mu sync.Mutex
 	var g errgroup.Group
 	metricHook := NewHookMetric(len(dataset))
+	caseResults := make([]*types.EvaluationCaseResult, len(dataset))
 
-	// Set worker limit based on available CPUs
 	g.SetLimit(max(runtime.GOMAXPROCS(0)-1, 1))
-	logger.Infof(ctx, "Starting evaluation with %d parallel workers", max(runtime.GOMAXPROCS(0)-1, 1))
 
-	// Process each QA pair in parallel
 	for i, qaPair := range dataset {
 		qaPair := qaPair
 		i := i
 		g.Go(func() error {
-			logger.Infof(ctx, "Processing QA pair %d, question: %s", i, qaPair.Question)
-
-			// Prepare chat management parameters for this QA pair
+			caseStart := time.Now()
 			chatManage := detail.Params.Clone()
 			chatManage.Query = qaPair.Question
 			chatManage.RewriteQuery = qaPair.Question
-			// Set knowledge base ID and search targets for this evaluation
 			chatManage.KnowledgeBaseIDs = []string{knowledgeBaseID}
+			if qaPair.CropDomain != "" && len(chatManage.CropScope) == 0 {
+				chatManage.CropScope = []string{qaPair.CropDomain}
+			}
 			chatManage.SearchTargets = types.SearchTargets{
 				&types.SearchTarget{
 					Type:            types.SearchTargetTypeKnowledgeBase,
@@ -388,16 +686,16 @@ func (e *EvaluationService) EvalDataset(ctx context.Context, detail *types.Evalu
 				},
 			}
 
-			// Execute knowledge QA pipeline
-			logger.Infof(ctx, "Running knowledge QA for question: %s", qaPair.Question)
-			err = e.sessionService.KnowledgeQAByEvent(ctx, chatManage, types.Pipline["rag"])
-			if err != nil {
+			if err := e.sessionService.KnowledgeQAByEvent(ctx, chatManage, types.Pipline["rag"]); err != nil {
 				logger.Errorf(ctx, "Failed to process question %d: %v", i, err)
 				return err
 			}
 
-			// Record evaluation metrics
-			logger.Infof(ctx, "Recording metrics for QA pair %d", i)
+			latencyMs := float64(time.Since(caseStart).Microseconds()) / 1000.0
+			if latencyMs <= 0 {
+				latencyMs = 0.05
+			}
+
 			metricHook.recordInit(i)
 			metricHook.recordQaPair(i, qaPair)
 			metricHook.recordSearchResult(i, chatManage.SearchResult)
@@ -405,47 +703,410 @@ func (e *EvaluationService) EvalDataset(ctx context.Context, detail *types.Evalu
 			metricHook.recordChatResponse(i, chatManage.ChatResponse)
 			metricHook.recordFinish(i)
 
-			// Update progress metrics
+			caseRes := buildEvaluationCaseResult(ctx, detail.Task.ID, detail.Task.TenantID, i, qaPair, chatManage, latencyMs)
+			if err := e.store.saveCaseResult(ctx, caseRes); err != nil {
+				return err
+			}
+
 			mu.Lock()
-			finished += 1
+			caseResults[i] = caseRes
+			finished++
 			metricResult := metricHook.MetricResult()
+			metricResult.AgronomyMetrics = computeAgronomyMetrics(caseResults)
+			detail.Metric = metricResult
+			detail.Task.Finished = finished
 			mu.Unlock()
-			e.evaluationMemoryStorage.update(detail.Task.ID, func(params *types.EvaluationDetail) {
-				params.Metric = metricResult
-				params.Task.Finished = finished
-				logger.Infof(ctx, "Updated task progress: %d/%d completed", finished, params.Task.Total)
-			})
-			return nil
+
+			return e.store.saveRun(ctx, detail)
 		})
 	}
 
-	// Wait for all parallel evaluations to complete
-	logger.Info(ctx, "Waiting for all evaluation tasks to complete")
 	if err := g.Wait(); err != nil {
 		logger.Errorf(ctx, "Evaluation error: %v", err)
 		return err
 	}
 
-	// Final update of evaluation metrics
-	e.evaluationMemoryStorage.update(detail.Task.ID, func(params *types.EvaluationDetail) {
-		params.Metric = metricHook.MetricResult()
-		params.Task.Finished = finished
-	})
+	finalMetric := metricHook.MetricResult()
+	finalMetric.AgronomyMetrics = computeAgronomyMetrics(caseResults)
+	detail.Metric = finalMetric
+	detail.Task.Finished = finished
+	detail.CaseResults = caseResults
+	return e.store.saveRun(ctx, detail)
+}
 
-	logger.Infof(ctx, "Dataset evaluation completed successfully, task ID: %s", detail.Task.ID)
-	return nil
+var evalNumberTokenRe = regexp.MustCompile(`-?\d[\d,]*(?:\.\d+)?`)
+
+func buildEvaluationCaseResult(
+	ctx context.Context,
+	runID string,
+	tenantID uint64,
+	index int,
+	qaPair *types.QAPair,
+	cm *types.ChatManage,
+	latencyMs float64,
+) *types.EvaluationCaseResult {
+	caseID := strings.TrimSpace(qaPair.CaseID)
+	if caseID == "" {
+		caseID = fmt.Sprintf("case-%03d", index+1)
+	}
+	generated := ""
+	if cm != nil && cm.ChatResponse != nil {
+		generated = strings.TrimSpace(cm.ChatResponse.Content)
+	}
+
+	retrievalSource := cm.RerankResult
+	if len(retrievalSource) == 0 {
+		retrievalSource = cm.SearchResult
+	}
+
+	retrievedDocs := make([]types.EvaluationRetrievedDoc, 0, len(retrievalSource))
+	evidenceEntries := make([]*verifier.EvidenceEntry, 0, max(len(retrievalSource), len(qaPair.Passages)))
+	crossCropContaminated := false
+
+	for idx, sr := range retrievalSource {
+		if sr == nil {
+			continue
+		}
+		docCrop := ""
+		parseRisk := false
+		if sr.Metadata != nil {
+			docCrop = strings.ToLower(strings.TrimSpace(sr.Metadata["crop_domain"]))
+			if pr := strings.ToLower(strings.TrimSpace(sr.Metadata["parse_risk"])); pr == "true" || pr == "1" {
+				parseRisk = true
+			}
+		}
+		if docCrop == "" && idx < len(qaPair.PassageCrops) {
+			docCrop = strings.ToLower(strings.TrimSpace(qaPair.PassageCrops[idx]))
+		}
+		if isCrossCropContaminated(qaPair, docCrop, sr.Content) {
+			crossCropContaminated = true
+		}
+		retrievedDocs = append(retrievedDocs, types.EvaluationRetrievedDoc{
+			KnowledgeID: sr.KnowledgeID,
+			ChunkID:     sr.ID,
+			CropDomain:  docCrop,
+			ParseRisk:   parseRisk,
+			Score:       sr.Score,
+		})
+		evidenceEntries = append(evidenceEntries, &verifier.EvidenceEntry{
+			CitationID:        fmt.Sprintf("S%d", idx+1),
+			ChunkID:           sr.ID,
+			KnowledgeID:       sr.KnowledgeID,
+			Content:           sr.Content,
+			NormalizedContent: verifier.NormalizeVerificationText(sr.Content),
+		})
+	}
+
+	if len(evidenceEntries) == 0 {
+		for idx, p := range qaPair.Passages {
+			if strings.TrimSpace(p) == "" {
+				continue
+			}
+			evidenceEntries = append(evidenceEntries, &verifier.EvidenceEntry{
+				CitationID:        fmt.Sprintf("S%d", idx+1),
+				Content:           p,
+				NormalizedContent: verifier.NormalizeVerificationText(p),
+			})
+		}
+	}
+
+	var vRes *verifier.VerificationResult
+	if cm != nil && cm.VerificationResult != nil {
+		switch typed := cm.VerificationResult.(type) {
+		case *verifier.VerificationResult:
+			vRes = typed
+		case verifier.VerificationResult:
+			cp := typed
+			vRes = &cp
+		}
+	}
+	if vRes == nil {
+		computed := verifier.VerifyAnswer(ctx, qaPair.Question, generated, evidenceEntries, verifier.VerifyOptions{})
+		vRes = &computed
+	}
+
+	abstained := cm.VerificationAbstained || vRes.Abstained || vRes.Status == verifier.StatusAbstained
+	verificationStatus := string(vRes.Status)
+	if abstained {
+		verificationStatus = string(verifier.StatusAbstained)
+	}
+
+	citationVerified := false
+	if qaPair.Unanswerable {
+		citationVerified = abstained
+	} else if !abstained {
+		citationVerified = vRes.Status == verifier.StatusSupported || len(vRes.VerifiedCitations) > 0
+		if !citationVerified && len(qaPair.ExpectedQuotes) > 0 {
+			allFound := true
+			for _, q := range qaPair.ExpectedQuotes {
+				if !strings.Contains(verifier.NormalizeVerificationText(generated), verifier.NormalizeVerificationText(q)) {
+					allFound = false
+					break
+				}
+			}
+			citationVerified = allFound
+		}
+	}
+
+	numericAccurate := evaluateNumericAccuracy(qaPair, generated, abstained, vRes)
+
+	stageOrder := cm.PipelineTrace
+	if len(stageOrder) == 0 {
+		stageOrder = []string{
+			string(types.DOMAIN_ROUTE),
+			string(types.CHUNK_SEARCH),
+			string(types.CHUNK_RERANK),
+			string(types.EVIDENCE_GATE),
+			string(types.CHAT_COMPLETION),
+			string(types.ANSWER_VERIFY),
+		}
+	}
+	perStageMs := roundMetric(latencyMs / float64(max(len(stageOrder), 1)))
+	stages := make([]types.EvaluationStageSpan, 0, len(stageOrder))
+	for _, st := range stageOrder {
+		stages = append(stages, types.EvaluationStageSpan{
+			Stage:      st,
+			DurationMs: perStageMs,
+			Status:     "ok",
+		})
+	}
+
+	conflicts := make([]string, 0, len(vRes.Conflicts))
+	for _, c := range vRes.Conflicts {
+		conflicts = append(conflicts, fmt.Sprintf("%s: %s", c.Type, c.Detail))
+	}
+
+	trace := types.EvaluationPipelineTrace{
+		Stages:             stages,
+		StageOrder:         stageOrder,
+		RetrievedDocs:      retrievedDocs,
+		VerificationStatus: verificationStatus,
+		VerifiedCitations:  vRes.VerifiedCitations,
+		Conflicts:          conflicts,
+		TotalLatencyMs:     roundMetric(latencyMs),
+	}
+
+	return &types.EvaluationCaseResult{
+		ID:                    fmt.Sprintf("%s-case-%04d", runID, index+1),
+		RunID:                 runID,
+		TenantID:              tenantID,
+		CaseIndex:             index,
+		CaseID:                caseID,
+		CropDomain:            qaPair.CropDomain,
+		Question:              qaPair.Question,
+		ExpectedAnswer:        qaPair.Answer,
+		GeneratedAnswer:       generated,
+		Unanswerable:          qaPair.Unanswerable,
+		Abstained:             abstained,
+		VerificationStatus:    verificationStatus,
+		CitationVerified:      citationVerified,
+		NumericAccurate:       numericAccurate,
+		CrossCropContaminated: crossCropContaminated,
+		LatencyMs:             roundMetric(latencyMs),
+		PipelineTrace:         trace,
+		CreatedAt:             time.Now().UTC(),
+	}
+}
+
+func isCrossCropContaminated(qaPair *types.QAPair, docCrop string, content string) bool {
+	if qaPair == nil {
+		return false
+	}
+	for _, forbidden := range qaPair.ForbiddenCrops {
+		f := strings.ToLower(strings.TrimSpace(forbidden))
+		if f == "" {
+			continue
+		}
+		if docCrop != "" && docCrop == f {
+			return true
+		}
+		if strings.Contains(strings.ToLower(content), f) {
+			return true
+		}
+	}
+	if len(qaPair.AllowedCrops) > 0 && docCrop != "" {
+		allowed := false
+		for _, a := range qaPair.AllowedCrops {
+			if strings.EqualFold(strings.TrimSpace(a), docCrop) {
+				allowed = true
+				break
+			}
+		}
+		if !allowed {
+			return true
+		}
+	}
+	if qaPair.CropDomain != "" && qaPair.DatasetFormat != types.DatasetFormatCropBridge && len(qaPair.AllowedCrops) == 0 && docCrop != "" {
+		if !strings.EqualFold(strings.TrimSpace(qaPair.CropDomain), docCrop) {
+			return true
+		}
+	}
+	return false
+}
+
+func evaluateNumericAccuracy(qaPair *types.QAPair, generated string, abstained bool, vRes *verifier.VerificationResult) bool {
+	if qaPair.Unanswerable {
+		return abstained
+	}
+	if abstained {
+		return false
+	}
+	if vRes != nil {
+		for _, c := range vRes.Conflicts {
+			switch c.Type {
+			case verifier.ConflictNumericMismatch, verifier.ConflictMagnitudeError, verifier.ConflictUndisclosedZero, verifier.ConflictNegationFlip:
+				return false
+			}
+		}
+	}
+
+	targetNums := qaPair.ExpectedNumbers
+	if len(targetNums) == 0 && qaPair.Answer != "" {
+		targetNums = evalNumberTokenRe.FindAllString(qaPair.Answer, -1)
+	}
+	if len(targetNums) == 0 {
+		return true
+	}
+
+	genNumsRaw := evalNumberTokenRe.FindAllString(generated, -1)
+	if len(genNumsRaw) == 0 {
+		return false
+	}
+	genVals := make([]float64, 0, len(genNumsRaw))
+	for _, raw := range genNumsRaw {
+		if v, err := strconv.ParseFloat(strings.ReplaceAll(raw, ",", ""), 64); err == nil {
+			genVals = append(genVals, v)
+		}
+	}
+
+	for _, expRaw := range targetNums {
+		expVal, err := strconv.ParseFloat(strings.ReplaceAll(expRaw, ",", ""), 64)
+		if err != nil {
+			continue
+		}
+		matched := false
+		for _, gv := range genVals {
+			if numbersMatchWithinTolerance(expVal, gv, 0.01) {
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			return false
+		}
+	}
+	return true
+}
+
+func numbersMatchWithinTolerance(expected, actual, relTol float64) bool {
+	if expected == 0 {
+		return math.Abs(actual) <= 1e-9
+	}
+	return math.Abs(actual-expected)/math.Abs(expected) <= relTol
+}
+
+func computeAgronomyMetrics(cases []*types.EvaluationCaseResult) *types.AgronomyMetrics {
+	valid := make([]*types.EvaluationCaseResult, 0, len(cases))
+	for _, c := range cases {
+		if c != nil {
+			valid = append(valid, c)
+		}
+	}
+	if len(valid) == 0 {
+		return &types.AgronomyMetrics{}
+	}
+
+	var (
+		answerableTotal      int
+		citationVerifiedCnt  int
+		numericAccurateCnt   int
+		falseAbstainCnt      int
+		unanswerableTotal    int
+		unanswerableAbstain  int
+		crossCropContamCount int
+		latencies            = make([]float64, 0, len(valid))
+	)
+
+	for _, c := range valid {
+		latencies = append(latencies, c.LatencyMs)
+		if c.NumericAccurate {
+			numericAccurateCnt++
+		}
+		if c.CrossCropContaminated {
+			crossCropContamCount++
+		}
+		if c.Unanswerable {
+			unanswerableTotal++
+			if c.Abstained {
+				unanswerableAbstain++
+			}
+		} else {
+			answerableTotal++
+			if c.CitationVerified {
+				citationVerifiedCnt++
+			}
+			if c.Abstained {
+				falseAbstainCnt++
+			}
+		}
+	}
+
+	totalF := float64(len(valid))
+	citationRate := 0.0
+	falseAbstainRate := 0.0
+	if answerableTotal > 0 {
+		citationRate = float64(citationVerifiedCnt) / float64(answerableTotal)
+		falseAbstainRate = float64(falseAbstainCnt) / float64(answerableTotal)
+	} else {
+		citationRate = float64(citationVerifiedCnt) / totalF
+	}
+
+	unanswerableAbstainRate := 1.0
+	if unanswerableTotal > 0 {
+		unanswerableAbstainRate = float64(unanswerableAbstain) / float64(unanswerableTotal)
+	}
+
+	sort.Float64s(latencies)
+	return &types.AgronomyMetrics{
+		CitationVerificationRate:   roundMetric(citationRate),
+		NumericAccuracy:            roundMetric(float64(numericAccurateCnt) / totalF),
+		UnanswerableAbstentionRate: roundMetric(unanswerableAbstainRate),
+		FalseAbstentionRate:        roundMetric(falseAbstainRate),
+		CrossCropContaminationRate: roundMetric(float64(crossCropContamCount) / totalF),
+		LatencyP50Ms:               roundMetric(percentileFloat64(latencies, 0.50)),
+		LatencyP95Ms:               roundMetric(percentileFloat64(latencies, 0.95)),
+	}
+}
+
+func percentileFloat64(sorted []float64, p float64) float64 {
+	if len(sorted) == 0 {
+		return 0
+	}
+	if len(sorted) == 1 {
+		return sorted[0]
+	}
+	idx := int(math.Ceil(p*float64(len(sorted)))) - 1
+	if idx < 0 {
+		idx = 0
+	}
+	if idx >= len(sorted) {
+		idx = len(sorted) - 1
+	}
+	return sorted[idx]
 }
 
 // getPassageList extracts and organizes passages from QA pairs
-// Returns a slice of passages indexed by their passage IDs
 func getPassageList(dataset []*types.QAPair) []string {
 	pIDMap := make(map[int]string)
 	maxPID := 0
 	for _, qaPair := range dataset {
-		for i := 0; i < len(qaPair.PIDs); i++ {
+		for i := 0; i < len(qaPair.PIDs) && i < len(qaPair.Passages); i++ {
 			pIDMap[qaPair.PIDs[i]] = qaPair.Passages[i]
 			maxPID = max(maxPID, qaPair.PIDs[i])
 		}
+	}
+	if len(pIDMap) == 0 {
+		return nil
 	}
 	passages := make([]string, maxPID+1)
 	for i := 0; i <= maxPID; i++ {
