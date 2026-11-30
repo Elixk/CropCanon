@@ -1,9 +1,15 @@
 package service
 
 import (
+	"bufio"
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
+	"strings"
+	"sync"
 
 	"github.com/Tencent/WeKnora/internal/logger"
 	"github.com/Tencent/WeKnora/internal/types"
@@ -11,12 +17,19 @@ import (
 	"github.com/parquet-go/parquet-go"
 )
 
-// DatasetService provides operations for working with datasets
-type DatasetService struct{}
+// DatasetService provides operations for working with datasets, including
+// default parquet samples and CropCanon Agronomy Bench datasets
+// (SugarcaneLit, AgriLit, CropBridge, Stats).
+type DatasetService struct {
+	mu       sync.RWMutex
+	imported map[string][]*types.QAPair
+}
 
 // NewDatasetService creates a new DatasetService instance
 func NewDatasetService() interfaces.DatasetService {
-	return &DatasetService{}
+	return &DatasetService{
+		imported: make(map[string][]*types.QAPair),
+	}
 }
 
 // TextInfo represents text data with ID in parquet format
@@ -37,10 +50,250 @@ type QaInfo struct {
 	AID int64 `parquet:"aid"` // Answer ID
 }
 
-// GetDatasetByID retrieves QA pairs from dataset by ID
+// NormalizeAgronomyDatasetFormat canonicalizes dataset format identifiers.
+func NormalizeAgronomyDatasetFormat(format string) string {
+	switch strings.ToLower(strings.TrimSpace(format)) {
+	case "sugarcanelit", "sugarcane_lit", "sugarcane":
+		return types.DatasetFormatSugarcaneLit
+	case "agrilit", "agri_lit", "agronomy":
+		return types.DatasetFormatAgriLit
+	case "cropbridge", "crop_bridge":
+		return types.DatasetFormatCropBridge
+	case "stats", "agristats", "stats-8", "stats8":
+		return types.DatasetFormatStats
+	case "", "default":
+		return types.DatasetFormatDefault
+	default:
+		return strings.TrimSpace(format)
+	}
+}
+
+type rawAgronomyCase struct {
+	QID             int      `json:"qid"`
+	ID              any      `json:"id"`
+	CaseID          string   `json:"case_id"`
+	Question        string   `json:"question"`
+	Query           string   `json:"query"`
+	Answer          string   `json:"answer"`
+	ExpectedAnswer  string   `json:"expected_answer"`
+	GroundTruth     string   `json:"ground_truth"`
+	PIDs            []int    `json:"pids"`
+	Passages        []string `json:"passages"`
+	Contexts        []string `json:"contexts"`
+	Evidence        []string `json:"evidence"`
+	AID             int      `json:"aid"`
+	DatasetFormat   string   `json:"dataset_format"`
+	Format          string   `json:"format"`
+	CropDomain      string   `json:"crop_domain"`
+	Crop            string   `json:"crop"`
+	AllowedCrops    []string `json:"allowed_crops"`
+	ForbiddenCrops  []string `json:"forbidden_crops"`
+	Unanswerable    *bool    `json:"unanswerable"`
+	IsUnanswerable  *bool    `json:"is_unanswerable"`
+	ExpectedNumbers []string `json:"expected_numbers"`
+	Numbers         []string `json:"numbers"`
+	ExpectedQuotes  []string `json:"expected_quotes"`
+	Quotes          []string `json:"quotes"`
+	PassageCrops    []string `json:"passage_crops"`
+}
+
+type rawDatasetEnvelope struct {
+	DatasetID string            `json:"dataset_id"`
+	Format    string            `json:"format"`
+	Cases     []rawAgronomyCase `json:"cases"`
+	Items     []rawAgronomyCase `json:"items"`
+	QAPairs   []rawAgronomyCase `json:"qa_pairs"`
+}
+
+// ParseAgronomyBenchDataset parses SugarcaneLit, AgriLit, CropBridge, or Stats
+// datasets from JSON array, JSON envelope object, or JSONL lines.
+func ParseAgronomyBenchDataset(datasetID string, format string, payload []byte) ([]*types.QAPair, error) {
+	trimmed := bytes.TrimSpace(payload)
+	if len(trimmed) == 0 {
+		return nil, errors.New("dataset payload is empty")
+	}
+
+	canonicalFormat := NormalizeAgronomyDatasetFormat(format)
+	var rawCases []rawAgronomyCase
+
+	if trimmed[0] == '[' {
+		if err := json.Unmarshal(trimmed, &rawCases); err != nil {
+			return nil, fmt.Errorf("failed to parse JSON array dataset: %w", err)
+		}
+	} else {
+		// Try single JSON envelope object first; if that fails or has no cases, try JSONL.
+		var env rawDatasetEnvelope
+		if err := json.Unmarshal(trimmed, &env); err == nil && (len(env.Cases) > 0 || len(env.Items) > 0 || len(env.QAPairs) > 0) {
+			if env.Format != "" && canonicalFormat == types.DatasetFormatDefault {
+				canonicalFormat = NormalizeAgronomyDatasetFormat(env.Format)
+			}
+			switch {
+			case len(env.Cases) > 0:
+				rawCases = env.Cases
+			case len(env.Items) > 0:
+				rawCases = env.Items
+			default:
+				rawCases = env.QAPairs
+			}
+		} else {
+			scanner := bufio.NewScanner(bytes.NewReader(trimmed))
+			scanner.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
+			lineNum := 0
+			for scanner.Scan() {
+				lineNum++
+				line := bytes.TrimSpace(scanner.Bytes())
+				if len(line) == 0 {
+					continue
+				}
+				var rc rawAgronomyCase
+				if err := json.Unmarshal(line, &rc); err != nil {
+					return nil, fmt.Errorf("failed to parse JSONL dataset at line %d: %w", lineNum, err)
+				}
+				rawCases = append(rawCases, rc)
+			}
+			if err := scanner.Err(); err != nil {
+				return nil, fmt.Errorf("failed reading JSONL dataset: %w", err)
+			}
+		}
+	}
+
+	if len(rawCases) == 0 {
+		return nil, errors.New("dataset contains zero QA cases")
+	}
+
+	pairs := make([]*types.QAPair, 0, len(rawCases))
+	nextPID := 1
+	for idx, rc := range rawCases {
+		question := strings.TrimSpace(rc.Question)
+		if question == "" {
+			question = strings.TrimSpace(rc.Query)
+		}
+		if question == "" {
+			return nil, fmt.Errorf("case at index %d is missing question/query", idx)
+		}
+
+		answer := strings.TrimSpace(rc.Answer)
+		if answer == "" {
+			answer = strings.TrimSpace(rc.ExpectedAnswer)
+		}
+		if answer == "" {
+			answer = strings.TrimSpace(rc.GroundTruth)
+		}
+
+		passages := rc.Passages
+		if len(passages) == 0 {
+			passages = rc.Contexts
+		}
+		if len(passages) == 0 {
+			passages = rc.Evidence
+		}
+
+		pids := rc.PIDs
+		if len(pids) < len(passages) {
+			pids = make([]int, len(passages))
+			for j := range passages {
+				pids[j] = nextPID
+				nextPID++
+			}
+		}
+
+		qid := rc.QID
+		if qid == 0 {
+			qid = idx + 1
+		}
+		caseID := strings.TrimSpace(rc.CaseID)
+		if caseID == "" && rc.ID != nil {
+			caseID = fmt.Sprintf("%v", rc.ID)
+		}
+		if caseID == "" {
+			caseID = fmt.Sprintf("%s-%03d", datasetID, qid)
+		}
+
+		caseFormat := canonicalFormat
+		if rc.DatasetFormat != "" {
+			caseFormat = NormalizeAgronomyDatasetFormat(rc.DatasetFormat)
+		} else if rc.Format != "" {
+			caseFormat = NormalizeAgronomyDatasetFormat(rc.Format)
+		}
+
+		cropDomain := strings.TrimSpace(rc.CropDomain)
+		if cropDomain == "" {
+			cropDomain = strings.TrimSpace(rc.Crop)
+		}
+		if cropDomain == "" && caseFormat == types.DatasetFormatSugarcaneLit {
+			cropDomain = "sugarcane"
+		}
+
+		unanswerable := false
+		if rc.Unanswerable != nil {
+			unanswerable = *rc.Unanswerable
+		} else if rc.IsUnanswerable != nil {
+			unanswerable = *rc.IsUnanswerable
+		}
+
+		expectedNumbers := rc.ExpectedNumbers
+		if len(expectedNumbers) == 0 {
+			expectedNumbers = rc.Numbers
+		}
+		expectedQuotes := rc.ExpectedQuotes
+		if len(expectedQuotes) == 0 {
+			expectedQuotes = rc.Quotes
+		}
+
+		pairs = append(pairs, &types.QAPair{
+			QID:             qid,
+			Question:        question,
+			PIDs:            pids,
+			Passages:        passages,
+			AID:             rc.AID,
+			Answer:          answer,
+			CaseID:          caseID,
+			DatasetFormat:   caseFormat,
+			CropDomain:      cropDomain,
+			AllowedCrops:    rc.AllowedCrops,
+			ForbiddenCrops:  rc.ForbiddenCrops,
+			Unanswerable:    unanswerable,
+			ExpectedNumbers: expectedNumbers,
+			ExpectedQuotes:  expectedQuotes,
+			PassageCrops:    rc.PassageCrops,
+		})
+	}
+	return pairs, nil
+}
+
+// ImportDataset parses and registers an Agronomy Bench dataset under datasetID.
+func (d *DatasetService) ImportDataset(ctx context.Context, datasetID string, format string, payload []byte) ([]*types.QAPair, error) {
+	datasetID = strings.TrimSpace(datasetID)
+	if datasetID == "" {
+		return nil, errors.New("dataset_id is required")
+	}
+	pairs, err := ParseAgronomyBenchDataset(datasetID, format, payload)
+	if err != nil {
+		return nil, err
+	}
+	d.mu.Lock()
+	if d.imported == nil {
+		d.imported = make(map[string][]*types.QAPair)
+	}
+	d.imported[datasetID] = pairs
+	d.mu.Unlock()
+	logger.Infof(ctx, "Imported Agronomy Bench dataset %s (format=%s) with %d cases", datasetID, NormalizeAgronomyDatasetFormat(format), len(pairs))
+	return pairs, nil
+}
+
+// GetDatasetByID retrieves QA pairs from dataset by ID.
 func (d *DatasetService) GetDatasetByID(ctx context.Context, datasetID string) ([]*types.QAPair, error) {
 	logger.Info(ctx, "Start getting dataset by ID")
 	logger.Infof(ctx, "Getting dataset with ID: %s", datasetID)
+
+	d.mu.RLock()
+	if pairs, ok := d.imported[datasetID]; ok && len(pairs) > 0 {
+		cloned := make([]*types.QAPair, len(pairs))
+		copy(cloned, pairs)
+		d.mu.RUnlock()
+		return cloned, nil
+	}
+	d.mu.RUnlock()
 
 	dataset := DefaultDataset()
 	dataset.PrintStats(ctx)
@@ -163,81 +416,33 @@ func (d *dataset) GetContextForQID(qid int64) ([]string, error) {
 
 // PrintStats prints dataset statistics to the logger
 func (d *dataset) PrintStats(ctx context.Context) {
-	logger.Infof(ctx, "QA System Statistics:")
-	logger.Infof(ctx, "- Total queries: %d", len(d.queries))
-	logger.Infof(ctx, "- Total corpus passages: %d", len(d.corpus))
-	logger.Infof(ctx, "- Total answers: %d", len(d.answers))
-
-	// Calculate average passages per query
-	totalRelations := 0
-	for _, pids := range d.qrels {
-		totalRelations += len(pids)
-	}
-	avgPassages := float64(totalRelations) / float64(len(d.qrels))
-	logger.Infof(ctx, "- Average passages per query: %.2f", avgPassages)
-
-	// Calculate coverage
-	coveredQueries := len(d.qas)
-	coverage := float64(coveredQueries) / float64(len(d.queries)) * 100
-	logger.Infof(ctx, "- Answer coverage: %.2f%% (%d/%d)", coverage, coveredQueries, len(d.queries))
+	logger.Infof(ctx, "QA System Dataset Info:")
+	logger.Infof(ctx, "Questions: %d", len(d.queries))
+	logger.Infof(ctx, "Passages: %d", len(d.corpus))
+	logger.Infof(ctx, "Answers: %d", len(d.answers))
+	logger.Infof(ctx, "Q-P Relations: %d", len(d.qrels))
+	logger.Infof(ctx, "Q-A Relations: %d", len(d.qas))
 }
 
-// PrintRandomQA prints a random question with its related passages and answer
-func (d *dataset) PrintRandomQA() error {
-	// Get a random qid
-	var qid int64
-	for k := range d.qas {
-		qid = k
-		break
-	}
-	if qid == 0 {
-		return errors.New("no questions available")
-	}
-
-	// Get question text
-	question, ok := d.queries[qid]
-	if !ok {
-		return fmt.Errorf("question %d not found", qid)
-	}
-
-	// Get answer info
-	aid, ok := d.qas[qid]
-	if !ok {
-		return fmt.Errorf("answer for question %d not found", qid)
-	}
-	answer, ok := d.answers[aid]
-	if !ok {
-		return fmt.Errorf("answer %d not found", aid)
-	}
-
-	// Print formatted QA
-	fmt.Println("===== Random QA =====")
-	fmt.Printf("QID: %d\n", qid)
-	fmt.Printf("Question: %s\n", question)
-
-	// Print passages if available
-	if pids, exists := d.qrels[qid]; exists && len(pids) > 0 {
-		fmt.Println("\nRelated passages:")
-		for i, pid := range pids {
-			if text, exists := d.corpus[pid]; exists {
-				fmt.Printf("\nPassage %d (PID: %d):\n%s\n", i+1, pid, text)
-			}
-		}
-	} else {
-		fmt.Println("\nNo related passages found")
-	}
-
-	// Print answer
-	fmt.Printf("\nAnswer (AID: %d):\n%s\n", aid, answer)
-
-	return nil
-}
-
-// loadParquet loads data from parquet file into specified type
-func loadParquet[T any](filePath string) ([]T, error) {
-	rows, err := parquet.ReadFile[T](filePath)
+// loadParquet loads data from a parquet file into a slice of type T
+func loadParquet[T any](filename string) ([]T, error) {
+	file, err := os.Open(filename)
 	if err != nil {
 		return nil, err
 	}
-	return rows, nil
+	defer file.Close()
+
+	reader := parquet.NewReader(file)
+	defer reader.Close()
+
+	var records []T
+	for {
+		var record T
+		err := reader.Read(&record)
+		if err != nil {
+			break
+		}
+		records = append(records, record)
+	}
+	return records, nil
 }

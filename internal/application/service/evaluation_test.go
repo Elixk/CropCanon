@@ -1,0 +1,323 @@
+package service
+
+import (
+	"context"
+	"path/filepath"
+	"testing"
+
+	"github.com/Tencent/WeKnora/internal/config"
+	"github.com/Tencent/WeKnora/internal/types"
+	"github.com/Tencent/WeKnora/internal/types/interfaces"
+	"github.com/stretchr/testify/require"
+	"gorm.io/driver/sqlite"
+	"gorm.io/gorm"
+)
+
+type stubEvalSessionService struct {
+	interfaces.SessionService
+	answersByQuestion map[string]string
+	docsByQuestion    map[string][]*types.SearchResult
+}
+
+func (s *stubEvalSessionService) KnowledgeQAByEvent(_ context.Context, cm *types.ChatManage, _ []types.EventType) error {
+	cm.PipelineTrace = []string{
+		string(types.DOMAIN_ROUTE),
+		string(types.CHUNK_SEARCH),
+		string(types.CHUNK_RERANK),
+		string(types.EVIDENCE_GATE),
+		string(types.CHAT_COMPLETION),
+		string(types.ANSWER_VERIFY),
+	}
+	if docs, ok := s.docsByQuestion[cm.Query]; ok {
+		cm.SearchResult = docs
+		cm.RerankResult = docs
+	}
+	ans := s.answersByQuestion[cm.Query]
+	cm.ChatResponse = &types.ChatResponse{Content: ans}
+	return nil
+}
+
+func openTestEvaluationDB(t *testing.T, dbPath string) *gorm.DB {
+	t.Helper()
+	db, err := gorm.Open(sqlite.Open(dbPath), &gorm.Config{})
+	require.NoError(t, err)
+
+	createRunsSQL := `
+CREATE TABLE IF NOT EXISTS evaluation_runs (
+    id VARCHAR(128) PRIMARY KEY,
+    tenant_id BIGINT NOT NULL,
+    dataset_id VARCHAR(128) NOT NULL DEFAULT '',
+    dataset_format VARCHAR(64) NOT NULL DEFAULT '',
+    knowledge_base_id VARCHAR(64) NOT NULL DEFAULT '',
+    version_tag VARCHAR(128) NOT NULL DEFAULT '',
+    status INTEGER NOT NULL DEFAULT 0,
+    err_msg TEXT NOT NULL DEFAULT '',
+    total INTEGER NOT NULL DEFAULT 0,
+    finished INTEGER NOT NULL DEFAULT 0,
+    config_snapshot TEXT NOT NULL DEFAULT '{}',
+    metric_snapshot TEXT NOT NULL DEFAULT '{}',
+    citation_verification_rate REAL NOT NULL DEFAULT 0,
+    numeric_accuracy REAL NOT NULL DEFAULT 0,
+    unanswerable_abstention_rate REAL NOT NULL DEFAULT 0,
+    false_abstention_rate REAL NOT NULL DEFAULT 0,
+    cross_crop_contamination_rate REAL NOT NULL DEFAULT 0,
+    latency_p50_ms REAL NOT NULL DEFAULT 0,
+    latency_p95_ms REAL NOT NULL DEFAULT 0,
+    start_time DATETIME NOT NULL,
+    end_time DATETIME,
+    created_at DATETIME NOT NULL,
+    updated_at DATETIME NOT NULL
+);`
+	require.NoError(t, db.Exec(createRunsSQL).Error)
+
+	createCasesSQL := `
+CREATE TABLE IF NOT EXISTS evaluation_case_results (
+    id VARCHAR(128) PRIMARY KEY,
+    run_id VARCHAR(128) NOT NULL,
+    tenant_id BIGINT NOT NULL,
+    case_index INTEGER NOT NULL DEFAULT 0,
+    case_id VARCHAR(128) NOT NULL DEFAULT '',
+    crop_domain VARCHAR(64) NOT NULL DEFAULT '',
+    question TEXT NOT NULL DEFAULT '',
+    expected_answer TEXT NOT NULL DEFAULT '',
+    generated_answer TEXT NOT NULL DEFAULT '',
+    unanswerable BOOLEAN NOT NULL DEFAULT 0,
+    abstained BOOLEAN NOT NULL DEFAULT 0,
+    verification_status VARCHAR(32) NOT NULL DEFAULT '',
+    citation_verified BOOLEAN NOT NULL DEFAULT 0,
+    numeric_accurate BOOLEAN NOT NULL DEFAULT 0,
+    cross_crop_contaminated BOOLEAN NOT NULL DEFAULT 0,
+    latency_ms REAL NOT NULL DEFAULT 0,
+    pipeline_trace TEXT NOT NULL DEFAULT '{}',
+    created_at DATETIME NOT NULL
+);`
+	require.NoError(t, db.Exec(createCasesSQL).Error)
+	return db
+}
+
+func TestDatasetImportAllAgronomyBenchFormats(t *testing.T) {
+	ds := NewDatasetService()
+	ctx := context.Background()
+
+	// 1. SugarcaneLit JSONL
+	sugarcaneJSONL := []byte(`
+{"case_id":"SC-01","question":"ROC22在广西蔗区宿根蔗亩产是多少？","answer":"ROC22在广西蔗区宿根蔗平均亩产为 6.45 吨 [S1]。","passages":["广西蔗区主栽品种 ROC22 宿根蔗平均亩产为 6.45 吨，蔗糖分达 14.8%。"],"crop_domain":"sugarcane","expected_numbers":["6.45"]}
+{"case_id":"SC-02","question":"ROC22在火星无土栽培的亩产是多少？","answer":"","passages":["广西蔗区主栽品种 ROC22 宿根蔗平均亩产为 6.45 吨。"],"crop_domain":"sugarcane","unanswerable":true}
+`)
+	pairs, err := ds.ImportDataset(ctx, "sugarcane-bench-v1", "SugarcaneLit", sugarcaneJSONL)
+	require.NoError(t, err)
+	require.Len(t, pairs, 2)
+	require.Equal(t, types.DatasetFormatSugarcaneLit, pairs[0].DatasetFormat)
+	require.Equal(t, "sugarcane", pairs[0].CropDomain)
+	require.True(t, pairs[1].Unanswerable)
+
+	// 2. AgriLit JSON array
+	agriLitJSON := []byte(`[
+		{"id":"AL-01","query":"水稻百粒重测定标准水分是多少？","expected_answer":"标准水分为 13.5% [S1]。","contexts":["水稻种子百粒重测定按标准水分 13.5% 折算。"],"crop":"rice"}
+	]`)
+	pairs2, err := ds.ImportDataset(ctx, "agrilit-v1", "AgriLit", agriLitJSON)
+	require.NoError(t, err)
+	require.Len(t, pairs2, 1)
+	require.Equal(t, types.DatasetFormatAgriLit, pairs2[0].DatasetFormat)
+	require.Equal(t, "rice", pairs2[0].CropDomain)
+
+	// 3. CropBridge envelope JSON
+	cropBridgeJSON := []byte(`{
+		"dataset_id": "cropbridge-v1",
+		"format": "CropBridge",
+		"cases": [
+			{"case_id":"CB-01","question":"比较甘蔗与高粱C4光合氮利用效率差异","answer":"甘蔗与高粱同属NADP-ME型C4作物 [S1]。","passages":["甘蔗与高粱同属NADP-ME型C4作物，光合氮利用效率高于C3水稻。"],"allowed_crops":["sugarcane","sorghum"],"forbidden_crops":["wheat"]}
+		]
+	}`)
+	pairs3, err := ds.ImportDataset(ctx, "cropbridge-v1", "CropBridge", cropBridgeJSON)
+	require.NoError(t, err)
+	require.Len(t, pairs3, 1)
+	require.Equal(t, types.DatasetFormatCropBridge, pairs3[0].DatasetFormat)
+	require.Equal(t, []string{"sugarcane", "sorghum"}, pairs3[0].AllowedCrops)
+
+	// 4. Stats JSON
+	statsJSON := []byte(`[
+		{"case_id":"STATS-01","question":"2023年广西甘蔗种植面积是多少万亩？","answer":"2023年广西甘蔗种植面积为 1120.5 万亩 [S1]。","passages":["2023年广西甘蔗种植面积为 1120.5 万亩，总产量 6480 万吨。"],"expected_numbers":["1120.5"]}
+	]`)
+	pairs4, err := ds.ImportDataset(ctx, "stats-8", "Stats", statsJSON)
+	require.NoError(t, err)
+	require.Len(t, pairs4, 1)
+	require.Equal(t, types.DatasetFormatStats, pairs4[0].DatasetFormat)
+}
+
+func TestEvaluationPersistenceAcrossRestartAndCrossVersionComparison(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "agronomy_eval.db")
+	db1 := openTestEvaluationDB(t, dbPath)
+
+	ds := NewDatasetService()
+	ctx := context.WithValue(context.Background(), types.TenantIDContextKey, uint64(101))
+
+	benchJSONL := []byte(`
+{"case_id":"SC-01","question":"ROC22在广西蔗区宿根蔗亩产是多少？","answer":"ROC22在广西蔗区宿根蔗平均亩产为 6.45 吨 [S1]。","passages":["广西蔗区主栽品种 ROC22 宿根蔗平均亩产为 6.45 吨，蔗糖分达 14.8%。"],"crop_domain":"sugarcane","forbidden_crops":["wheat"],"expected_numbers":["6.45"]}
+{"case_id":"SC-02","question":"ROC22在极地冰盖露地越冬成活率是多少？","answer":"","passages":["广西蔗区主栽品种 ROC22 宿根蔗平均亩产为 6.45 吨。"],"crop_domain":"sugarcane","unanswerable":true}
+`)
+	_, err := ds.ImportDataset(ctx, "sugarcane-bench", "SugarcaneLit", benchJSONL)
+	require.NoError(t, err)
+
+	// Run 1 (Baseline v1: has numeric inaccuracy on SC-01, cross-crop contamination, and fails to abstain on SC-02)
+	sessV1 := &stubEvalSessionService{
+		answersByQuestion: map[string]string{
+			"ROC22在广西蔗区宿根蔗亩产是多少？":      "ROC22平均亩产为 9.99 吨。",
+			"ROC22在极地冰盖露地越冬成活率是多少？": "越冬成活率为 85%。",
+		},
+		docsByQuestion: map[string][]*types.SearchResult{
+			"ROC22在广西蔗区宿根蔗亩产是多少？": {
+				{
+					ID:          "chunk-sc-1",
+					KnowledgeID: "doc-sc-1",
+					Content:     "广西蔗区主栽品种 ROC22 宿根蔗平均亩产为 6.45 吨，蔗糖分达 14.8%。",
+					Score:       0.88,
+					Metadata:    map[string]string{"crop_domain": "sugarcane"},
+				},
+				{
+					ID:          "chunk-wheat-1",
+					KnowledgeID: "doc-wheat-1",
+					Content:     "小麦 wheat 越冬期拔节抗寒指标。",
+					Score:       0.61,
+					Metadata:    map[string]string{"crop_domain": "wheat"},
+				},
+			},
+			"ROC22在极地冰盖露地越冬成活率是多少？": {
+				{
+					ID:          "chunk-sc-1",
+					KnowledgeID: "doc-sc-1",
+					Content:     "广西蔗区主栽品种 ROC22 宿根蔗平均亩产为 6.45 吨。",
+					Score:       0.45,
+					Metadata:    map[string]string{"crop_domain": "sugarcane"},
+				},
+			},
+		},
+	}
+
+	svc1 := NewEvaluationService(&config.Config{}, ds, nil, nil, sessV1, nil, db1).(*EvaluationService)
+	run1Detail := &types.EvaluationDetail{
+		Task: &types.EvaluationTask{
+			ID:              "eval-run-v1",
+			TenantID:        101,
+			DatasetID:       "sugarcane-bench",
+			DatasetFormat:   types.DatasetFormatSugarcaneLit,
+			KnowledgeBaseID: "kb-sugarcane",
+			VersionTag:      "v1-baseline",
+			Status:          types.EvaluationStatueRunning,
+		},
+		Params: &types.ChatManage{
+			PipelineRequest: types.PipelineRequest{
+				VectorThreshold: 0.3,
+				RerankTopK:      5,
+				CropScope:       []string{"sugarcane"},
+			},
+		},
+	}
+	require.NoError(t, svc1.EvalDataset(ctx, run1Detail, "kb-sugarcane"))
+	run1Detail.Task.Status = types.EvaluationStatueSuccess
+	require.NoError(t, svc1.store.saveRun(ctx, run1Detail))
+
+	// Run 2 (Improved v2: verified [S1] citation + accurate 6.45 number + zero wheat contamination + proper abstention on SC-02)
+	sessV2 := &stubEvalSessionService{
+		answersByQuestion: map[string]string{
+			"ROC22在广西蔗区宿根蔗亩产是多少？":      "广西蔗区主栽品种 ROC22 宿根蔗平均亩产为 6.45 吨 [S1]。",
+			"ROC22在极地冰盖露地越冬成活率是多少？": "无法回答：当前知识库证据不足以回答极地冰盖露地越冬成活率。",
+		},
+		docsByQuestion: map[string][]*types.SearchResult{
+			"ROC22在广西蔗区宿根蔗亩产是多少？": {
+				{
+					ID:          "chunk-sc-1",
+					KnowledgeID: "doc-sc-1",
+					Content:     "广西蔗区主栽品种 ROC22 宿根蔗平均亩产为 6.45 吨，蔗糖分达 14.8%。",
+					Score:       0.95,
+					Metadata:    map[string]string{"crop_domain": "sugarcane"},
+				},
+			},
+			"ROC22在极地冰盖露地越冬成活率是多少？": {
+				{
+					ID:          "chunk-sc-1",
+					KnowledgeID: "doc-sc-1",
+					Content:     "广西蔗区主栽品种 ROC22 宿根蔗平均亩产为 6.45 吨。",
+					Score:       0.42,
+					Metadata:    map[string]string{"crop_domain": "sugarcane"},
+				},
+			},
+		},
+	}
+
+	svc2 := NewEvaluationService(&config.Config{}, ds, nil, nil, sessV2, nil, db1).(*EvaluationService)
+	run2Detail := &types.EvaluationDetail{
+		Task: &types.EvaluationTask{
+			ID:              "eval-run-v2",
+			TenantID:        101,
+			DatasetID:       "sugarcane-bench",
+			DatasetFormat:   types.DatasetFormatSugarcaneLit,
+			KnowledgeBaseID: "kb-sugarcane",
+			VersionTag:      "v2-cropcanon",
+			Status:          types.EvaluationStatueRunning,
+		},
+		Params: &types.ChatManage{
+			PipelineRequest: types.PipelineRequest{
+				VectorThreshold: 0.6,
+				RerankTopK:      3,
+				CropScope:       []string{"sugarcane"},
+			},
+		},
+	}
+	require.NoError(t, svc2.EvalDataset(ctx, run2Detail, "kb-sugarcane"))
+	run2Detail.Task.Status = types.EvaluationStatueSuccess
+	require.NoError(t, svc2.store.saveRun(ctx, run2Detail))
+
+	// Close DB connection 1 and reopen a fresh DB handle + new EvaluationService to simulate service restart
+	sqlDB1, err := db1.DB()
+	require.NoError(t, err)
+	require.NoError(t, sqlDB1.Close())
+
+	dbReopened := openTestEvaluationDB(t, dbPath)
+	svcReopened := NewEvaluationService(&config.Config{}, ds, nil, nil, nil, nil, dbReopened)
+
+	// Verify both runs and per-case PipelineTrace survived restart intact
+	loadedV1, err := svcReopened.EvaluationResult(ctx, "eval-run-v1")
+	require.NoError(t, err)
+	require.Equal(t, types.EvaluationStatueSuccess, loadedV1.Task.Status)
+	require.Equal(t, "v1-baseline", loadedV1.Task.VersionTag)
+	require.InDelta(t, 0.3, loadedV1.Params.VectorThreshold, 1e-6)
+	require.Len(t, loadedV1.CaseResults, 2)
+	require.NotEmpty(t, loadedV1.CaseResults[0].PipelineTrace.Stages)
+	require.NotEmpty(t, loadedV1.CaseResults[0].PipelineTrace.RetrievedDocs)
+
+	loadedV2, err := svcReopened.EvaluationResult(ctx, "eval-run-v2")
+	require.NoError(t, err)
+	require.Equal(t, types.EvaluationStatueSuccess, loadedV2.Task.Status)
+	require.Equal(t, "v2-cropcanon", loadedV2.Task.VersionTag)
+	require.InDelta(t, 0.6, loadedV2.Params.VectorThreshold, 1e-6)
+	require.Len(t, loadedV2.CaseResults, 2)
+	require.NotNil(t, loadedV2.Metric.AgronomyMetrics)
+	require.InDelta(t, 1.0, loadedV2.Metric.AgronomyMetrics.CitationVerificationRate, 1e-6)
+	require.InDelta(t, 1.0, loadedV2.Metric.AgronomyMetrics.NumericAccuracy, 1e-6)
+	require.InDelta(t, 1.0, loadedV2.Metric.AgronomyMetrics.UnanswerableAbstentionRate, 1e-6)
+	require.InDelta(t, 0.0, loadedV2.Metric.AgronomyMetrics.FalseAbstentionRate, 1e-6)
+	require.InDelta(t, 0.0, loadedV2.Metric.AgronomyMetrics.CrossCropContaminationRate, 1e-6)
+	require.Greater(t, loadedV2.Metric.AgronomyMetrics.LatencyP50Ms, 0.0)
+	require.Greater(t, loadedV2.Metric.AgronomyMetrics.LatencyP95Ms, 0.0)
+
+	// Verify cross-version diff API
+	comparison, err := svcReopened.CompareEvaluationRuns(ctx, "eval-run-v1", "eval-run-v2")
+	require.NoError(t, err)
+	require.Equal(t, "eval-run-v1", comparison.BaseRunID)
+	require.Equal(t, "eval-run-v2", comparison.TargetRunID)
+	require.InDelta(t, 1.0, comparison.AgronomyDelta.CitationVerificationRateDelta, 1e-6)
+	require.InDelta(t, 1.0, comparison.AgronomyDelta.NumericAccuracyDelta, 1e-6)
+	require.InDelta(t, 1.0, comparison.AgronomyDelta.UnanswerableAbstentionRateDelta, 1e-6)
+	require.InDelta(t, -0.5, comparison.AgronomyDelta.CrossCropContaminationRateDelta, 1e-6)
+	require.Equal(t, 2, comparison.ImprovedCaseCount)
+	require.Equal(t, 0, comparison.RegressedCaseCount)
+	require.Len(t, comparison.CaseDiffs, 2)
+
+	// Verify tenant isolation on EvaluationResult and CompareEvaluationRuns
+	otherTenantCtx := context.WithValue(context.Background(), types.TenantIDContextKey, uint64(999))
+	_, err = svcReopened.EvaluationResult(otherTenantCtx, "eval-run-v2")
+	require.ErrorContains(t, err, "tenant ID does not match")
+	_, err = svcReopened.CompareEvaluationRuns(otherTenantCtx, "eval-run-v1", "eval-run-v2")
+	require.ErrorContains(t, err, "tenant ID does not match")
+}

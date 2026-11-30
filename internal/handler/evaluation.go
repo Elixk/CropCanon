@@ -1,8 +1,12 @@
 package handler
 
 import (
+	"context"
+	"encoding/json"
 	"net/http"
+	"strings"
 
+	"github.com/Tencent/WeKnora/internal/cropcanon/bookdistill"
 	"github.com/Tencent/WeKnora/internal/errors"
 	"github.com/Tencent/WeKnora/internal/logger"
 	"github.com/Tencent/WeKnora/internal/types"
@@ -14,11 +18,28 @@ import (
 // EvaluationHandler handles evaluation related HTTP requests
 type EvaluationHandler struct {
 	evaluationService interfaces.EvaluationService // Service for evaluation operations
+	bookDistiller     *bookdistill.Distiller       // Rolling-memory monograph distiller
 }
 
 // NewEvaluationHandler creates a new EvaluationHandler instance
 func NewEvaluationHandler(evaluationService interfaces.EvaluationService) *EvaluationHandler {
-	return &EvaluationHandler{evaluationService: evaluationService}
+	return &EvaluationHandler{
+		evaluationService: evaluationService,
+		bookDistiller:     bookdistill.NewDistiller(nil, ""),
+	}
+}
+
+func evaluationContextWithTenant(c *gin.Context) (context.Context, uint64, bool) {
+	ctx := c.Request.Context()
+	if tid, ok := ctx.Value(types.TenantIDContextKey).(uint64); ok && tid > 0 {
+		return ctx, tid, true
+	}
+	if val, exists := c.Get(string(types.TenantIDContextKey)); exists {
+		if tid, ok := val.(uint64); ok && tid > 0 {
+			return context.WithValue(ctx, types.TenantIDContextKey, tid), tid, true
+		}
+	}
+	return ctx, 0, false
 }
 
 // EvaluationRequest contains parameters for evaluation request
@@ -42,21 +63,17 @@ type EvaluationRequest struct {
 // @Security     ApiKeyAuth
 // @Router       /evaluation/ [post]
 func (e *EvaluationHandler) Evaluation(c *gin.Context) {
-	ctx := c.Request.Context()
-
-	logger.Info(ctx, "Start processing evaluation request")
+	ctx, tenantID, ok := evaluationContextWithTenant(c)
+	if !ok {
+		logger.Error(ctx, "Failed to get tenant ID")
+		c.Error(errors.NewUnauthorizedError("Unauthorized"))
+		return
+	}
 
 	var request EvaluationRequest
 	if err := c.ShouldBind(&request); err != nil {
 		logger.Error(ctx, "Failed to parse request parameters", err)
 		c.Error(errors.NewBadRequestError("Invalid request parameters").WithDetails(err.Error()))
-		return
-	}
-
-	tenantID, exists := c.Get(string(types.TenantIDContextKey))
-	if !exists {
-		logger.Error(ctx, "Failed to get tenant ID")
-		c.Error(errors.NewUnauthorizedError("Unauthorized"))
 		return
 	}
 
@@ -80,7 +97,6 @@ func (e *EvaluationHandler) Evaluation(c *gin.Context) {
 		return
 	}
 
-	logger.Infof(ctx, "Evaluation task created successfully")
 	c.JSON(http.StatusOK, gin.H{
 		"success": true,
 		"data":    task,
@@ -105,9 +121,11 @@ type GetEvaluationRequest struct {
 // @Security     ApiKeyAuth
 // @Router       /evaluation/ [get]
 func (e *EvaluationHandler) GetEvaluationResult(c *gin.Context) {
-	ctx := c.Request.Context()
-
-	logger.Info(ctx, "Start retrieving evaluation result")
+	ctx, _, ok := evaluationContextWithTenant(c)
+	if !ok {
+		c.Error(errors.NewUnauthorizedError("Unauthorized"))
+		return
+	}
 
 	var request GetEvaluationRequest
 	if err := c.ShouldBind(&request); err != nil {
@@ -123,9 +141,194 @@ func (e *EvaluationHandler) GetEvaluationResult(c *gin.Context) {
 		return
 	}
 
-	logger.Info(ctx, "Retrieved evaluation result successfully")
 	c.JSON(http.StatusOK, gin.H{
 		"success": true,
 		"data":    result,
 	})
 }
+
+// ListEvaluationRuns returns persisted evaluation tasks for the caller's tenant.
+func (e *EvaluationHandler) ListEvaluationRuns(c *gin.Context) {
+	ctx, _, ok := evaluationContextWithTenant(c)
+	if !ok {
+		c.Error(errors.NewUnauthorizedError("Unauthorized"))
+		return
+	}
+	datasetID := secutils.SanitizeForLog(c.Query("dataset_id"))
+	runs, err := e.evaluationService.ListEvaluationRuns(ctx, datasetID)
+	if err != nil {
+		logger.ErrorWithFields(ctx, err, nil)
+		c.Error(errors.NewInternalServerError(err.Error()))
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{
+		"success": true,
+		"data":    runs,
+	})
+}
+
+// CompareEvaluationRequest contains parameters for cross-version run comparison.
+type CompareEvaluationRequest struct {
+	BaseRunID   string `form:"base_run_id" json:"base_run_id"`
+	TargetRunID string `form:"target_run_id" json:"target_run_id"`
+}
+
+// CompareEvaluationRuns computes exact agronomy & retrieval metric deltas between two runs.
+func (e *EvaluationHandler) CompareEvaluationRuns(c *gin.Context) {
+	ctx, _, ok := evaluationContextWithTenant(c)
+	if !ok {
+		c.Error(errors.NewUnauthorizedError("Unauthorized"))
+		return
+	}
+
+	var req CompareEvaluationRequest
+	req.BaseRunID = strings.TrimSpace(c.Query("base_run_id"))
+	req.TargetRunID = strings.TrimSpace(c.Query("target_run_id"))
+	if (req.BaseRunID == "" || req.TargetRunID == "") && c.Request.ContentLength != 0 {
+		_ = c.ShouldBindJSON(&req)
+	}
+	req.BaseRunID = strings.TrimSpace(req.BaseRunID)
+	req.TargetRunID = strings.TrimSpace(req.TargetRunID)
+	if req.BaseRunID == "" || req.TargetRunID == "" {
+		c.Error(errors.NewBadRequestError("base_run_id and target_run_id are required"))
+		return
+	}
+
+	diff, err := e.evaluationService.CompareEvaluationRuns(
+		ctx,
+		secutils.SanitizeForLog(req.BaseRunID),
+		secutils.SanitizeForLog(req.TargetRunID),
+	)
+	if err != nil {
+		logger.ErrorWithFields(ctx, err, nil)
+		if strings.Contains(err.Error(), "tenant ID does not match") {
+			c.Error(errors.NewForbiddenError("Forbidden"))
+			return
+		}
+		c.Error(errors.NewInternalServerError(err.Error()))
+		return
+	}
+
+	c.JSON(http.StatusOK, gin.H{
+		"success": true,
+		"data":    diff,
+	})
+}
+
+// ImportDatasetRequest represents an Agronomy Bench dataset import payload.
+type ImportDatasetRequest struct {
+	DatasetID string          `json:"dataset_id" binding:"required"`
+	Format    string          `json:"format"`
+	Payload   string          `json:"payload,omitempty"`
+	Cases     json.RawMessage `json:"cases,omitempty"`
+}
+
+// ImportDataset imports SugarcaneLit, AgriLit, CropBridge, or Stats dataset JSON/JSONL cases.
+func (e *EvaluationHandler) ImportDataset(c *gin.Context) {
+	ctx, _, ok := evaluationContextWithTenant(c)
+	if !ok {
+		c.Error(errors.NewUnauthorizedError("Unauthorized"))
+		return
+	}
+
+	var req ImportDatasetRequest
+	if err := c.ShouldBindJSON(&req); err != nil {
+		c.Error(errors.NewBadRequestError("Invalid dataset import payload").WithDetails(err.Error()))
+		return
+	}
+
+	rawBytes := []byte(strings.TrimSpace(req.Payload))
+	if len(rawBytes) == 0 && len(req.Cases) > 0 {
+		rawBytes = req.Cases
+	}
+	if len(rawBytes) == 0 {
+		c.Error(errors.NewBadRequestError("dataset payload or cases array is required"))
+		return
+	}
+
+	pairs, err := e.evaluationService.ImportDataset(
+		ctx,
+		secutils.SanitizeForLog(req.DatasetID),
+		secutils.SanitizeForLog(req.Format),
+		rawBytes,
+	)
+	if err != nil {
+		c.Error(errors.NewBadRequestError("Failed to import dataset").WithDetails(err.Error()))
+		return
+	}
+
+	c.JSON(http.StatusOK, gin.H{
+		"success": true,
+		"data": gin.H{
+			"dataset_id": req.DatasetID,
+			"format":     req.Format,
+			"count":      len(pairs),
+		},
+	})
+}
+
+// RunBookDistill triggers or resumes rolling-memory monograph distillation with SHA-256 checkpoint verification.
+func (e *EvaluationHandler) RunBookDistill(c *gin.Context) {
+	ctx, _, ok := evaluationContextWithTenant(c)
+	if !ok {
+		c.Error(errors.NewUnauthorizedError("Unauthorized"))
+		return
+	}
+
+	var req bookdistill.DistillRequest
+	if err := c.ShouldBindJSON(&req); err != nil {
+		c.Error(errors.NewBadRequestError("Invalid book-distill request").WithDetails(err.Error()))
+		return
+	}
+
+	distiller := e.bookDistiller
+	if distiller == nil {
+		distiller = bookdistill.NewDistiller(nil, "")
+	}
+
+	res, err := distiller.Distill(ctx, req)
+	if err != nil {
+		c.Error(errors.NewBadRequestError("Book distillation stopped or failed").WithDetails(err.Error()))
+		return
+	}
+
+	c.JSON(http.StatusOK, gin.H{
+		"success": true,
+		"data":    res,
+	})
+}
+
+// GetBookDistillStatus retrieves the persisted SHA-256 checkpoint status for a monograph distillation job.
+func (e *EvaluationHandler) GetBookDistillStatus(c *gin.Context) {
+	_, _, ok := evaluationContextWithTenant(c)
+	if !ok {
+		c.Error(errors.NewUnauthorizedError("Unauthorized"))
+		return
+	}
+
+	bookID := strings.TrimSpace(c.Param("book_id"))
+	if bookID == "" {
+		bookID = strings.TrimSpace(c.Query("book_id"))
+	}
+	if bookID == "" {
+		c.Error(errors.NewBadRequestError("book_id is required"))
+		return
+	}
+
+	distiller := e.bookDistiller
+	if distiller == nil {
+		distiller = bookdistill.NewDistiller(nil, "")
+	}
+
+	state, err := distiller.LoadCheckpoint(secutils.SanitizeForLog(bookID), c.Query("checkpoint_dir"))
+	if err != nil {
+		c.Error(errors.NewNotFoundError("Book distillation checkpoint not found"))
+		return
+	}
+
+	c.JSON(http.StatusOK, gin.H{
+		"success": true,
+		"data":    state,
+	})
+}
+
