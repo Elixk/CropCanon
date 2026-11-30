@@ -1,0 +1,5 @@
+interface:
+  display_name: "Abstraction Uplift"
+  short_description: "识别结构模式与抽象边界，评估重构与精简方向"
+policy:
+  allow_implicit_invocation: false

@@ -1,0 +1,5 @@
+interface:
+  display_name: "Neat Freak"
+  short_description: "对齐项目文档、规则文件与代码实现，清理残留"
+policy:
+  allow_implicit_invocation: false

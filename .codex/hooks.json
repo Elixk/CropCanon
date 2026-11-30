@@ -1,0 +1,40 @@
+{
+  "hooks": {
+    "SessionStart": [
+      {
+        "matcher": "startup|resume|clear|compact",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python -X utf8 .codex/hooks/session-start.py",
+            "timeout": 30,
+            "statusMessage": "Loading mini-trellis context",
+            "additionalContextLimit": 2500
+          }
+        ]
+      }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": "Write|Edit|MultiEdit|apply_patch|mcp__fastctx__replace|mcp__fast_context__replace",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node .agents/scripts/coexistence-hook.mjs --platform codex",
+            "timeout": 60,
+            "statusMessage": "Checking workflow artifact ownership"
+          }
+        ]
+      },
+      {
+        "matcher": "Write|Edit",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node -e \"const r=require('node:child_process').spawnSync(process.execPath,JSON.parse(Buffer.from('WyJkOlxcdXNlclxcbGFuZHhcXERlc2t0b3BcXFJBR1xcQ3JvcENhbm9uXFwuYWdlbnRzXFxza2lsbHNcXGNvbWV0XFxzY3JpcHRzXFxjb21ldC1ob29rLXJvdXRlci5tanMiLCItLXBsYXRmb3JtIiwiY29kZXgiLCItLXByb2plY3Qtcm9vdCIsImQ6XFx1c2VyXFxsYW5keFxcRGVza3RvcFxcUkFHXFxDcm9wQ2Fub24iXQ==','base64').toString()),{stdio:'inherit'});process.exit(r.status??1)\""
+          }
+        ]
+      }
+    ]
+  }
+}

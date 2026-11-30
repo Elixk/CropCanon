@@ -1,0 +1,19 @@
+{
+  "version": 1,
+  "hooks": {
+    "sessionStart": [
+      {
+        "command": "python -X utf8 .cursor/hooks/session-start.py",
+        "timeout": 30
+      }
+    ],
+    "preToolUse": [
+      {
+        "command": "node .agents/scripts/coexistence-hook.mjs --platform cursor",
+        "matcher": "Write|Edit|MultiEdit|apply_patch|StrReplace|mcp__fastctx__replace|mcp__fast_context__replace",
+        "timeout": 60,
+        "failClosed": true
+      }
+    ]
+  }
+}

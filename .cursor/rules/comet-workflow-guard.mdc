@@ -1,0 +1,15 @@
+---
+description: threel workflow guard
+globs: *
+alwaysApply: true
+---
+
+# Threel 协同与产物归属规则
+
+入口：`node bin/threel.mjs start [task]`、`threel recall <query>`、`threel status`。
+
+## 产物归属对照
+- 契约规范 -> `.trellis/spec/`；调研探索 -> `.trellis/research/`；交接 -> `.trellis/workspace/`
+- 架构决策 -> `.agents/notes/`；复杂需求 -> Comet Native change
+- 原则：只提供信息不拦截行为；租约用 `threel claim` 登记；验收运行 `threel verify`。
+- 详见 `docs/workflows/THREE_TOOL_WORKFLOW.md`。

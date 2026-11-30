@@ -1,0 +1,6 @@
+---
+description: 三工具共存与产物写入约束
+alwaysApply: true
+---
+
+读取根目录 AGENTS.md 的“三工具共存”及 docs/workflows/THREE_TOOL_WORKFLOW.md；旧 CSTL 记录不再驱动当前任务。

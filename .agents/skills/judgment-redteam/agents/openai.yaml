@@ -1,0 +1,5 @@
+interface:
+  display_name: "Judgment Red-Team"
+  short_description: "系统性攻击重大决策以暴露盲点与漏洞"
+policy:
+  allow_implicit_invocation: false

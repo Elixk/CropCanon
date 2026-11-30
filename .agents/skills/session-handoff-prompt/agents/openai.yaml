@@ -1,0 +1,6 @@
+interface:
+  display_name: "Session Handoff Prompt"
+  short_description: "生成供新会话直接粘贴的紧凑任务续接提示词"
+policy:
+  allow_implicit_invocation: false
+

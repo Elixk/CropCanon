@@ -1,0 +1,5 @@
+interface:
+  display_name: "Intent Refine"
+  short_description: "通过结构化追问将模糊意图精炼为需求规格"
+policy:
+  allow_implicit_invocation: false
