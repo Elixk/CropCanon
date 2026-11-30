@@ -1,0 +1,208 @@
+schema: comet.native.v4
+name: m2-parsing-and-quarantine
+language: zh-CN
+phase: archive
+status: done
+state_version: 1
+brief: brief.md
+spec_changes: []
+workspace:
+  isolation: worktree
+  change_branch: comet/supervisor/cropcanon-platform-v1/m2-parsing-and-quarantine
+  target_branch: main
+  finish: merge
+loop:
+  stage: done
+  goal_cycle: 1
+  iteration: 1
+  attempt: 1
+  retry_epoch: 0
+  failed_iteration_count: 0
+  no_progress_count: 0
+  execution_failure_count: 0
+  previous_unresolved_ids: []
+  next_action: null
+acceptance:
+  - id: A2
+    source: brief.md
+    text: "**M2 解析质检与 `ParseRisk` 零泄漏**：`docreader` 通过坏 PDF/知网 CAJ 前置拦截、DOCX
+      OMML+Symbol PUA+MHT 还原、PDF 5 路页路由（含 PUA 阈值与 VLM 降级）及外置 `GROBID`/`MinerU`
+      路由验证；对标记 `ParseRisk` 的文档，在 `audit_mode=false` 下 ParadeDB
+      BM25（`KeywordsRetrieve`）与 pgvector（`VectorRetrieve`）两条路径召回恒为 `0`，在
+      `audit_mode=true` 下可召回并携带风险标。"
+    result: passed
+    reason:
+      text: Verified preflight.py (PDF magic/EOF/cover/CNKI CAJ/KDH/NH/TEB + quality
+        scan), docx2_parser.py (OMML->LaTeX, Symbol PUA U+F000-F0FF, afchunk.mht
+        fallback), pdf_parser.py (5-way router, VLM half-split, parse_stream
+        exception fallback parse_risk=True), grobid_converter.go/engines.go,
+        read_vision_page.go, postgres/sqlite WHERE-before-LIMIT
+        ExcludeTagIDs/ExcludeKnowledgeIDs isolation on audit_mode=false and
+        flagged recall on audit_mode=true, and complete ParseRisk
+        TagID='parse_risk' propagation across all downstream IndexInfo paths.
+      truncated: false
+builder_handoff:
+  candidate_id: fcac26efe20c664dfd2cefecd6411a39cc887ad3
+  identity_provider: skill-coordinated
+  builder_execution_ref: subagent-m2-parsing-builder-1
+  iteration: 1
+  summary:
+    text: "Independent read-only verification passed for m2-parsing-and-quarantine
+      (A2) at candidateCommit fcac26efe20c664dfd2cefecd6411a39cc887ad3. Request
+      review: M2 scope aligns with brief.md (D6/R1-R3) and spec
+      cropcanon-ingestion-quarantine/spec.md (UI redesign deferred per D4/R4).
+      Verified clean git state, author 安钰 <anyu@noreply.local>, 0 private
+      paths/IPs/secrets/GPL/AGPL/MinerU copied source, MIT attribution on
+      Docling-derived omml_converter.py and symbol_fonts.py, all 3 action 26
+      runtime check logs (exit 0 with matching SHA-256), full ParseRisk TagID
+      propagation across all non-test IndexInfo sites (knowledge_process.go,
+      image_multimodal.go, chunk.go), PDFParser.parse_stream exception fallback
+      metadata, ParadeDB BM25 & pgvector/SQLite WHERE-before-LIMIT exclusion
+      filters, GROBID/MinerU boundaries, and read_vision_page."
+    truncated: false
+  addressed_acceptance_ids:
+    - A2
+  checks:
+    - name:
+        text: M2 Python docreader preflight, DOCX OMML/Symbol/MHT, 5-way PDF router,
+          parse_stream fallback & DOCX table regression
+        truncated: false
+      result: passed
+      note: null
+    - name:
+        text: M2 Go Linux amd64 CGO core packages, GROBID, modelcontext, Postgres/SQLite
+          FTS5+vec quarantine & agent tool policy tests
+        truncated: false
+      result: passed
+      note: null
+    - name:
+        text: M2 Go Linux amd64 CGO service ParseRisk TagID propagation, image vector,
+          URL security, agent tests and cmd/server build
+        truncated: false
+      result: passed
+      note: null
+  checks_truncated: false
+  known_limits: []
+  known_limits_truncated: false
+  review: null
+  submitted_at: 2026-11-30T14:55:19.440Z
+blockers: []
+verification:
+  candidate_id: fcac26efe20c664dfd2cefecd6411a39cc887ad3
+  identity_provider: skill-coordinated
+  verifier_execution_ref: alilas-hydrogen-m2-verifier-2
+  iteration: 1
+  attempt: 1
+  assurance: skill-coordinated
+  verdict: pass
+  checks:
+    - id: m2-python-docreader-pytest
+      name:
+        text: M2 Python docreader preflight, DOCX OMML/Symbol/MHT, 5-way PDF router,
+          parse_stream fallback & DOCX table regression
+        truncated: false
+      argv_display:
+        - text: -m
+          truncated: false
+        - text: pytest
+          truncated: false
+        - text: docreader/tests/test_cropcanon_m2.py
+          truncated: false
+        - text: docreader/tests/test_docx_tables.py
+          truncated: false
+        - text: -v
+          truncated: false
+      argv_truncated: false
+      cwd_ref: .
+      status: passed
+      exit_code: 0
+      duration_ms: 7682
+    - id: m2-go-core-quarantine-and-tools
+      name:
+        text: M2 Go Linux amd64 CGO core packages, GROBID, modelcontext, Postgres/SQLite
+          FTS5+vec quarantine & agent tool policy tests
+        truncated: false
+      argv_display:
+        - text: -NoProfile
+          truncated: false
+        - text: -Command
+          truncated: false
+        - text: git archive --format=tar HEAD | ssh -o BatchMode=yes linux5 'docker run
+            --rm -i -e CGO_ENABLED=1 -e GOPROXY=https://goproxy.cn,direct -v
+            cropcanon_gomod:/go/pkg/mod -v
+            cropcanon_gocache:/root/.cache/go-build
+            cropcanon-golang:1.26-bookworm bash -c "set -euo pipefail; mkdir -p
+            /src && tar -xf - -C /src && cd /src && go test -count=1
+            ./internal/types ./internal/cropcanon/...
+            ./internal/infrastructure/docparser/... ./internal/modelcontext
+            ./internal/application/repository/retriever/... && go test -count=1
+            -v -tags sqlite_fts5 -run TestSQLite
+            ./internal/application/repository/retriever/sqlite && go test
+            -count=1 -v -run
+            \"TestReadVisionPage|TestEveryBuiltInToolDeclaresAModelHandlePolicy|TestAvailableToolDefinitionsDeclareModelHandlePolicies|TestBuiltInToolSchemasAreValidJSON|TestReadDocument\"
+            ./internal/agent/tools"'
+          truncated: false
+      argv_truncated: false
+      cwd_ref: .
+      status: passed
+      exit_code: 0
+      duration_ms: 52056
+    - id: m2-go-service-quarantine-and-build
+      name:
+        text: M2 Go Linux amd64 CGO service ParseRisk TagID propagation, image vector,
+          URL security, agent tests and cmd/server build
+        truncated: false
+      argv_display:
+        - text: -NoProfile
+          truncated: false
+        - text: -Command
+          truncated: false
+        - text: git archive --format=tar HEAD | ssh -o BatchMode=yes linux5 'docker run
+            --rm -i -e CGO_ENABLED=1 -e GOPROXY=https://goproxy.cn,direct -v
+            cropcanon_gomod:/go/pkg/mod -v
+            cropcanon_gocache:/root/.cache/go-build
+            cropcanon-golang:1.26-bookworm bash -c "set -euo pipefail; mkdir -p
+            /src && tar -xf - -C /src && cd /src && go test -count=1 -v -run
+            \"TestParseRiskTagPropagation|TestBuildRetrievalParams|TestBuildSearchResult|TestValidateParser|TestIndexImageVector|TestRegisterTools|TestBuildAgentConfig\"
+            ./internal/application/service && go test -count=1
+            ./internal/application/service/retriever
+            ./internal/application/service/chat_pipeline && go build -o
+            /tmp/cropcanon-server ./cmd/server && rm -f /tmp/cropcanon-server"'
+          truncated: false
+      argv_truncated: false
+      cwd_ref: .
+      status: passed
+      exit_code: 0
+      duration_ms: 59045
+  summary:
+    text: "Independent read-only verification passed for m2-parsing-and-quarantine
+      (A2) at candidateCommit fcac26efe20c664dfd2cefecd6411a39cc887ad3. Request
+      review: M2 scope aligns with brief.md (D6/R1-R3) and spec
+      cropcanon-ingestion-quarantine/spec.md (UI redesign deferred per D4/R4).
+      Verified clean git state, author 安钰 <anyu@noreply.local>, 0 private
+      paths/IPs/secrets/GPL/AGPL/MinerU copied source, MIT attribution on
+      Docling-derived omml_converter.py and symbol_fonts.py, all 3 action 26
+      runtime check logs (exit 0 with matching SHA-256), full ParseRisk TagID
+      propagation across all non-test IndexInfo sites (knowledge_process.go,
+      image_multimodal.go, chunk.go), PDFParser.parse_stream exception fallback
+      metadata, ParadeDB BM25 & pgvector/SQLite WHERE-before-LIMIT exclusion
+      filters, GROBID/MinerU boundaries, and read_vision_page."
+    truncated: false
+  risks: []
+  risks_truncated: false
+  completed_at: 2026-11-30T15:06:34.047Z
+history: []
+history_overflow:
+  dropped_entries: 0
+  first_dropped_at: null
+  last_dropped_at: null
+  outcome_counts:
+    pass: 0
+    fail: 0
+    blocked: 0
+    execution-error: 0
+    recovery: 0
+verification_result: pass
+verification_report: verification.md
+archived: true
+created_at: 2026-11-30T14:55:19.440Z
