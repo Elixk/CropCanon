@@ -21,6 +21,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	neturl "net/url"
 	"os"
 	"strings"
 	"testing"
@@ -36,12 +37,33 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// TestMain whitelists the loopback host: several vendors ship a placeholder
-// default URL (self-hosted runtimes) or a templated one (Azure), which the
-// SSRF guard rejects before any request is built. Those cases are re-pointed
-// at 127.0.0.1 by reachableBaseURL.
+// TestMain whitelists the loopback host and built-in catalog vendor hosts:
+// several vendors ship a placeholder default URL (self-hosted runtimes) or a
+// templated one (Azure), which reachableBaseURL re-points at 127.0.0.1, while
+// offline wire-shape tests also construct clients for catalog hosts without
+// sending network traffic or requiring external DNS reachability.
 func TestMain(m *testing.M) {
-	secutils.SetSSRFWhitelistFromRaw("127.0.0.1")
+	entries := []string{"127.0.0.1"}
+	seen := map[string]bool{"127.0.0.1": true}
+	modelTypes := []types.ModelType{
+		types.ModelTypeKnowledgeQA,
+		types.ModelTypeEmbedding,
+		types.ModelTypeRerank,
+		types.ModelTypeVLLM,
+		types.ModelTypeASR,
+	}
+	for _, v := range modelruntime.List() {
+		for _, mt := range modelTypes {
+			raw := reachableBaseURL(v.GetDefaultURL(mt))
+			if u, err := neturl.Parse(raw); err == nil {
+				if h := strings.ToLower(u.Hostname()); h != "" && !seen[h] {
+					seen[h] = true
+					entries = append(entries, h)
+				}
+			}
+		}
+	}
+	secutils.SetSSRFWhitelistFromRaw(strings.Join(entries, ","))
 	defer secutils.ResetSSRFWhitelistForTest()
 	os.Exit(m.Run())
 }

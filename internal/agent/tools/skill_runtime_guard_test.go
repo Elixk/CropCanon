@@ -53,6 +53,11 @@ func TestSkillPythonPackageRecoveryInstallsWithoutPip(t *testing.T) {
 					t.Skip("uv is required")
 				}
 			}
+			if variant.name == "ensurepip" {
+				if err := exec.Command("python3", "-m", "ensurepip", "--version").Run(); err != nil {
+					t.Skip("python3 ensurepip is required")
+				}
+			}
 			ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 			defer cancel()
 			dir := t.TempDir()
