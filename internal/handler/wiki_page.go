@@ -1311,3 +1311,60 @@ func (h *WikiPageHandler) AutoFix(c *gin.Context) {
 
 	c.JSON(http.StatusOK, gin.H{"fixed": fixed, "message": fmt.Sprintf("Auto-fixed %d issues", fixed)})
 }
+
+// PromoteQA godoc
+// @Summary      Promote verified QA turn to a Wiki topic page
+// @Description  Renumbers inline citations ([S1]/[1] -> sequential [1..K]) by first appearance, attaches source provenance bibliography, and creates or updates a topic Wiki page.
+// @Tags         Wiki
+// @Accept       json
+// @Produce      json
+// @Param        request  body      service.WikiPromoteQARequest   true  "Verified QA promotion payload"
+// @Success      201      {object}  service.WikiPromoteQAResponse
+// @Failure      400      {object}  handler.WikiErrorResponse
+// @Security     Bearer
+// @Router       /wiki/promote-qa [post]
+func (h *WikiPageHandler) PromoteQA(c *gin.Context) {
+	var req service.WikiPromoteQARequest
+	if err := c.ShouldBindJSON(&req); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid request body: " + err.Error()})
+		return
+	}
+
+	if kbIDParam := strings.TrimSpace(secutils.SanitizeForLog(c.Param("kb_id"))); kbIDParam != "" && req.KnowledgeBaseID == "" {
+		req.KnowledgeBaseID = kbIDParam
+	}
+	req.KnowledgeBaseID = strings.TrimSpace(req.KnowledgeBaseID)
+	if req.KnowledgeBaseID == "" {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "knowledge_base_id is required"})
+		return
+	}
+
+	ctx := c.Request.Context()
+	tenantID := c.GetUint64(types.TenantIDContextKey.String())
+
+	if h.kbService != nil {
+		kb, err := h.kbService.GetKnowledgeBaseByID(ctx, req.KnowledgeBaseID)
+		if err != nil || kb == nil {
+			c.JSON(http.StatusNotFound, gin.H{"error": "Knowledge base not found"})
+			return
+		}
+		if !kb.IsWikiEnabled() {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "Wiki feature is not enabled for this knowledge base"})
+			return
+		}
+		if tenantID == 0 {
+			tenantID = kb.TenantID
+		}
+	}
+
+	ctx = types.WithWikiEditSource(ctx, types.WikiEditSourceUser)
+	resp, err := service.PromoteQAToWikiPage(ctx, h.wikiService, tenantID, &req)
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+	if resp.Page != nil {
+		h.recordManualWikiActivity(ctx, resp.Page, "promote_qa")
+	}
+	c.JSON(http.StatusCreated, resp)
+}

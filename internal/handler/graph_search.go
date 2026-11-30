@@ -5,6 +5,8 @@ import (
 	"io"
 	"net/http"
 
+	"github.com/Tencent/WeKnora/internal/cropcanon/graphinsights"
+	"github.com/Tencent/WeKnora/internal/cropcanon/taxonomy"
 	apperrors "github.com/Tencent/WeKnora/internal/errors"
 	"github.com/Tencent/WeKnora/internal/types"
 	"github.com/Tencent/WeKnora/internal/types/interfaces"
@@ -72,4 +74,57 @@ func (h *GraphSearchHandler) Search(c *gin.Context) {
 		return
 	}
 	c.JSON(http.StatusOK, gin.H{"success": true, "data": result})
+}
+
+// AgronomicGraphInsightsRequest is the payload for read-only agronomic ontology
+// Louvain research-gap insights and HippoRAG-2 passage-node PPR evaluation.
+type AgronomicGraphInsightsRequest struct {
+	Nodes      []graphinsights.OntologyNode    `json:"nodes"`
+	Edges      []graphinsights.OntologyEdge    `json:"edges"`
+	Passages   []graphinsights.PassageDocument `json:"passages,omitempty"`
+	Query      string                          `json:"query,omitempty"`
+	TopK       int                             `json:"top_k,omitempty"`
+	Resolution float64                         `json:"resolution,omitempty"`
+}
+
+// AgronomicGraphInsightsResponse bundles the validated ontology snapshot,
+// Louvain community density & research gaps, and HippoRAG-2 PPR results.
+type AgronomicGraphInsightsResponse struct {
+	Snapshot graphinsights.GraphSnapshot         `json:"snapshot"`
+	Louvain  graphinsights.LouvainInsightsReport `json:"louvain"`
+	PPR      *graphinsights.PPRQueryResult       `json:"ppr,omitempty"`
+}
+
+// AnalyzeAgronomicInsights executes read-only agronomic ontology validation,
+// Louvain community density and research-gap synthesis, and HippoRAG-2
+// incremental passage-node Personalized PageRank scoring.
+func (h *GraphSearchHandler) AnalyzeAgronomicInsights(c *gin.Context) {
+	var req AgronomicGraphInsightsRequest
+	if err := c.ShouldBindJSON(&req); err != nil {
+		_ = c.Error(apperrors.NewBadRequestError("Invalid agronomic graph insights request"))
+		return
+	}
+
+	snap := graphinsights.BuildValidatedSnapshot(req.Nodes, req.Edges)
+	louvain := graphinsights.AnalyzeLouvainInsights(snap, req.Resolution)
+
+	resp := AgronomicGraphInsightsResponse{
+		Snapshot: snap,
+		Louvain:  louvain,
+	}
+
+	if len(req.Passages) > 0 || req.Query != "" {
+		idx := graphinsights.NewPassageGraphIndex(taxonomy.DefaultCatalog())
+		for _, pdoc := range req.Passages {
+			_ = idx.AddDocumentIncremental(pdoc)
+		}
+		topK := req.TopK
+		if topK <= 0 {
+			topK = 5
+		}
+		pprRes := idx.QueryPPR(req.Query, topK)
+		resp.PPR = &pprRes
+	}
+
+	c.JSON(http.StatusOK, gin.H{"success": true, "data": resp})
 }

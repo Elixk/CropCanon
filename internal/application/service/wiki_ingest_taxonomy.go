@@ -2,13 +2,17 @@ package service
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"math"
 	"sort"
 	"strings"
+	"sync"
 
 	"github.com/Tencent/WeKnora/internal/agent"
+	"github.com/Tencent/WeKnora/internal/cropcanon/taxonomy"
 	"github.com/Tencent/WeKnora/internal/logger"
 	"github.com/Tencent/WeKnora/internal/models/chat"
 	"github.com/Tencent/WeKnora/internal/types"
@@ -55,6 +59,9 @@ func (s *wikiIngestService) planBatchTaxonomy(
 			pool = paths
 		}
 	}
+	if len(pool) == 0 {
+		pool = AgronomicWikiTaxonomySkeleton(lang)
+	}
 
 	// Preprocess the pool down to the folders relevant to THIS batch, so the
 	// planner reuses established folders without every prompt carrying the whole
@@ -69,32 +76,43 @@ func (s *wikiIngestService) planBatchTaxonomy(
 		}
 		chunk := items[start:end]
 
-		tree := formatExistingTaxonomyForPrompt(existing)
-		if strings.TrimSpace(tree) == "" {
-			tree = wikiTaxonomyEmptyTreeHint
+		if chatModel != nil {
+			tree := formatExistingTaxonomyForPrompt(existing)
+			if strings.TrimSpace(tree) == "" {
+				tree = wikiTaxonomyEmptyTreeHint
+			}
+
+			var itemsBlock strings.Builder
+			for _, it := range chunk {
+				fmt.Fprintf(&itemsBlock, "- slug: %s | title: %s | type: %s | about: %s\n",
+					it.slug, it.title, it.pageType, previewText(it.about, 120))
+			}
+
+			raw, err := s.generateWithTemplate(ctx, chatModel, agent.WikiTaxonomyPlanPrompt, map[string]string{
+				"ExistingTaxonomy": tree,
+				"Items":            itemsBlock.String(),
+				"Language":         lang,
+			})
+			if err != nil {
+				logger.Warnf(ctx, "wiki ingest: taxonomy plan call failed (%d items): %v", len(chunk), err)
+			} else {
+				for slug, path := range parseTaxonomyAssignments(raw) {
+					clean := types.CleanWikiCategoryPath(path)
+					result[slug] = clean
+					if len(clean) > 0 {
+						existing = append(existing, clean) // feed forward so later chunks converge
+					}
+				}
+			}
 		}
 
-		var itemsBlock strings.Builder
+		// Anchor unassigned agronomic items deterministically via Planteome / CropCanon taxonomy skeleton.
 		for _, it := range chunk {
-			fmt.Fprintf(&itemsBlock, "- slug: %s | title: %s | type: %s | about: %s\n",
-				it.slug, it.title, it.pageType, previewText(it.about, 120))
-		}
-
-		raw, err := s.generateWithTemplate(ctx, chatModel, agent.WikiTaxonomyPlanPrompt, map[string]string{
-			"ExistingTaxonomy": tree,
-			"Items":            itemsBlock.String(),
-			"Language":         lang,
-		})
-		if err != nil {
-			logger.Warnf(ctx, "wiki ingest: taxonomy plan call failed (%d items): %v", len(chunk), err)
-			continue
-		}
-
-		for slug, path := range parseTaxonomyAssignments(raw) {
-			clean := types.CleanWikiCategoryPath(path)
-			result[slug] = clean
-			if len(clean) > 0 {
-				existing = append(existing, clean) // feed forward so later chunks converge
+			if len(result[it.slug]) == 0 {
+				if anchored, ok := ClassifyAgronomicWikiTaxonomyPath(it.title, it.about, lang); ok {
+					clean := types.CleanWikiCategoryPath(anchored)
+					result[it.slug] = clean
+				}
 			}
 		}
 	}
@@ -325,4 +343,367 @@ func parseTaxonomyAssignments(raw string) map[string][]string {
 		out[slug] = a.Path
 	}
 	return out
+}
+
+// AgronomicWikiTaxonomySkeleton returns CropCanon's preset 6-domain agronomic
+// directory tree skeleton (crops/cultivars, genetics/QTL, traits/physiology,
+// pests/diseases, agronomy/statistics, and standards/policies).
+func AgronomicWikiTaxonomySkeleton(lang string) [][]string {
+	lowerLang := strings.ToLower(strings.TrimSpace(lang))
+	if strings.HasPrefix(lowerLang, "en") {
+		return [][]string{
+			{"crops-cultivars", "cultivars-germplasm"},
+			{"genetics-qtl", "genes-qtl"},
+			{"traits-physiology", "agronomic-traits"},
+			{"pests-diseases", "pathogens-resistance"},
+			{"agronomy-practices", "cultivation-statistics"},
+			{"standards-policies", "standards-regions"},
+		}
+	}
+	return [][]string{
+		{"作物与种质谱系", "主栽品种与种质"},
+		{"遗传与基因定位", "基因与QTL"},
+		{"性状与生理生化", "农艺与品质性状"},
+		{"病虫草害与抗性", "病原与抗性机理"},
+		{"农艺栽培与统计", "栽培措施与产量统计"},
+		{"政策标准与产区", "技术标准与主产区"},
+	}
+}
+
+// ClassifyAgronomicWikiTaxonomyPath classifies an entity/concept title and
+// description into CropCanon's agronomic directory skeleton, leveraging the
+// Planteome + sugarcane taxonomy catalog first and falling back to domain
+// lexical markers.
+func ClassifyAgronomicWikiTaxonomyPath(title, about, lang string) ([]string, bool) {
+	skeleton := AgronomicWikiTaxonomySkeleton(lang)
+	cat := taxonomy.DefaultCatalog()
+	if cat != nil {
+		for _, text := range []string{title, title + " " + about} {
+			entries, _ := cat.MatchText(text)
+			if len(entries) == 0 {
+				continue
+			}
+			for _, targetCat := range []taxonomy.Category{
+				taxonomy.CategoryGeneQTL,
+				taxonomy.CategoryDisease,
+				taxonomy.CategoryTrait,
+				taxonomy.CategoryCultivar,
+				taxonomy.CategoryCrop,
+			} {
+				for _, e := range entries {
+					if e.Category != targetCat {
+						continue
+					}
+					switch e.Category {
+					case taxonomy.CategoryCrop, taxonomy.CategoryCultivar:
+						return append([]string(nil), skeleton[0]...), true
+					case taxonomy.CategoryGeneQTL:
+						return append([]string(nil), skeleton[1]...), true
+					case taxonomy.CategoryTrait:
+						return append([]string(nil), skeleton[2]...), true
+					case taxonomy.CategoryDisease:
+						return append([]string(nil), skeleton[3]...), true
+					}
+				}
+			}
+		}
+	}
+
+	combined := strings.ToLower(strings.TrimSpace(title + " " + about))
+	switch {
+	case strings.Contains(combined, "qtl") || strings.Contains(combined, "gene") ||
+		strings.Contains(combined, "基因") || strings.Contains(combined, "等位基因") || strings.Contains(combined, "转录因子"):
+		return append([]string(nil), skeleton[1]...), true
+	case strings.Contains(combined, "smut") || strings.Contains(combined, "mosaic") ||
+		strings.Contains(combined, "blight") || strings.Contains(combined, "黑穗病") ||
+		strings.Contains(combined, "宿根矮化") || strings.Contains(combined, "花叶病") || strings.Contains(combined, "病虫"):
+		return append([]string(nil), skeleton[3]...), true
+	case strings.Contains(combined, "sucrose") || strings.Contains(combined, "brix") ||
+		strings.Contains(combined, "trait") || strings.Contains(combined, "蔗糖分") ||
+		strings.Contains(combined, "锤度") || strings.Contains(combined, "性状") || strings.Contains(combined, "抗旱"):
+		return append([]string(nil), skeleton[2]...), true
+	case strings.Contains(combined, "fertiliz") || strings.Contains(combined, "irrigat") ||
+		strings.Contains(combined, "水肥") || strings.Contains(combined, "滴灌") ||
+		strings.Contains(combined, "宿根管理") || strings.Contains(combined, "农艺") || strings.Contains(combined, "栽培"):
+		return append([]string(nil), skeleton[4]...), true
+	case strings.Contains(combined, "gb/t") || strings.Contains(combined, "ny/t") ||
+		strings.Contains(combined, "standard") || strings.Contains(combined, "policy") ||
+		strings.Contains(combined, "标准") || strings.Contains(combined, "规程") || strings.Contains(combined, "政策"):
+		return append([]string(nil), skeleton[5]...), true
+	case strings.Contains(combined, "sugarcane") || strings.Contains(combined, "saccharum") ||
+		strings.Contains(combined, "cultivar") || strings.Contains(combined, "甘蔗") ||
+		strings.Contains(combined, "水稻") || strings.Contains(combined, "品种") || strings.Contains(combined, "新台糖"):
+		return append([]string(nil), skeleton[0]...), true
+	default:
+		return nil, false
+	}
+}
+
+// WikiFoldUnit represents a folded paragraph unit inside a document section
+// (Level 1 gist + Level 2 verbatim sentences).
+type WikiFoldUnit struct {
+	UnitID         string   `json:"unit_id"`
+	Level1Gist     string   `json:"level1_gist"`
+	Level2Verbatim []string `json:"level2_verbatim"`
+}
+
+// WikiFoldSection represents one folded chapter/section in the multi-level
+// chapter folding ladder (Level 0 takeaway + topic + nested units).
+type WikiFoldSection struct {
+	SectionID      string         `json:"section_id"`
+	Heading        string         `json:"heading"`
+	Depth          int            `json:"depth"`
+	SectionSHA256  string         `json:"section_sha256"`
+	Level0Takeaway string         `json:"level0_takeaway"`
+	Topic          string         `json:"topic"`
+	Units          []WikiFoldUnit `json:"units"`
+	CacheHit       bool           `json:"cache_hit"`
+}
+
+// WikiDocumentFoldResult contains the multi-level folded chapter hierarchy and
+// SHA-256 content cache metadata for a document.
+type WikiDocumentFoldResult struct {
+	DocumentID    string            `json:"document_id"`
+	ContentSHA256 string            `json:"content_sha256"`
+	CacheHit      bool              `json:"cache_hit"`
+	Sections      []WikiFoldSection `json:"sections"`
+}
+
+// WikiFoldCache provides thread-safe SHA-256 caching of folded documents and
+// individual chapters so unchanged corpora skip redundant LLM re-compilation.
+type WikiFoldCache struct {
+	mu       sync.RWMutex
+	docs     map[string]*WikiDocumentFoldResult
+	sections map[string]WikiFoldSection
+}
+
+var defaultWikiFoldCache = NewWikiFoldCache()
+
+// NewWikiFoldCache creates a new SHA-256 document/chapter fold cache.
+func NewWikiFoldCache() *WikiFoldCache {
+	return &WikiFoldCache{
+		docs:     make(map[string]*WikiDocumentFoldResult),
+		sections: make(map[string]WikiFoldSection),
+	}
+}
+
+// DefaultWikiFoldCache returns the process-wide SHA-256 fold cache.
+func DefaultWikiFoldCache() *WikiFoldCache {
+	return defaultWikiFoldCache
+}
+
+// ComputeWikiFoldSHA256 computes the canonical SHA-256 hex digest of content.
+func ComputeWikiFoldSHA256(content string) string {
+	normalized := strings.ReplaceAll(strings.TrimSpace(content), "\r\n", "\n")
+	sum := sha256.Sum256([]byte(normalized))
+	return hex.EncodeToString(sum[:])
+}
+
+// FoldDocumentWithCache splits markdown content into multi-level chapters,
+// reuses cached folds whenever the document or section SHA-256 is unchanged,
+// and invokes foldFn only on cache misses.
+func (c *WikiFoldCache) FoldDocumentWithCache(
+	docID string,
+	rawMarkdown string,
+	foldFn func(heading, body string) (takeaway, topic string, err error),
+) (*WikiDocumentFoldResult, error) {
+	docHash := ComputeWikiFoldSHA256(rawMarkdown)
+	docCacheKey := docID + ":" + docHash
+
+	c.mu.RLock()
+	if cached, ok := c.docs[docCacheKey]; ok {
+		cloned := cloneFoldResult(cached)
+		cloned.CacheHit = true
+		for i := range cloned.Sections {
+			cloned.Sections[i].CacheHit = true
+		}
+		c.mu.RUnlock()
+		return cloned, nil
+	}
+	c.mu.RUnlock()
+
+	rawSections := splitMarkdownIntoFoldSections(rawMarkdown)
+	foldedSections := make([]WikiFoldSection, 0, len(rawSections))
+
+	for idx, sec := range rawSections {
+		secHash := ComputeWikiFoldSHA256(sec.heading + "\n" + sec.body)
+		c.mu.RLock()
+		cachedSec, secOK := c.sections[secHash]
+		c.mu.RUnlock()
+
+		if secOK {
+			cachedSec.SectionID = fmt.Sprintf("S%d", idx+1)
+			cachedSec.CacheHit = true
+			foldedSections = append(foldedSections, cachedSec)
+			continue
+		}
+
+		units := buildFoldUnits(sec.body)
+		takeaway := ""
+		topic := sec.heading
+		if foldFn != nil {
+			var err error
+			takeaway, topic, err = foldFn(sec.heading, sec.body)
+			if err != nil {
+				return nil, err
+			}
+		}
+		if strings.TrimSpace(takeaway) == "" {
+			if len(units) > 0 {
+				takeaway = units[0].Level1Gist
+			} else {
+				takeaway = sec.heading
+			}
+		}
+		if strings.TrimSpace(topic) == "" {
+			topic = sec.heading
+		}
+
+		built := WikiFoldSection{
+			SectionID:      fmt.Sprintf("S%d", idx+1),
+			Heading:        sec.heading,
+			Depth:          sec.depth,
+			SectionSHA256:  secHash,
+			Level0Takeaway: strings.TrimSpace(takeaway),
+			Topic:          strings.TrimSpace(topic),
+			Units:          units,
+			CacheHit:       false,
+		}
+		c.mu.Lock()
+		c.sections[secHash] = built
+		c.mu.Unlock()
+
+		foldedSections = append(foldedSections, built)
+	}
+
+	res := &WikiDocumentFoldResult{
+		DocumentID:    docID,
+		ContentSHA256: docHash,
+		CacheHit:      false,
+		Sections:      foldedSections,
+	}
+	c.mu.Lock()
+	c.docs[docCacheKey] = cloneFoldResult(res)
+	c.mu.Unlock()
+	return res, nil
+}
+
+type rawFoldSection struct {
+	heading string
+	depth   int
+	body    string
+}
+
+func splitMarkdownIntoFoldSections(md string) []rawFoldSection {
+	normalized := strings.ReplaceAll(strings.TrimSpace(md), "\r\n", "\n")
+	if normalized == "" {
+		return nil
+	}
+	lines := strings.Split(normalized, "\n")
+	var out []rawFoldSection
+	currHeading := "Overview"
+	currDepth := 1
+	var currLines []string
+
+	flush := func() {
+		body := strings.TrimSpace(strings.Join(currLines, "\n"))
+		if body != "" || len(out) > 0 {
+			out = append(out, rawFoldSection{
+				heading: currHeading,
+				depth:   currDepth,
+				body:    body,
+			})
+		}
+		currLines = nil
+	}
+
+	for _, line := range lines {
+		trimmed := strings.TrimSpace(line)
+		if strings.HasPrefix(trimmed, "#") {
+			hashes := 0
+			for hashes < len(trimmed) && trimmed[hashes] == '#' {
+				hashes++
+			}
+			if hashes >= 1 && hashes <= 4 && hashes < len(trimmed) && trimmed[hashes] == ' ' {
+				if len(currLines) > 0 {
+					flush()
+				}
+				currHeading = strings.TrimSpace(trimmed[hashes+1:])
+				currDepth = hashes
+				continue
+			}
+		}
+		currLines = append(currLines, line)
+	}
+	if len(currLines) > 0 || len(out) == 0 {
+		flush()
+	}
+	return out
+}
+
+func buildFoldUnits(body string) []WikiFoldUnit {
+	if strings.TrimSpace(body) == "" {
+		return nil
+	}
+	paras := strings.Split(body, "\n\n")
+	units := make([]WikiFoldUnit, 0, len(paras))
+	uIdx := 1
+	for _, p := range paras {
+		p = strings.TrimSpace(p)
+		if p == "" {
+			continue
+		}
+		sentences := splitSentencesForFold(p)
+		if len(sentences) == 0 {
+			continue
+		}
+		gist := sentences[0]
+		if len([]rune(gist)) > 120 {
+			r := []rune(gist)
+			gist = string(r[:120]) + "..."
+		}
+		units = append(units, WikiFoldUnit{
+			UnitID:         fmt.Sprintf("U%d", uIdx),
+			Level1Gist:     gist,
+			Level2Verbatim: sentences,
+		})
+		uIdx++
+	}
+	return units
+}
+
+func splitSentencesForFold(para string) []string {
+	var out []string
+	var cur strings.Builder
+	for _, r := range para {
+		cur.WriteRune(r)
+		if r == '。' || r == '！' || r == '？' || r == ';' || r == '；' || r == '\n' {
+			s := strings.TrimSpace(cur.String())
+			if s != "" {
+				out = append(out, s)
+			}
+			cur.Reset()
+		}
+	}
+	if s := strings.TrimSpace(cur.String()); s != "" {
+		out = append(out, s)
+	}
+	return out
+}
+
+func cloneFoldResult(in *WikiDocumentFoldResult) *WikiDocumentFoldResult {
+	if in == nil {
+		return nil
+	}
+	out := *in
+	out.Sections = make([]WikiFoldSection, len(in.Sections))
+	for i, s := range in.Sections {
+		secCopy := s
+		if len(s.Units) > 0 {
+			secCopy.Units = make([]WikiFoldUnit, len(s.Units))
+			copy(secCopy.Units, s.Units)
+		}
+		out.Sections[i] = secCopy
+	}
+	return &out
 }

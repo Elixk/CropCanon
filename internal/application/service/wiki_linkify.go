@@ -1,10 +1,18 @@
 package service
 
 import (
+	"context"
+	"errors"
+	"fmt"
+	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"unicode"
 	"unicode/utf8"
+
+	"github.com/Tencent/WeKnora/internal/types"
+	"github.com/Tencent/WeKnora/internal/types/interfaces"
 )
 
 // linkRef is a single (slug, matchText) candidate for cross-link injection.
@@ -580,3 +588,544 @@ func matchAutolink(s string, i int) (int, bool) {
 	}
 	return i + 1 + close + 1, true
 }
+
+// WikiLinkPatchSpec represents a targeted (term -> target_slug) patch entry
+// for non-destructive wikilink injection.
+type WikiLinkPatchSpec struct {
+	Term       string `json:"term"`
+	TargetSlug string `json:"target_slug"`
+}
+
+// WikiLinkSpanEdit describes an exact byte-offset replacement applied to the
+// original page body without rewriting surrounding prose.
+type WikiLinkSpanEdit struct {
+	StartByte   int    `json:"start_byte"`
+	EndByte     int    `json:"end_byte"`
+	Term        string `json:"term"`
+	TargetSlug  string `json:"target_slug"`
+	Replacement string `json:"replacement"`
+}
+
+// ComputePatchLinkifyEdits plans non-overlapping byte-offset wikilink patches
+// on the original content while protecting fenced code blocks, inline code,
+// LaTeX math spans ($$...$$ and $...$), and existing links.
+func ComputePatchLinkifyEdits(content string, specs []WikiLinkPatchSpec, selfSlug string) []WikiLinkSpanEdit {
+	if content == "" || len(specs) == 0 {
+		return nil
+	}
+
+	sorted := make([]WikiLinkPatchSpec, 0, len(specs))
+	for _, sp := range specs {
+		term := strings.TrimSpace(sp.Term)
+		slug := strings.TrimSpace(sp.TargetSlug)
+		if term == "" || slug == "" || slug == selfSlug {
+			continue
+		}
+		if isSingleHanRune(term) {
+			continue
+		}
+		sorted = append(sorted, WikiLinkPatchSpec{Term: term, TargetSlug: slug})
+	}
+	sort.SliceStable(sorted, func(i, j int) bool {
+		return utf8.RuneCountInString(sorted[i].Term) > utf8.RuneCountInString(sorted[j].Term)
+	})
+
+	forbidden, used := computeForbiddenSpans(content)
+	latexSpans := scanLaTeXMathSpans(content, forbidden)
+	if len(latexSpans) > 0 {
+		forbidden = append(forbidden, latexSpans...)
+		sortSpans(forbidden)
+	}
+
+	var edits []WikiLinkSpanEdit
+	for _, spec := range sorted {
+		if _, alreadyLinked := used[spec.TargetSlug]; alreadyLinked {
+			continue
+		}
+		pos := findFirstSafeMatch(content, spec.Term, forbidden)
+		if pos < 0 {
+			continue
+		}
+		end := pos + len(spec.Term)
+		if content[pos:end] != spec.Term {
+			continue
+		}
+		repl := "[[" + spec.TargetSlug + "|" + spec.Term + "]]"
+		edits = append(edits, WikiLinkSpanEdit{
+			StartByte:   pos,
+			EndByte:     end,
+			Term:        spec.Term,
+			TargetSlug:  spec.TargetSlug,
+			Replacement: repl,
+		})
+		forbidden = append(forbidden, span{start: pos, end: end})
+		sortSpans(forbidden)
+		used[spec.TargetSlug] = struct{}{}
+	}
+
+	sort.Slice(edits, func(i, j int) bool {
+		return edits[i].StartByte < edits[j].StartByte
+	})
+	return edits
+}
+
+// PatchLinkify applies non-destructive byte-span wikilink patches to content,
+// guaranteeing zero byte corruption of all non-link body text.
+func PatchLinkify(content string, specs []WikiLinkPatchSpec, selfSlug string) (string, []WikiLinkSpanEdit) {
+	edits := ComputePatchLinkifyEdits(content, specs, selfSlug)
+	if len(edits) == 0 {
+		return content, nil
+	}
+	var out strings.Builder
+	delta := 0
+	for _, e := range edits {
+		delta += len(e.Replacement) - (e.EndByte - e.StartByte)
+	}
+	out.Grow(len(content) + delta)
+
+	cursor := 0
+	for _, e := range edits {
+		if e.StartByte < cursor || e.EndByte > len(content) {
+			continue
+		}
+		out.WriteString(content[cursor:e.StartByte])
+		out.WriteString(e.Replacement)
+		cursor = e.EndByte
+	}
+	out.WriteString(content[cursor:])
+	return out.String(), edits
+}
+
+// VerifyPatchLinkifyZeroByteCorruption verifies that every non-link byte range
+// outside the planned span edits in patched is byte-for-byte identical to original.
+func VerifyPatchLinkifyZeroByteCorruption(original, patched string, edits []WikiLinkSpanEdit) error {
+	origCursor := 0
+	patchCursor := 0
+	for idx, e := range edits {
+		if e.StartByte < origCursor || e.EndByte > len(original) {
+			return fmt.Errorf("edit %d has invalid byte range [%d, %d)", idx, e.StartByte, e.EndByte)
+		}
+		unchangedLen := e.StartByte - origCursor
+		if patchCursor+unchangedLen > len(patched) {
+			return fmt.Errorf("patched content truncated before edit %d", idx)
+		}
+		if original[origCursor:e.StartByte] != patched[patchCursor:patchCursor+unchangedLen] {
+			return fmt.Errorf("non-link byte corruption detected before edit %d at byte %d", idx, origCursor)
+		}
+		patchCursor += unchangedLen
+		if !strings.HasPrefix(patched[patchCursor:], e.Replacement) {
+			return fmt.Errorf("missing expected replacement %q at edit %d", e.Replacement, idx)
+		}
+		if original[e.StartByte:e.EndByte] != e.Term {
+			return fmt.Errorf("original span [%d,%d) does not match term %q", e.StartByte, e.EndByte, e.Term)
+		}
+		patchCursor += len(e.Replacement)
+		origCursor = e.EndByte
+	}
+	if original[origCursor:] != patched[patchCursor:] {
+		return fmt.Errorf("non-link trailing byte corruption detected at offset %d", origCursor)
+	}
+	return nil
+}
+
+func scanLaTeXMathSpans(s string, existingForbidden []span) []span {
+	var out []span
+	i := 0
+	n := len(s)
+	for i < n {
+		if spanContains(existingForbidden, i, i+1) {
+			i++
+			continue
+		}
+		if s[i] != '$' {
+			i++
+			continue
+		}
+		if i > 0 && s[i-1] == '\\' {
+			i++
+			continue
+		}
+		// Display math $$...$$
+		if i+1 < n && s[i+1] == '$' {
+			closeIdx := strings.Index(s[i+2:], "$$")
+			if closeIdx >= 0 {
+				end := i + 2 + closeIdx + 2
+				out = append(out, span{start: i, end: end})
+				i = end
+				continue
+			}
+		}
+		// Inline math $...$ (single line)
+		j := i + 1
+		found := -1
+		for j < n && s[j] != '\n' {
+			if s[j] == '\\' && j+1 < n {
+				j += 2
+				continue
+			}
+			if s[j] == '$' {
+				found = j
+				break
+			}
+			j++
+		}
+		if found > i+1 {
+			out = append(out, span{start: i, end: found + 1})
+			i = found + 1
+			continue
+		}
+		i++
+	}
+	return out
+}
+
+// WikiPromoteQASource represents one evidence source cited by a verified QA turn.
+type WikiPromoteQASource struct {
+	Label       string `json:"label,omitempty"`
+	Title       string `json:"title"`
+	KnowledgeID string `json:"knowledge_id,omitempty"`
+	ChunkID     string `json:"chunk_id,omitempty"`
+	DOI         string `json:"doi,omitempty"`
+	URL         string `json:"url,omitempty"`
+	Snippet     string `json:"snippet,omitempty"`
+}
+
+// WikiPromoteQARequest is the payload for POST /api/v1/wiki/promote-qa.
+type WikiPromoteQARequest struct {
+	KnowledgeBaseID    string                `json:"knowledge_base_id"`
+	Question           string                `json:"question"`
+	Title              string                `json:"title,omitempty"`
+	Slug               string                `json:"slug,omitempty"`
+	PageType           string                `json:"page_type,omitempty"`
+	Summary            string                `json:"summary,omitempty"`
+	Answer             string                `json:"answer"`
+	Sources            []WikiPromoteQASource `json:"sources"`
+	CategoryPath       []string              `json:"category_path,omitempty"`
+	Verified           bool                  `json:"verified"`
+	Abstained          bool                  `json:"abstained"`
+	VerificationStatus string                `json:"verification_status,omitempty"`
+}
+
+// WikiPromoteQAResponse wraps the promoted WikiPage together with the ordered
+// renumbered citations kept in the bibliography.
+type WikiPromoteQAResponse struct {
+	Page                *types.WikiPage       `json:"page"`
+	RenumberedAnswer    string                `json:"renumbered_answer"`
+	KeptSources         []WikiPromoteQASource `json:"kept_sources"`
+	CitationMapping     map[string]int        `json:"citation_mapping"`
+}
+
+var (
+	qaCitationBracketRe = regexp.MustCompile(`\[((?:S?\d+)(?:\s*[,，;]\s*S?\d+)*)\]`)
+	qaCitationTokenRe   = regexp.MustCompile(`S?(\d+)`)
+	qaCodeMaskRe        = regexp.MustCompile("(?s)```.*?(?:```|$)|`[^`\\n]*`")
+)
+
+// RenumberWikiCitations rewrites inline citations ([S1], [S2, S1], [3], [1, 3])
+// in answer by order of first appearance, preserving code spans and markdown
+// links, and returns the rewritten prose, the kept sources in new [1..K] order,
+// and the oldIndex(1-based)->newIndex(1-based) map.
+func RenumberWikiCitations(answer string, sources []WikiPromoteQASource) (string, []WikiPromoteQASource, map[string]int) {
+	if answer == "" || len(sources) == 0 {
+		return answer, nil, map[string]int{}
+	}
+
+	var protected []span
+	for _, m := range qaCodeMaskRe.FindAllStringIndex(answer, -1) {
+		protected = append(protected, span{start: m[0], end: m[1]})
+	}
+	inCode := func(at int) bool {
+		for _, sp := range protected {
+			if at >= sp.start && at < sp.end {
+				return true
+			}
+		}
+		return false
+	}
+
+	// Build optional label -> 0-based index lookup (e.g. "S1" -> 0, "1" -> 0).
+	labelToIdx := make(map[string]int, len(sources)*2)
+	for i, src := range sources {
+		lbl := strings.ToUpper(strings.TrimSpace(src.Label))
+		lbl = strings.TrimPrefix(lbl, "[")
+		lbl = strings.TrimSuffix(lbl, "]")
+		if lbl != "" {
+			labelToIdx[lbl] = i
+			if strings.HasPrefix(lbl, "S") {
+				labelToIdx[strings.TrimPrefix(lbl, "S")] = i
+			}
+		}
+		numStr := strconv.Itoa(i + 1)
+		if _, exists := labelToIdx[numStr]; !exists {
+			labelToIdx[numStr] = i
+		}
+		if _, exists := labelToIdx["S"+numStr]; !exists {
+			labelToIdx["S"+numStr] = i
+		}
+	}
+
+	var order []int
+	oldToNew := make(map[string]int)
+	var out strings.Builder
+	out.Grow(len(answer))
+	last := 0
+
+	matches := qaCitationBracketRe.FindAllStringSubmatchIndex(answer, -1)
+	for _, m := range matches {
+		wholeStart, wholeEnd := m[0], m[1]
+		innerStart, innerEnd := m[2], m[3]
+		if inCode(wholeStart) {
+			continue
+		}
+		// Skip markdown links [1](http...) or reference definitions [1]:
+		if wholeEnd < len(answer) && (answer[wholeEnd] == '(' || answer[wholeEnd] == ':') {
+			continue
+		}
+
+		inner := answer[innerStart:innerEnd]
+		tokenMatches := qaCitationTokenRe.FindAllStringSubmatch(inner, -1)
+		var newLabels []int
+		for _, tm := range tokenMatches {
+			rawNum := tm[1]
+			n, err := strconv.Atoi(rawNum)
+			if err != nil || n <= 0 {
+				continue
+			}
+			srcIdx, ok := labelToIdx["S"+rawNum]
+			if !ok {
+				srcIdx, ok = labelToIdx[rawNum]
+			}
+			if !ok {
+				if n <= len(sources) {
+					srcIdx = n - 1
+					ok = true
+				}
+			}
+			if !ok || srcIdx < 0 || srcIdx >= len(sources) {
+				continue
+			}
+
+			pos := -1
+			for idx, existing := range order {
+				if existing == srcIdx {
+					pos = idx
+					break
+				}
+			}
+			if pos < 0 {
+				order = append(order, srcIdx)
+				pos = len(order) - 1
+			}
+			newNum := pos + 1
+			oldToNew[fmt.Sprintf("S%d", srcIdx+1)] = newNum
+			oldToNew[strconv.Itoa(srcIdx+1)] = newNum
+
+			dup := false
+			for _, l := range newLabels {
+				if l == newNum {
+					dup = true
+					break
+				}
+			}
+			if !dup {
+				newLabels = append(newLabels, newNum)
+			}
+		}
+
+		if len(newLabels) == 0 {
+			continue
+		}
+		out.WriteString(answer[last:wholeStart])
+		for _, lbl := range newLabels {
+			out.WriteByte('[')
+			out.WriteString(strconv.Itoa(lbl))
+			out.WriteByte(']')
+		}
+		last = wholeEnd
+	}
+	out.WriteString(answer[last:])
+
+	kept := make([]WikiPromoteQASource, 0, len(order))
+	for _, idx := range order {
+		kept = append(kept, sources[idx])
+	}
+	return out.String(), kept, oldToNew
+}
+
+// PromoteQAToWikiPage validates a verified QA turn, renumbers its citations
+// deterministically by order of first use, builds a structured agronomic topic
+// Wiki page with a source bibliography, and persists it into the knowledge base.
+func PromoteQAToWikiPage(
+	ctx context.Context,
+	wikiSvc interfaces.WikiPageService,
+	tenantID uint64,
+	req *WikiPromoteQARequest,
+) (*WikiPromoteQAResponse, error) {
+	if req == nil {
+		return nil, errors.New("request cannot be nil")
+	}
+	if strings.TrimSpace(req.KnowledgeBaseID) == "" {
+		return nil, errors.New("knowledge_base_id is required")
+	}
+	if strings.TrimSpace(req.Answer) == "" {
+		return nil, errors.New("answer is required")
+	}
+	status := strings.ToLower(strings.TrimSpace(req.VerificationStatus))
+	if req.Abstained || status == "abstained" || status == "rejected" || status == "failed" {
+		return nil, errors.New("cannot promote an abstained or failed verification QA response to Wiki")
+	}
+	if !req.Verified && status != "" && status != "passed" && status != "verified" {
+		return nil, fmt.Errorf("cannot promote unverified QA response (verification_status=%q)", req.VerificationStatus)
+	}
+
+	title := strings.TrimSpace(req.Title)
+	if title == "" {
+		title = strings.TrimSpace(req.Question)
+	}
+	if title == "" {
+		return nil, errors.New("title or question is required")
+	}
+
+	pageType := strings.TrimSpace(req.PageType)
+	if pageType == "" {
+		pageType = types.WikiPageTypeConcept
+	}
+	slug := strings.TrimSpace(req.Slug)
+	if slug == "" {
+		slug = derivePromotedWikiSlug(pageType, title)
+	}
+
+	renumbered, keptSources, mapping := RenumberWikiCitations(req.Answer, req.Sources)
+
+	var body strings.Builder
+	if q := strings.TrimSpace(req.Question); q != "" && q != title {
+		body.WriteString("> **Research Question**: ")
+		body.WriteString(q)
+		body.WriteString("\n\n")
+	}
+	body.WriteString(strings.TrimSpace(renumbered))
+
+	var sourceRefs types.StringArray
+	var chunkRefs types.StringArray
+	seenSourceRef := make(map[string]struct{})
+	seenChunkRef := make(map[string]struct{})
+
+	if len(keptSources) > 0 {
+		body.WriteString("\n\n## 参考文献与证据溯源\n")
+		for i, src := range keptSources {
+			num := i + 1
+			srcTitle := strings.TrimSpace(src.Title)
+			if srcTitle == "" {
+				srcTitle = fmt.Sprintf("Evidence Source %d", num)
+			}
+			fmt.Fprintf(&body, "\n%d. **[%d] %s**", num, num, srcTitle)
+			var metaParts []string
+			if kid := strings.TrimSpace(src.KnowledgeID); kid != "" {
+				metaParts = append(metaParts, "knowledge_id="+kid)
+				if _, ok := seenSourceRef[kid]; !ok {
+					seenSourceRef[kid] = struct{}{}
+					sourceRefs = append(sourceRefs, kid)
+				}
+			}
+			if cid := strings.TrimSpace(src.ChunkID); cid != "" {
+				metaParts = append(metaParts, "chunk_id="+cid)
+				if _, ok := seenChunkRef[cid]; !ok {
+					seenChunkRef[cid] = struct{}{}
+					chunkRefs = append(chunkRefs, cid)
+				}
+			}
+			if doi := strings.TrimSpace(src.DOI); doi != "" {
+				metaParts = append(metaParts, "doi:"+doi)
+			}
+			if u := strings.TrimSpace(src.URL); u != "" {
+				metaParts = append(metaParts, u)
+			}
+			if len(metaParts) > 0 {
+				fmt.Fprintf(&body, " (%s)", strings.Join(metaParts, "; "))
+			}
+			if snip := strings.TrimSpace(src.Snippet); snip != "" {
+				fmt.Fprintf(&body, "\n   > %s", snip)
+			}
+		}
+	}
+
+	summary := strings.TrimSpace(req.Summary)
+	if summary == "" {
+		summary = previewText(renumbered, 140)
+	}
+
+	catPath := req.CategoryPath
+	if len(catPath) == 0 {
+		if anchored, ok := ClassifyAgronomicWikiTaxonomyPath(title, summary, "zh-CN"); ok {
+			catPath = anchored
+		}
+	}
+
+	page := &types.WikiPage{
+		KnowledgeBaseID: req.KnowledgeBaseID,
+		TenantID:        tenantID,
+		Slug:            slug,
+		Title:           title,
+		PageType:        pageType,
+		Summary:         summary,
+		Content:         body.String(),
+		SourceRefs:      sourceRefs,
+		ChunkRefs:       chunkRefs,
+		CategoryPath:    types.StringArray(types.CleanWikiCategoryPath(catPath)),
+		Status:          types.WikiPageStatusPublished,
+	}
+
+	var saved *types.WikiPage
+	if wikiSvc != nil {
+		if len(page.CategoryPath) > 0 && page.FolderID == "" {
+			if fid, cleanPath, ferr := wikiSvc.FindOrCreateFolderPath(ctx, req.KnowledgeBaseID, tenantID, page.CategoryPath); ferr == nil && fid != "" {
+				page.FolderID = fid
+				page.CategoryPath = types.StringArray(cleanPath)
+			}
+		}
+		existing, getErr := wikiSvc.GetPageBySlug(ctx, req.KnowledgeBaseID, slug)
+		if getErr == nil && existing != nil {
+			page.ID = existing.ID
+			page.Version = existing.Version
+			saved, getErr = wikiSvc.UpdatePage(ctx, page)
+		} else {
+			saved, getErr = wikiSvc.CreatePage(ctx, page)
+		}
+		if getErr != nil {
+			return nil, getErr
+		}
+	} else {
+		saved = page
+	}
+
+	return &WikiPromoteQAResponse{
+		Page:             saved,
+		RenumberedAnswer: renumbered,
+		KeptSources:      keptSources,
+		CitationMapping:  mapping,
+	}, nil
+}
+
+func derivePromotedWikiSlug(pageType, title string) string {
+	prefix := "concept"
+	if pageType == types.WikiPageTypeEntity {
+		prefix = "entity"
+	}
+	var b strings.Builder
+	lastHyphen := false
+	for _, r := range strings.ToLower(strings.TrimSpace(title)) {
+		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || unicode.Is(unicode.Han, r) {
+			b.WriteRune(r)
+			lastHyphen = false
+		} else if !lastHyphen && b.Len() > 0 {
+			b.WriteByte('-')
+			lastHyphen = true
+		}
+	}
+	slugBody := strings.Trim(b.String(), "-")
+	if slugBody == "" {
+		slugBody = "promoted-qa"
+	}
+	return prefix + "/" + slugBody
+}
+

@@ -12,6 +12,8 @@ import (
 
 	"github.com/Tencent/WeKnora/internal/common"
 	"github.com/Tencent/WeKnora/internal/config"
+	"github.com/Tencent/WeKnora/internal/cropcanon/graphinsights"
+	"github.com/Tencent/WeKnora/internal/cropcanon/taxonomy"
 	"github.com/Tencent/WeKnora/internal/logger"
 	"github.com/Tencent/WeKnora/internal/models/chat"
 	"github.com/Tencent/WeKnora/internal/models/utils"
@@ -70,6 +72,7 @@ type graphBuilder struct {
 	relationshipMap  map[string]*types.Relationship // Relationship mapping
 	chatModel        chat.Chat
 	chunkGraph       map[string]map[string]*ChunkRelation // Document chunk relationship graph
+	pprIndex         *graphinsights.PassageGraphIndex     // HippoRAG-2 passage + synonym + entity PPR index
 	mutex            sync.RWMutex                         // Mutex for concurrent operations
 }
 
@@ -83,6 +86,7 @@ func NewGraphBuilder(config *config.Config, chatModel chat.Chat) types.GraphBuil
 		entityMapByTitle: make(map[string]*types.Entity),
 		relationshipMap:  make(map[string]*types.Relationship),
 		chunkGraph:       make(map[string]map[string]*ChunkRelation),
+		pprIndex:         graphinsights.NewPassageGraphIndex(taxonomy.DefaultCatalog()),
 	}
 }
 
@@ -92,6 +96,28 @@ func (b *graphBuilder) renderGraphExtractionPrompt(ctx context.Context, template
 	return types.RenderPromptPlaceholders(template, types.PlaceholderValues{
 		"language": lang,
 	})
+}
+
+func (b *graphBuilder) entityExtractionSystemPrompt(ctx context.Context) string {
+	var raw string
+	if b.config != nil && b.config.Conversation != nil {
+		raw = strings.TrimSpace(b.config.Conversation.ExtractEntitiesPrompt)
+	}
+	if raw == "" {
+		return graphinsights.AgronomicEntitiesSystemPrompt()
+	}
+	return b.renderGraphExtractionPrompt(ctx, raw) + "\n\n" + graphinsights.AgronomicEntitiesSystemPrompt()
+}
+
+func (b *graphBuilder) relationshipExtractionSystemPrompt(ctx context.Context) string {
+	var raw string
+	if b.config != nil && b.config.Conversation != nil {
+		raw = strings.TrimSpace(b.config.Conversation.ExtractRelationshipsPrompt)
+	}
+	if raw == "" {
+		return graphinsights.AgronomicRelationshipsSystemPrompt()
+	}
+	return b.renderGraphExtractionPrompt(ctx, raw) + "\n\n" + graphinsights.AgronomicRelationshipsSystemPrompt()
 }
 
 // extractEntities extracts entities from text chunks
@@ -110,7 +136,7 @@ func (b *graphBuilder) extractEntities(ctx context.Context, chunk *types.Chunk) 
 	messages := []chat.Message{
 		{
 			Role:    "system",
-			Content: b.renderGraphExtractionPrompt(ctx, b.config.Conversation.ExtractEntitiesPrompt),
+			Content: b.entityExtractionSystemPrompt(ctx),
 		},
 		{
 			Role:    "user",
@@ -161,6 +187,12 @@ func (b *graphBuilder) extractEntities(ctx context.Context, chunk *types.Chunk) 
 			log.WithField("entity", entity).Warn("Invalid entity with empty title or description")
 			continue
 		}
+		nodeType, _, ok := graphinsights.InferNodeTypeFromText(entity.Title, entity.Type, entity.Description, taxonomy.DefaultCatalog())
+		if !ok {
+			log.Warnf("Skipping out-of-ontology entity %q (type=%q)", entity.Title, entity.Type)
+			continue
+		}
+		entity.Type = string(nodeType)
 		if existEntity, exists := b.entityMapByTitle[entity.Title]; !exists {
 			// This is a new entity
 			entity.ID = uuid.New().String()
@@ -221,7 +253,7 @@ func (b *graphBuilder) extractRelationships(ctx context.Context,
 	messages := []chat.Message{
 		{
 			Role:    "system",
-			Content: b.renderGraphExtractionPrompt(ctx, b.config.Conversation.ExtractRelationshipsPrompt),
+			Content: b.relationshipExtractionSystemPrompt(ctx),
 		},
 		{
 			Role:    "user",
@@ -269,7 +301,29 @@ func (b *graphBuilder) extractRelationships(ctx context.Context,
 		if relationship == nil {
 			continue
 		}
-		key := fmt.Sprintf("%s#%s", relationship.Source, relationship.Target)
+		srcEntity := b.entityMapByTitle[relationship.Source]
+		tgtEntity := b.entityMapByTitle[relationship.Target]
+		if srcEntity == nil || tgtEntity == nil {
+			log.Debugf("Skipping relationship %s -> %s: missing source or target entity in ontology",
+				relationship.Source, relationship.Target)
+			continue
+		}
+		edgeType, ok := graphinsights.InferEdgeTypeFromText(
+			relationship.Type,
+			relationship.Description,
+			graphinsights.NodeType(srcEntity.Type),
+			graphinsights.NodeType(tgtEntity.Type),
+		)
+		if !ok {
+			log.Warnf("Skipping out-of-ontology relationship %s -[%s]-> %s",
+				relationship.Source, relationship.Type, relationship.Target)
+			continue
+		}
+		relationship.Type = string(edgeType)
+		if strings.TrimSpace(relationship.Description) == "" {
+			relationship.Description = string(edgeType)
+		}
+		key := fmt.Sprintf("%s#%s#%s", relationship.Source, relationship.Type, relationship.Target)
 		relationChunkIDs := b.findRelationChunkIDs(relationship.Source, relationship.Target, entities)
 		if len(relationChunkIDs) == 0 {
 			log.Debugf("Skipping relationship %s -> %s: no common chunks", relationship.Source, relationship.Target)
@@ -465,6 +519,9 @@ func (b *graphBuilder) BuildGraph(ctx context.Context, chunks []*types.Chunk) er
 	// Build Chunk graph
 	log.Info("Building chunk relationship graph")
 	b.buildChunkGraph(ctx)
+
+	// Synchronize extracted chunks/entities/relations into HippoRAG-2 passage PPR index
+	b.syncChunksToPPRIndex(chunks)
 
 	log.Infof("Graph building completed in %.2f seconds: %d entities, %d relationships",
 		time.Since(startTime).Seconds(), len(b.entityMap), len(b.relationshipMap))
@@ -1037,3 +1094,210 @@ func (b *graphBuilder) generateKnowledgeGraphDiagram(ctx context.Context) string
 	log.Infof("Knowledge graph visualization diagram generated with %d subgraphs", subgraphCount)
 	return sb.String()
 }
+
+func (b *graphBuilder) syncChunksToPPRIndex(chunks []*types.Chunk) {
+	if b.pprIndex == nil {
+		b.pprIndex = graphinsights.NewPassageGraphIndex(taxonomy.DefaultCatalog())
+	}
+	b.mutex.RLock()
+	entities := make([]*types.Entity, 0, len(b.entityMap))
+	for _, e := range b.entityMap {
+		entities = append(entities, e)
+	}
+	rels := make([]*types.Relationship, 0, len(b.relationshipMap))
+	for _, r := range b.relationshipMap {
+		rels = append(rels, r)
+	}
+	b.mutex.RUnlock()
+
+	for _, chunk := range chunks {
+		if chunk == nil || chunk.ID == "" {
+			continue
+		}
+		_ = b.AddPassageIncremental(chunk, entities, rels)
+	}
+}
+
+// AddPassageIncremental adds a single document chunk and its agronomic entities
+// and relationships to the HippoRAG-2 passage PPR index without recomputing
+// global Louvain community summaries.
+func (b *graphBuilder) AddPassageIncremental(
+	chunk *types.Chunk,
+	entities []*types.Entity,
+	relationships []*types.Relationship,
+) error {
+	if chunk == nil || chunk.ID == "" {
+		return fmt.Errorf("chunk cannot be nil or empty")
+	}
+	if b.pprIndex == nil {
+		b.pprIndex = graphinsights.NewPassageGraphIndex(taxonomy.DefaultCatalog())
+	}
+
+	var ontoNodes []graphinsights.OntologyNode
+	for _, ent := range entities {
+		if ent == nil {
+			continue
+		}
+		if len(ent.ChunkIDs) > 0 && !slices.Contains(ent.ChunkIDs, chunk.ID) {
+			continue
+		}
+		nt, ontoID, ok := graphinsights.InferNodeTypeFromText(ent.Title, ent.Type, ent.Description, taxonomy.DefaultCatalog())
+		if !ok {
+			continue
+		}
+		ontoNodes = append(ontoNodes, graphinsights.OntologyNode{
+			ID:          ent.ID,
+			Title:       ent.Title,
+			Type:        nt,
+			Description: ent.Description,
+			ChunkIDs:    []string{chunk.ID},
+			OntologyID:  ontoID,
+		})
+	}
+
+	var ontoEdges []graphinsights.OntologyEdge
+	for _, rel := range relationships {
+		if rel == nil {
+			continue
+		}
+		if len(rel.ChunkIDs) > 0 && !slices.Contains(rel.ChunkIDs, chunk.ID) {
+			continue
+		}
+		ontoEdges = append(ontoEdges, graphinsights.OntologyEdge{
+			ID:          rel.ID,
+			Source:      rel.Source,
+			Target:      rel.Target,
+			Type:        graphinsights.EdgeType(rel.Type),
+			Description: rel.Description,
+			Weight:      rel.Weight,
+			Strength:    rel.Strength,
+			ChunkIDs:    []string{chunk.ID},
+		})
+	}
+
+	return b.pprIndex.AddDocumentIncremental(graphinsights.PassageDocument{
+		PassageID:  chunk.ID,
+		DocumentID: chunk.KnowledgeID,
+		Content:    chunk.Content,
+		Entities:   ontoNodes,
+		Relations:  ontoEdges,
+	})
+}
+
+// AnalyzeAgronomicInsights builds a validated directed agronomic ontology snapshot
+// and runs Louvain community density, cross-community bridge node, and research
+// gap analysis.
+func (b *graphBuilder) AnalyzeAgronomicInsights(resolution float64) graphinsights.LouvainInsightsReport {
+	b.mutex.RLock()
+	rawNodes := make([]graphinsights.OntologyNode, 0, len(b.entityMap))
+	for _, ent := range b.entityMap {
+		if ent == nil {
+			continue
+		}
+		rawNodes = append(rawNodes, graphinsights.OntologyNode{
+			ID:          ent.ID,
+			Title:       ent.Title,
+			Type:        graphinsights.NodeType(ent.Type),
+			Description: ent.Description,
+			ChunkIDs:    ent.ChunkIDs,
+		})
+	}
+	rawEdges := make([]graphinsights.OntologyEdge, 0, len(b.relationshipMap))
+	for _, rel := range b.relationshipMap {
+		if rel == nil {
+			continue
+		}
+		rawEdges = append(rawEdges, graphinsights.OntologyEdge{
+			ID:          rel.ID,
+			Source:      rel.Source,
+			Target:      rel.Target,
+			Type:        graphinsights.EdgeType(rel.Type),
+			Description: rel.Description,
+			Weight:      rel.Weight,
+			Strength:    rel.Strength,
+			ChunkIDs:    rel.ChunkIDs,
+		})
+	}
+	b.mutex.RUnlock()
+
+	snap := graphinsights.BuildValidatedSnapshot(rawNodes, rawEdges)
+	return graphinsights.AnalyzeLouvainInsights(snap, resolution)
+}
+
+// QueryPassagePPR runs HippoRAG-2 passage-node Personalized PageRank over the
+// builder's incremental graph index.
+func (b *graphBuilder) QueryPassagePPR(query string, topK int) graphinsights.PPRQueryResult {
+	if b.pprIndex == nil {
+		return graphinsights.PPRQueryResult{Query: query}
+	}
+	return b.pprIndex.QueryPPR(query, topK)
+}
+
+// SanitizeAgronomicGraphData validates and filters a GraphData payload against
+// CropCanon's 7-node, 6-edge directed agronomic ontology before writing to Neo4j.
+func SanitizeAgronomicGraphData(data *types.GraphData) *types.GraphData {
+	if data == nil {
+		return nil
+	}
+	cat := taxonomy.DefaultCatalog()
+	validNodes := make([]*types.GraphNode, 0, len(data.Node))
+	nodeTypeByName := make(map[string]graphinsights.NodeType, len(data.Node))
+
+	for _, n := range data.Node {
+		if n == nil || strings.TrimSpace(n.Name) == "" {
+			continue
+		}
+		var explicitType string
+		var descParts []string
+		for _, attr := range n.Attributes {
+			trimmed := strings.TrimSpace(attr)
+			if strings.HasPrefix(strings.ToLower(trimmed), "type:") {
+				explicitType = strings.TrimSpace(trimmed[len("type:"):])
+			} else {
+				descParts = append(descParts, trimmed)
+			}
+		}
+		nt, _, ok := graphinsights.InferNodeTypeFromText(n.Name, explicitType, strings.Join(descParts, " "), cat)
+		if !ok {
+			continue
+		}
+		nodeTypeByName[n.Name] = nt
+		hasTypeAttr := false
+		for i, attr := range n.Attributes {
+			if strings.HasPrefix(strings.ToLower(strings.TrimSpace(attr)), "type:") {
+				n.Attributes[i] = "type:" + string(nt)
+				hasTypeAttr = true
+				break
+			}
+		}
+		if !hasTypeAttr {
+			n.Attributes = append([]string{"type:" + string(nt)}, n.Attributes...)
+		}
+		validNodes = append(validNodes, n)
+	}
+
+	validRels := make([]*types.GraphRelation, 0, len(data.Relation))
+	for _, r := range data.Relation {
+		if r == nil || strings.TrimSpace(r.Node1) == "" || strings.TrimSpace(r.Node2) == "" {
+			continue
+		}
+		srcType, okSrc := nodeTypeByName[r.Node1]
+		tgtType, okTgt := nodeTypeByName[r.Node2]
+		if !okSrc || !okTgt {
+			continue
+		}
+		et, ok := graphinsights.InferEdgeTypeFromText(r.Type, r.Type, srcType, tgtType)
+		if !ok {
+			continue
+		}
+		r.Type = string(et)
+		validRels = append(validRels, r)
+	}
+
+	return &types.GraphData{
+		Text:     data.Text,
+		Node:     validNodes,
+		Relation: validRels,
+	}
+}
+
