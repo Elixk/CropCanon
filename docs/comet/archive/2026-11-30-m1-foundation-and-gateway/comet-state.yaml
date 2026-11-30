@@ -1,0 +1,203 @@
+schema: comet.native.v4
+name: m1-foundation-and-gateway
+language: zh-CN
+phase: archive
+status: done
+state_version: 1
+brief: brief.md
+spec_changes: []
+workspace:
+  isolation: worktree
+  change_branch: comet/supervisor/cropcanon-platform-v1/m1-foundation-and-gateway
+  target_branch: main
+  finish: merge
+loop:
+  stage: done
+  goal_cycle: 1
+  iteration: 1
+  attempt: 1
+  retry_epoch: 0
+  failed_iteration_count: 0
+  no_progress_count: 0
+  execution_failure_count: 0
+  previous_unresolved_ids: []
+  next_action: null
+acceptance:
+  - id: A1
+    source: brief.md
+    text: "**M1 底座与网关就绪**：在 Linux amd64 构建/测试环境下，CropCanon 发行模式通过 `GET
+      /api/v1/system/capabilities` 默认关闭商业
+      IM/`embed`/`organizations`/`sandbox`，原生 `opencode-go`（含自定义头与
+      `reasoning_effort`/`reasoning_content`）及 `mac2` 嵌入/重排 Provider 与 3
+      个农学默认智能体通过单元与集成测试，且配置接口零密钥明文回显。"
+    result: passed
+    reason:
+      text: "Verified all A1 requirements directly from source, git diff, Runtime
+        check logs, and independent Linux amd64 container test execution: (1)
+        Capability gate: internal/handler/deployment_capabilities.go:12-254,
+        internal/router/deployment_capabilities.go:9-37,
+        internal/router/router.go:315,
+        internal/router/routes_auth_tenant.go:261, and
+        internal/handler/system.go:364-371 serve GET /api/v1/system/capabilities
+        returning HTTP 200 with edition=cropcanon, disabling organizations,
+        integrations.im, integrations.embed, settings.sandbox and all sandbox
+        sub-flags (not_supported_in_cropcanon, enforced even under live
+        WEKNORA_SANDBOX_DOCKER_ENABLED=true overlay) while preserving agents,
+        integrations.mcpserver, settings.mcp, and exact key sync with
+        frontend/src/config/deploymentCapabilities.ts. (2) Native providers &
+        zero secret echo: internal/models/providers/opencode_go.go:48-164,
+        local_crop_inference.go:31-139, definition.go:212-223,
+        internal/models/api/endpoint.go:144-162, and
+        internal/models/runtime/connection.go:55-80 inject non-empty User-Agent,
+        stable per-session x-opencode-session across turns,
+        reasoning_effort=low, and clean reasoning_content separation without
+        corrupting structured JSON (non-stream & SSE stream), plus real
+        /v1/embeddings and /v1/rerank round-trips; Secret: true fields
+        (gateway_token, auth_token) and api_key are stripped by
+        dto.NewModelResponse (internal/handler/dto/model.go:280-313) and
+        redactedDebugConfig (internal/handler/model.go:339-363) with zero
+        plaintext echo in JSON responses or runtime logs. (3) Agronomy built-in
+        agents & isolated Linux amd64 deployment:
+        internal/types/builtin_agent_config.go:48-261,
+        custom_agent.go:36-41,720-797, and config/builtin_agents.yaml:339-463
+        define and validate 3 role-scoped CropCanon built-in agents
+        (builtin-cropcanon-research-qa, builtin-cropcanon-agristats,
+        builtin-cropcanon-parserisk-audit) with distinct AllowedTools and
+        retrieval thresholds; config/cropcanon.yaml loads cleanly via
+        internal/config/config.go:546-660; deploy/docker-compose.cropcanon.yml
+        passes docker compose config -q and targets linux/amd64 on isolated
+        subnet 172.30.0.0/24 with host ports
+        15051/15432/16379/17474/17687/18070/18071/18080/18081/19000/19001
+        completely disjoint from WeKnora and RAGFlow defaults."
+      truncated: false
+builder_handoff:
+  candidate_id: 7b51c4fa5bbed309ac40ee85f97fc9f990211748
+  identity_provider: skill-coordinated
+  builder_execution_ref: subagent-m1-foundation-builder-1
+  iteration: 1
+  summary:
+    text: "Implemented M1 foundation and model gateway in child worktree: CropCanon
+      capability gate (edition=cropcanon disabling organizations,
+      integrations.im, integrations.embed, settings.sandbox* while preserving
+      agents/MCP and container DI), native opencode_go and local_crop_inference
+      providers with custom User-Agent, stable x-opencode-session,
+      reasoning_effort/reasoning_content handling and secret redaction, 3
+      agronomy built-in agents (research-qa, agristats, parserisk-audit),
+      config/cropcanon.yaml, and isolated Linux amd64
+      deploy/docker-compose.cropcanon.yml. Verified via Linux amd64 CGO Go
+      tests, server build, and docker compose config validation."
+    truncated: false
+  addressed_acceptance_ids:
+    - A1
+  checks:
+    - name:
+        text: M1 Linux amd64 CGO Go tests and server build
+        truncated: false
+      result: passed
+      note: null
+    - name:
+        text: Validate deploy/docker-compose.cropcanon.yml syntax
+        truncated: false
+      result: passed
+      note: null
+  checks_truncated: false
+  known_limits: []
+  known_limits_truncated: false
+  review: null
+  submitted_at: 2026-11-30T12:45:34.034Z
+blockers: []
+verification:
+  candidate_id: 7b51c4fa5bbed309ac40ee85f97fc9f990211748
+  identity_provider: skill-coordinated
+  verifier_execution_ref: subagent-m1-foundation-verifier-1
+  iteration: 1
+  attempt: 1
+  assurance: skill-coordinated
+  verdict: pass
+  checks:
+    - id: m1-linux-amd64-go-test-and-build
+      name:
+        text: M1 Linux amd64 CGO Go tests and server build
+        truncated: false
+      argv_display:
+        - text: -NoProfile
+          truncated: false
+        - text: -Command
+          truncated: false
+        - text: $cmd = 'docker run --rm -i -e CGO_ENABLED=1 -e
+            GOPROXY=https://goproxy.cn,direct -v cropcanon_gomod:/go/pkg/mod -v
+            cropcanon_gocache:/root/.cache/go-build
+            cropcanon-golang:1.26-bookworm bash -c "set -euo pipefail; mkdir -p
+            /src && tar -xf - -C /src && cd /src && go test -count=1
+            ./internal/handler ./internal/handler/dto ./internal/router
+            ./internal/models/providers ./internal/models/api/...
+            ./internal/models/runtime ./internal/models/chat
+            ./internal/models/embedding ./internal/models/rerank
+            ./internal/types ./internal/config && go test -count=1 -run
+            TestEveryRerankVendorResolvesToAKnownProtocol
+            ./internal/models/parity && go test -count=1 -run
+            TestTruncatePromptTokensIsReachableFromTheEditor
+            ./internal/models/parity && go build ./cmd/server"'; git archive
+            --format=tar HEAD | ssh -o BatchMode=yes linux5 $cmd; exit
+            $LASTEXITCODE
+          truncated: false
+      argv_truncated: false
+      cwd_ref: .
+      status: passed
+      exit_code: 0
+      duration_ms: 66864
+    - id: m1-compose-config-validate
+      name:
+        text: Validate deploy/docker-compose.cropcanon.yml syntax
+        truncated: false
+      argv_display:
+        - text: -NoProfile
+          truncated: false
+        - text: -Command
+          truncated: false
+        - text: Get-Content -Raw deploy/docker-compose.cropcanon.yml | ssh -o
+            BatchMode=yes linux5 "docker compose -f - config -q"; exit
+            $LASTEXITCODE
+          truncated: false
+      argv_truncated: false
+      cwd_ref: .
+      status: passed
+      exit_code: 0
+      duration_ms: 2467
+  summary:
+    text: Independent read-only verification PASSED for child
+      m1-foundation-and-gateway (candidateCommit
+      7b51c4fa5bbed309ac40ee85f97fc9f990211748, worktree clean, base
+      e36f12ec4..HEAD touches 24 M1-scoped files without deleting
+      internal/sandbox or internal/im or breaking internal/container DI; zero
+      personal path/username/private IP/SSH alias/hardcoded secret leaks).
+      Request review confirmed alignment with original request and confirmed
+      Shape (D1-D6/R1-R4) and specs/cropcanon-foundation/spec.md with no
+      unauthorized exclusions. Verified Runtime check logs for
+      cropcanon-platform-v1:7 (m1-linux-amd64-go-test-and-build exit 0 across 27
+      Go test packages + cmd/server build; m1-compose-config-validate exit 0)
+      and ran independent read-only Linux amd64 verification confirming
+      TestCatalogInvariants (including opencode_go and local_crop_inference),
+      TestConcurrentResolve, TestRerankScoreScalesMatchTheVendorDocs,
+      TestEveryExtraFieldProseIsLocalized, all M1 verbose tests, and
+      internal/application/service agent/builtin tests pass with zero credential
+      echo in responses or runtime logs.
+    truncated: false
+  risks: []
+  risks_truncated: false
+  completed_at: 2026-11-30T13:02:48.489Z
+history: []
+history_overflow:
+  dropped_entries: 0
+  first_dropped_at: null
+  last_dropped_at: null
+  outcome_counts:
+    pass: 0
+    fail: 0
+    blocked: 0
+    execution-error: 0
+    recovery: 0
+verification_result: pass
+verification_report: verification.md
+archived: true
+created_at: 2026-11-30T12:45:34.034Z
