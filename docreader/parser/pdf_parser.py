@@ -2718,9 +2718,15 @@ class PDFParser(BaseParser):
                 "falling back to full image rendering",
                 self.file_name,
             )
-            return PDFScannedParser(
+            stream = PDFScannedParser(
                 file_name=self.file_name, file_type=self.file_type
             ).parse_stream(content)
+            stream.document.metadata.update({
+                "parse_risk": True,
+                "parse_quality_score": 0.3,
+                "risk_reasons": ["pdf_router_exception_fallback_to_scanned"],
+            })
+            return stream
 
         image_count = len(document.images or {}) + len(scanned_indices)
         if not scanned_indices:

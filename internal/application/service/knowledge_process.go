@@ -1768,11 +1768,13 @@ func (s *knowledgeService) ProcessSummaryGeneration(ctx context.Context, t *asyn
 		// unreliable signal (e.g. "MX5280.pdf" for a scanned legal letter)
 		// and surfacing them in retrieved RAG context can re-introduce the
 		// hallucination vector this branch is meant to close.
+		summaryTagID := quarantine.ResolveChunkTagID(knowledge, "")
 		summaryChunk := &types.Chunk{
 			ID:              uuid.New().String(),
 			TenantID:        knowledge.TenantID,
 			KnowledgeID:     knowledge.ID,
 			KnowledgeBaseID: knowledge.KnowledgeBaseID,
+			TagID:           summaryTagID,
 			Content:         buildSummaryChunkContent(summary, summaryResult.Profile),
 			ChunkIndex:      maxChunkIndex + 1,
 			IsEnabled:       true,
@@ -1822,6 +1824,7 @@ func (s *knowledgeService) ProcessSummaryGeneration(ctx context.Context, t *asyn
 			ChunkID:         summaryChunk.ID,
 			KnowledgeID:     knowledge.ID,
 			KnowledgeBaseID: knowledge.KnowledgeBaseID,
+			TagID:           summaryTagID,
 			IsEnabled:       true,
 		}}
 
@@ -2211,6 +2214,7 @@ func (s *knowledgeService) processQuestionGenerationForKnowledge(ctx context.Con
 		}
 
 		// Create index entries for generated questions
+		qTagID := quarantine.ResolveChunkTagID(knowledge, chunk.TagID)
 		for _, gq := range generatedQuestions {
 			sourceID := types.GeneratedQuestionSourceID(chunk.ID, gq.ID)
 			indexInfoList = append(indexInfoList, &types.IndexInfo{
@@ -2220,6 +2224,7 @@ func (s *knowledgeService) processQuestionGenerationForKnowledge(ctx context.Con
 				ChunkID:         chunk.ID,
 				KnowledgeID:     knowledge.ID,
 				KnowledgeBaseID: knowledge.KnowledgeBaseID,
+				TagID:           qTagID,
 				IsEnabled:       true,
 			})
 		}
@@ -2555,6 +2560,7 @@ func (s *knowledgeService) processQuestionGenerationForChunks(ctx context.Contex
 			logger.Warnf(ctx, "Failed to update chunk %s: %v", chunk.ID, err)
 			continue
 		}
+		qTagID := quarantine.ResolveChunkTagID(knowledge, chunk.TagID)
 		for _, gq := range generatedQuestions {
 			indexInfoList = append(indexInfoList, &types.IndexInfo{
 				Content:         buildKnowledgeIndexContent(knowledge, gq.Question),
@@ -2563,6 +2569,7 @@ func (s *knowledgeService) processQuestionGenerationForChunks(ctx context.Contex
 				ChunkID:         chunk.ID,
 				KnowledgeID:     knowledge.ID,
 				KnowledgeBaseID: knowledge.KnowledgeBaseID,
+				TagID:           qTagID,
 				IsEnabled:       true,
 			})
 		}
@@ -3420,6 +3427,7 @@ func (s *knowledgeService) updateChunkVector(ctx context.Context, kbID string, c
 			}
 			knowledgeCache[chunk.KnowledgeID] = knowledge
 		}
+		tagID := quarantine.ResolveChunkTagID(knowledge, chunk.TagID)
 		indexInfo = append(indexInfo, &types.IndexInfo{
 			Content:         buildKnowledgeIndexContent(knowledge, chunk.EmbeddingContent()),
 			SourceID:        chunk.ID,
@@ -3427,6 +3435,7 @@ func (s *knowledgeService) updateChunkVector(ctx context.Context, kbID string, c
 			ChunkID:         chunk.ID,
 			KnowledgeID:     chunk.KnowledgeID,
 			KnowledgeBaseID: chunk.KnowledgeBaseID,
+			TagID:           tagID,
 			KnowledgeType:   sourceKB.Type,
 			IsEnabled:       chunk.IsEnabled,
 		})
@@ -3441,7 +3450,7 @@ func (s *knowledgeService) updateChunkVector(ctx context.Context, kbID string, c
 						Content: buildKnowledgeIndexContent(knowledge, q.Question), SourceID: types.GeneratedQuestionSourceID(chunk.ID, q.ID),
 						SourceType: types.ChunkSourceType, ChunkID: chunk.ID,
 						KnowledgeID: chunk.KnowledgeID, KnowledgeBaseID: chunk.KnowledgeBaseID,
-						KnowledgeType: sourceKB.Type, IsEnabled: true,
+						TagID: tagID, KnowledgeType: sourceKB.Type, IsEnabled: true,
 					})
 				}
 			}
@@ -3573,6 +3582,8 @@ func (s *knowledgeService) UpdateImageInfo(
 		}
 	}
 
+	imgTagID := quarantine.ResolveChunkTagID(knowledge, chunk.TagID)
+
 	// Create a new caption chunk if it doesn't exist and we have caption data
 	if !hasCaptionChunk && image.Caption != "" {
 		captionChunk := &types.Chunk{
@@ -3580,6 +3591,7 @@ func (s *knowledgeService) UpdateImageInfo(
 			TenantID:        tenantID,
 			KnowledgeID:     chunk.KnowledgeID,
 			KnowledgeBaseID: chunk.KnowledgeBaseID,
+			TagID:           imgTagID,
 			Content:         image.Caption,
 			ChunkType:       types.ChunkTypeImageCaption,
 			ParentChunkID:   chunk.ID,
@@ -3600,6 +3612,7 @@ func (s *knowledgeService) UpdateImageInfo(
 			TenantID:        tenantID,
 			KnowledgeID:     chunk.KnowledgeID,
 			KnowledgeBaseID: chunk.KnowledgeBaseID,
+			TagID:           imgTagID,
 			Content:         image.OCRText,
 			ChunkType:       types.ChunkTypeImageOCR,
 			ParentChunkID:   chunk.ID,
@@ -4636,6 +4649,7 @@ func (s *knowledgeService) enqueueImageMultimodalTasks(
 			KnowledgeID:         knowledge.ID,
 			KnowledgeBaseID:     kb.ID,
 			ChunkID:             chunkID,
+			TagID:               quarantine.ResolveChunkTagID(knowledge, ""),
 			ImageURL:            img.ServingURL,
 			ImagePipelineID:     eff.ImagePipelineID,
 			ImagePipelineParams: eff.ImagePipelineParams,

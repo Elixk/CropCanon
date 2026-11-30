@@ -80,3 +80,23 @@ func TestApplyRetrievalFilterAndAnnotateSearchResult(t *testing.T) {
 	require.Equal(t, "0.4100", sr.Metadata["parse_quality_score"])
 	require.Contains(t, sr.Metadata["risk_reasons"], "page_4:GARBLED:pua_span_garbled")
 }
+
+func TestResolveChunkTagIDPrecedence(t *testing.T) {
+	quarantined := &types.Knowledge{
+		ID:       "doc-risk",
+		Metadata: types.JSON(`{"parse_risk":true,"parse_quality_score":0.3}`),
+	}
+	clean := &types.Knowledge{
+		ID:       "doc-clean",
+		Metadata: types.JSON(`{"parse_risk":false,"parse_quality_score":0.99}`),
+	}
+
+	// Quarantined knowledge always resolves to ParseRiskTagID regardless of empty or other chunk tag.
+	require.Equal(t, ParseRiskTagID, ResolveChunkTagID(quarantined, ""))
+	require.Equal(t, ParseRiskTagID, ResolveChunkTagID(quarantined, "user-tag"))
+
+	// Clean or nil knowledge preserves the chunk's own TagID.
+	require.Equal(t, "user-tag", ResolveChunkTagID(clean, "user-tag"))
+	require.Empty(t, ResolveChunkTagID(clean, ""))
+	require.Equal(t, "user-tag", ResolveChunkTagID(nil, " user-tag "))
+}

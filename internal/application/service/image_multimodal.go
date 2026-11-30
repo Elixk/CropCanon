@@ -13,6 +13,7 @@ import (
 
 	"github.com/Tencent/WeKnora/internal/application/repository"
 	"github.com/Tencent/WeKnora/internal/application/service/retriever"
+	"github.com/Tencent/WeKnora/internal/cropcanon/quarantine"
 	"github.com/Tencent/WeKnora/internal/logger"
 	"github.com/Tencent/WeKnora/internal/models/api"
 	"github.com/Tencent/WeKnora/internal/models/embedding"
@@ -409,6 +410,7 @@ func (s *ImageMultimodalService) processImage(
 
 	// Build child chunks for OCR and caption results
 	imageInfoJSON, _ := json.Marshal([]types.ImageInfo{imageInfo})
+	chunkTagID := s.resolveChunkTagID(ctx, *payload)
 	var newChunks []*types.Chunk
 
 	if imageInfo.OCRText != "" {
@@ -417,6 +419,7 @@ func (s *ImageMultimodalService) processImage(
 			TenantID:        payload.TenantID,
 			KnowledgeID:     payload.KnowledgeID,
 			KnowledgeBaseID: payload.KnowledgeBaseID,
+			TagID:           chunkTagID,
 			Content:         imageInfo.OCRText,
 			ChunkType:       types.ChunkTypeImageOCR,
 			ParentChunkID:   payload.ChunkID,
@@ -437,6 +440,7 @@ func (s *ImageMultimodalService) processImage(
 			TenantID:        payload.TenantID,
 			KnowledgeID:     payload.KnowledgeID,
 			KnowledgeBaseID: payload.KnowledgeBaseID,
+			TagID:           chunkTagID,
 			Content:         imageInfo.Caption,
 			ChunkType:       types.ChunkTypeImageCaption,
 			ParentChunkID:   payload.ChunkID,
@@ -765,8 +769,13 @@ func (s *ImageMultimodalService) indexChunks(
 		return
 	}
 
+	fallbackTagID := s.resolveChunkTagID(ctx, payload)
 	indexInfoList := make([]*types.IndexInfo, 0, len(chunks))
 	for _, chunk := range chunks {
+		tagID := strings.TrimSpace(chunk.TagID)
+		if fallbackTagID == quarantine.ParseRiskTagID || tagID == "" {
+			tagID = fallbackTagID
+		}
 		indexInfoList = append(indexInfoList, &types.IndexInfo{
 			Content:         chunk.Content,
 			SourceID:        chunk.ID,
@@ -774,6 +783,7 @@ func (s *ImageMultimodalService) indexChunks(
 			ChunkID:         chunk.ID,
 			KnowledgeID:     chunk.KnowledgeID,
 			KnowledgeBaseID: chunk.KnowledgeBaseID,
+			TagID:           tagID,
 			// Engines other than Postgres store the zero value verbatim and
 			// filter on is_enabled = true, so leaving this unset made OCR and
 			// caption chunks unsearchable there.
@@ -875,11 +885,17 @@ func (s *ImageMultimodalService) indexImageVector(
 	}
 
 	now := time.Now()
+	fallbackTagID := s.resolveChunkTagID(ctx, payload)
+	chunkTagID := strings.TrimSpace(source.TagID)
+	if fallbackTagID == quarantine.ParseRiskTagID || chunkTagID == "" {
+		chunkTagID = fallbackTagID
+	}
 	chunk := &types.Chunk{
 		ID:              uuid.New().String(),
 		TenantID:        payload.TenantID,
 		KnowledgeID:     payload.KnowledgeID,
 		KnowledgeBaseID: payload.KnowledgeBaseID,
+		TagID:           chunkTagID,
 		Content:         source.Content,
 		ChunkType:       types.ChunkTypeImageVector,
 		ParentChunkID:   payload.ChunkID,
@@ -900,6 +916,7 @@ func (s *ImageMultimodalService) indexImageVector(
 		ChunkID:         chunk.ID,
 		KnowledgeID:     chunk.KnowledgeID,
 		KnowledgeBaseID: chunk.KnowledgeBaseID,
+		TagID:           chunkTagID,
 		IsEnabled:       true,
 	}}, vectors)
 	if err != nil {
@@ -918,6 +935,21 @@ func (s *ImageMultimodalService) indexImageVector(
 	}
 	logger.Infof(ctx, "[ImageMultimodal] Indexed image vector chunk %s for image %s", chunk.ID, payload.ImageURL)
 	return "indexed"
+}
+
+// resolveChunkTagID resolves the quarantine or inherited TagID for multimodal
+// child chunks and index entries. Knowledge-level ParseRisk quarantine always
+// takes precedence (even for tasks enqueued without payload.TagID), falling
+// back to payload.TagID.
+func (s *ImageMultimodalService) resolveChunkTagID(ctx context.Context, payload types.ImageMultimodalPayload) string {
+	if s.knowledgeRepo != nil && payload.KnowledgeID != "" {
+		if knowledge, err := s.knowledgeRepo.GetKnowledgeByID(ctx, payload.TenantID, payload.KnowledgeID); err == nil && knowledge != nil {
+			if resolved := quarantine.ResolveChunkTagID(knowledge, ""); resolved != "" {
+				return resolved
+			}
+		}
+	}
+	return strings.TrimSpace(payload.TagID)
 }
 
 // resolveVLM creates a vlm.VLM instance for the given knowledge base,

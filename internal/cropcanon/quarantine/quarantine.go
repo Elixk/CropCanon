@@ -207,6 +207,23 @@ func ExtractFromKnowledge(knowledge *types.Knowledge) Assessment {
 	return a
 }
 
+// ResolveChunkTagID returns the effective TagID for any chunk or index entry
+// belonging to knowledge. Whenever knowledge is marked ParseRisk=true, the
+// quarantine TagID ("parse_risk") takes precedence so downstream indexing,
+// multimodal child creation, question generation, summary indexing, or chunk
+// re-indexing never clears embeddings.tag_id back to "".
+func ResolveChunkTagID(knowledge *types.Knowledge, chunkTagID string) string {
+	if knowledge != nil {
+		if a := ExtractFromKnowledge(knowledge); a.ParseRisk {
+			if a.QuarantineTagID != "" {
+				return a.QuarantineTagID
+			}
+			return ParseRiskTagID
+		}
+	}
+	return strings.TrimSpace(chunkTagID)
+}
+
 // ApplyRetrievalFilter configures ExcludeTagIDs on params according to auditMode:
 //   - auditMode == false: injects ParseRiskTagID into ExcludeTagIDs (SQL WHERE before LIMIT)
 //   - auditMode == true:  omits ParseRiskTagID so quarantined documents can be recalled

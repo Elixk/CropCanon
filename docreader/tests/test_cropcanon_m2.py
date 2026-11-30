@@ -397,3 +397,27 @@ class TestPdfFiveWayRouterAndVlmHalfSplit:
         assert doc_with_vlm.metadata["parse_risk"] is False
         assert doc_with_vlm.metadata["vlm_recovered_pages"] == [2]
         assert "14.9% in Baise" in doc_with_vlm.content
+
+    def test_parse_stream_unexpected_exception_fallback_marks_parse_risk(self, monkeypatch):
+        pdf_bytes = _make_pdf_bytes(
+            [
+                {"lines": ["Page 1 sugarcane agronomic trial summary."]},
+                {"lines": ["Page 2 sucrose accumulation results."]},
+            ],
+            pad_bytes=55_000,
+        )
+
+        def boom(*_args, **_kwargs):
+            raise RuntimeError("simulated_pdfium_crash")
+
+        parser = PDFParser(
+            file_name="fallback_stream.pdf",
+            file_type="pdf",
+            preflight_strict_cover=True,
+        )
+        monkeypatch.setattr(parser, "_route_locked", boom)
+
+        stream = parser.parse_stream(pdf_bytes)
+        assert stream.document.metadata["parse_risk"] is True
+        assert stream.document.metadata["parse_quality_score"] == pytest.approx(0.3)
+        assert "pdf_router_exception_fallback_to_scanned" in stream.document.metadata["risk_reasons"]

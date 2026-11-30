@@ -508,6 +508,7 @@ type ImageMultimodalPayload struct {
 	KnowledgeID     string `json:"knowledge_id"`
 	KnowledgeBaseID string `json:"knowledge_base_id"`
 	ChunkID         string `json:"chunk_id"`         // parent text chunk
+	TagID           string `json:"tag_id,omitempty"` // quarantine or document tag propagated to multimodal child chunks & indexes
 	ImageURL        string `json:"image_url"`        // provider:// URL (e.g. local://..., minio://...)
 	ImageLocalPath  string `json:"image_local_path"` // deprecated: kept for backward compat with in-flight tasks
 	// ImagePipelineParams carries the tunables of the pipeline this task runs,
