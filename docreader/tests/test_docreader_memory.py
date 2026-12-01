@@ -130,8 +130,16 @@ class DocReaderMemoryTest(unittest.TestCase):
             )
             grpc.channel_ready_future(channel).result(timeout=10)
             stub = rpc.DocReaderStub(channel)
+            # Synthetic 64x64 1-page fixtures test gRPC/PDFium RSS reclamation;
+            # disable CropCanon's suspect-cover size/page guard for these probes.
+            allow_small_cfg = pb.ReadConfig(
+                parser_engine_overrides={"preflight_reject_suspect_cover": "false"}
+            )
             small = pb.ReadRequest(
-                file_content=_scanned_pdf(), file_name="scan.pdf", file_type="pdf"
+                file_content=_scanned_pdf(),
+                file_name="scan.pdf",
+                file_type="pdf",
+                config=allow_small_cfg,
             )
             self.assertEqual(len(list(stub.ReadStream(small, timeout=10))), 2)
 
@@ -159,6 +167,7 @@ class DocReaderMemoryTest(unittest.TestCase):
                 file_content=_scanned_pdf(64 * 1024 * 1024),
                 file_name="scan.pdf",
                 file_type="pdf",
+                config=allow_small_cfg,
             )
             for method in ("ReadStream", "Read", "ReadStream", "invalid PDF"):
                 with self.subTest(method=method):

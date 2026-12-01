@@ -40,6 +40,9 @@ class ReadStreamPDFTest(unittest.TestCase):
     def test_metadata_precedes_lazy_scanned_page_rendering(self):
         config = ReadConfig()
         config.parser_engine_overrides["pdf_force_scanned"] = "true"
+        # Synthetic 64x64 2-page fixture is intentionally <50KB; disable
+        # CropCanon's suspect-cover size guard to test lazy stream rendering.
+        config.parser_engine_overrides["preflight_reject_suspect_cover"] = "false"
         request = ReadRequest(
             file_content=_scanned_pdf(2),
             file_name="scan.pdf",
@@ -86,6 +89,7 @@ class ReadStreamPDFTest(unittest.TestCase):
     def test_cancelling_after_metadata_removes_temporary_pdf(self):
         config = ReadConfig()
         config.parser_engine_overrides["pdf_force_scanned"] = "true"
+        config.parser_engine_overrides["preflight_reject_suspect_cover"] = "false"
         request = ReadRequest(
             file_content=_scanned_pdf(2),
             file_name="scan.pdf",
