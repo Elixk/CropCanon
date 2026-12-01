@@ -9124,6 +9124,7 @@ export default {
     sessionUnread: 'Новый ответ',
     knowledgeBase: 'База знаний',
     agents: 'Агенты',
+    evaluation: 'Оценка и дистилляция',
     automations: 'Автоматизации',
     artifacts: 'Артефакты',
     organizations: 'Общие пространства',

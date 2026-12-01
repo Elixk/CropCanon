@@ -9124,6 +9124,7 @@ export default {
     sessionUnread: '새 답변',
     knowledgeBase: '지식베이스',
     agents: '에이전트',
+    evaluation: '평가 및 증류',
     automations: '자동화',
     artifacts: '산출물',
     organizations: '공유 공간',

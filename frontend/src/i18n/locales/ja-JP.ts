@@ -542,6 +542,7 @@ export default {
     sessionUnread: '新しい回答',
     knowledgeBase: 'ナレッジベース',
     agents: 'エージェント',
+    evaluation: '評価・蒸留',
     automations: 'オートメーション',
     artifacts: '成果物',
     organizations: '共有スペース',

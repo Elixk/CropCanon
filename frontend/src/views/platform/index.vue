@@ -258,11 +258,14 @@ onUnmounted(() => {
     height: 100%;
     min-width: 600px;
     min-height: 0;
-    /* 统一整页背景，让左侧菜单与右侧内容区视觉连贯 */
-    background: var(--td-bg-color-container);
+    box-sizing: border-box;
+    padding: var(--app-space-3);
+    gap: var(--app-space-3);
+    /* Direction B Modern Botanical Studio: misty sage viewport backdrop */
+    background: linear-gradient(155deg, var(--cc-backdrop-start) 0%, var(--cc-backdrop-end) 100%);
 }
 
-/* 右侧路由区：占满剩余宽度与整列高度，并把 min-height:0 传给子页面以便内部 flex 滚动 */
+/* 右侧悬浮白卡主工作台：20px 大圆角 + 柔和环境阴影 */
 .platform-route-outlet {
     flex: 1;
     min-width: 0;
@@ -270,13 +273,22 @@ onUnmounted(() => {
     display: flex;
     flex-direction: column;
     overflow: hidden;
+    background: var(--cc-card-bg);
+    border-radius: var(--cc-radius-panel);
+    box-shadow: var(--cc-shadow-panel);
+}
+
+@media (max-width: 960px) {
+    .main {
+        padding: var(--app-space-2);
+        gap: var(--app-space-2);
+    }
 }
 
 .upload-mask {
-    background-color: rgba(255, 255, 255, 0.8);
+    background-color: color-mix(in srgb, var(--cc-card-bg) 82%, transparent);
     position: fixed;
-    width: 100%;
-    height: 100%;
+    inset: 0;
     z-index: 999;
     display: flex;
     justify-content: center;

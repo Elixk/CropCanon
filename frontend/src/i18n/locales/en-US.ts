@@ -542,6 +542,7 @@ export default {
     sessionUnread: 'New reply',
     knowledgeBase: 'Knowledge Base',
     agents: 'Agents',
+    evaluation: 'Eval & Distill',
     automations: 'Automations',
     artifacts: 'Artifacts',
     organizations: 'Shared Spaces',

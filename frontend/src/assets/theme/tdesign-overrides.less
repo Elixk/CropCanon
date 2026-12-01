@@ -7,18 +7,15 @@
   border-radius: var(--app-radius-xl);
   background: var(--td-bg-color-container);
   border: 0.5px solid var(--td-component-stroke);
-  box-shadow:
-    0 0 0 0.5px rgba(0, 0, 0, 0.03),
-    0 2px 4px rgba(0, 0, 0, 0.04),
-    0 8px 24px rgba(0, 0, 0, 0.1);
+  box-shadow: var(--cc-shadow-float);
   backdrop-filter: blur(20px) saturate(180%);
   -webkit-backdrop-filter: blur(20px) saturate(180%);
   overflow: hidden;
 }
 
 :root[theme-mode="dark"] .wk-popover .t-popup__content {
-  background: rgba(36, 36, 36, 0.92);
-  border-color: rgba(255, 255, 255, 0.08);
+  background: color-mix(in srgb, var(--cc-card-bg) 94%, transparent);
+  border-color: var(--cc-hairline-strong);
 }
 
 // .wk-popover clips to its rounded corners with overflow:hidden, which also

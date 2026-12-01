@@ -9125,6 +9125,7 @@ export default {
     sessionUnread: '有新回覆',
     knowledgeBase: '知識庫',
     agents: '智慧代理',
+    evaluation: '評測與蒸餾',
     automations: '自動化',
     artifacts: '產物',
     organizations: '共享空間',

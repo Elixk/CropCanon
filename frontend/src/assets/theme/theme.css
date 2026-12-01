@@ -1,298 +1,755 @@
-:root:root,:root:root[theme-mode="light"]{    --app-font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;    --app-font-family-mono: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace;    --brand-main: var(--td-brand-color-4);    --td-brand-color-light: var(--td-brand-color-1);    --td-brand-color-focus: color-mix(in srgb, var(--td-brand-color) 20%, transparent);    --td-brand-color-disabled: #8ce0af;    --td-brand-color-hover: var(--td-brand-color-3);    --td-brand-color: var(--td-brand-color-4);    --td-brand-color-active:var(--td-brand-color-5);    --td-brand-color-1: #e9f8ec;    --td-brand-color-2: #09f479;    --td-brand-color-3: #08dd6e;    --td-brand-color-4: #07c05f;    --td-brand-color-5: #06b04d;    --td-brand-color-6: #049b38;    --td-brand-color-7: #038626;    --td-brand-color-8: #027218;    --td-brand-color-9: #015e0d;     --td-brand-color-10: #004b05;    --td-warning-color-1: #fef3e6;--td-warning-color-2: #f9e0c7;--td-warning-color-3: #f7c797;--td-warning-color-4: #f2995f;--td-warning-color-5: #ed7b2f;--td-warning-color-6: #d35a21;--td-warning-color-7: #ba431b;--td-warning-color-8: #9e3610;--td-warning-color-9: #842b0b;--td-warning-color-10: #5a1907;--td-warning-color: var(--td-warning-color-5);--td-warning-color-hover: var(--td-warning-color-4);--td-warning-color-focus: var(--td-warning-color-2);--td-warning-color-active: var(--td-warning-color-6);--td-warning-color-disabled: var(--td-warning-color-3);--td-warning-color-light: var(--td-warning-color-1); --td-error-color-1: #fdecee;--td-error-color-2: #f9d7d9;--td-error-color-3: #f8b9be;--td-error-color-4: #f78d94;--td-error-color-5: #f36d78;--td-error-color-6: #e34d59;--td-error-color-7: #c9353f;--td-error-color-8: #b11f26;--td-error-color-9: #951114;--td-error-color-10: #680506;--td-error-color: var(--td-error-color-6);--td-error-color-hover: var(--td-error-color-5);--td-error-color-focus: var(--td-error-color-2);--td-error-color-active: var(--td-error-color-7);--td-error-color-disabled: var(--td-error-color-3);--td-error-color-light: var(--td-error-color-1); --td-success-color-1: #e8f8f2;--td-success-color-2: #bcebdc;--td-success-color-3: #85dbbe;--td-success-color-4: #48c79c;--td-success-color-5: #00a870;--td-success-color-6: #078d5c;--td-success-color-7: #067945;--td-success-color-8: #056334;--td-success-color-9: #044f2a;--td-success-color-10: #033017;--td-success-color: var(--td-success-color-5);--td-success-color-hover: var(--td-success-color-4);--td-success-color-focus: var(--td-success-color-2);--td-success-color-active: var(--td-success-color-6);--td-success-color-disabled: var(--td-success-color-3);--td-success-color-light: var(--td-success-color-1); --td-gray-color-1: #f3f3f3;--td-gray-color-2: #eee;--td-gray-color-3: #e7e7e7;--td-gray-color-4: #dcdcdc;--td-gray-color-5: #c5c5c5;--td-gray-color-6: #a6a6a6;--td-gray-color-7: #8b8b8b;--td-gray-color-8: #777;--td-gray-color-9: #5e5e5e;--td-gray-color-10: #4b4b4b;--td-gray-color-11: #383838;--td-gray-color-12: #2c2c2c;--td-gray-color-13: #242424;--td-gray-color-14: #181818;--td-bg-color-container: #fff;--td-bg-color-container-select: #fff;--td-bg-color-page: var(--td-gray-color-2);--td-bg-color-sidebar: #f9f9f9;--td-bg-color-settings-modal: #f9f9f9;--td-bg-color-container-hover: var(--td-gray-color-1);--td-bg-color-container-active: var(--td-gray-color-3);--td-bg-color-secondarycontainer: var(--td-gray-color-1);--td-bg-color-secondarycontainer-hover: var(--td-gray-color-2);--td-bg-color-secondarycontainer-active: var(--td-gray-color-4);--td-bg-color-component: var(--td-gray-color-3);--td-bg-color-component-hover: var(--td-gray-color-4);--td-bg-color-component-active: var(--td-gray-color-6);--td-bg-color-component-disabled: var(--td-gray-color-2);--td-component-stroke: var(--td-gray-color-3);--td-component-border: var(--td-gray-color-4); --td-font-white-1: #ffffff;--td-font-white-2: rgba(255, 255, 255, 0.55);--td-font-white-3: rgba(255, 255, 255, 0.35);--td-font-white-4: rgba(255, 255, 255, 0.22);--td-font-gray-1: rgba(0, 0, 0, 0.9);--td-font-gray-2: rgba(0, 0, 0, 0.6);--td-font-gray-3: rgba(0, 0, 0, 0.4);--td-font-gray-4: rgba(0, 0, 0, 0.26);--td-text-color-primary: var(--td-font-gray-1);--td-text-color-secondary: var(--td-font-gray-2);--td-text-color-placeholder: var(--td-font-gray-3);--td-text-color-disabled: var(--td-font-gray-4);--td-text-color-anti: #fff;--td-text-color-brand: var(--td-brand-color);--td-text-color-link: var(--td-brand-color);    /* 字体配置 */  --td-font-family: var(--app-font-family);  --td-font-family-medium: var(--app-font-family);  --td-font-family-mono: var(--app-font-family-mono);  --td-font-size-link-small: 12px;  --td-font-size-link-medium: 14px;  --td-font-size-link-large: 16px;  --td-font-size-mark-small: 12px;  --td-font-size-mark-medium: 14px;  --td-font-size-body-small: 12px;  --td-font-size-body-medium: 14px;  --td-font-size-body-large: 16px;  --td-font-size-title-small: 14px;  --td-font-size-title-medium: 16px;  --td-font-size-title-large: 20px;  --td-font-size-headline-small: 24px;  --td-font-size-headline-medium: 28px;  --td-font-size-headline-large: 36px;  --td-font-size-display-medium: 48px;  --td-font-size-display-large: 64px;  --td-line-height-common: 8px;  --td-line-height-link-small: calc(    var(--td-font-size-link-small) + var(--td-line-height-common)  );  --td-line-height-link-medium: calc(    var(--td-font-size-link-medium) + var(--td-line-height-common)  );  --td-line-height-link-large: calc(    var(--td-font-size-link-large) + var(--td-line-height-common)  );  --td-line-height-mark-small: calc(    var(--td-font-size-mark-small) + var(--td-line-height-common)  );  --td-line-height-mark-medium: calc(    var(--td-font-size-mark-medium) + var(--td-line-height-common)  );  --td-line-height-body-small: calc(    var(--td-font-size-body-small) + var(--td-line-height-common)  );  --td-line-height-body-medium: calc(    var(--td-font-size-body-medium) + var(--td-line-height-common)  );  --td-line-height-body-large: calc(    var(--td-font-size-body-large) + var(--td-line-height-common)  );  --td-line-height-title-small: calc(    var(--td-font-size-title-small) + var(--td-line-height-common)  );  --td-line-height-title-medium: calc(    var(--td-font-size-title-medium) + var(--td-line-height-common)  );  --td-line-height-title-large: calc(    var(--td-font-size-title-medium) + var(--td-line-height-common)  );  --td-line-height-headline-small: calc(    var(--td-font-size-headline-small) + var(--td-line-height-common)  );  --td-line-height-headline-medium: calc(    var(--td-font-size-headline-medium) + var(--td-line-height-common)  );  --td-line-height-headline-large: calc(    var(--td-font-size-headline-large) + var(--td-line-height-common)  );  --td-line-height-display-medium: calc(    var(--td-font-size-display-medium) + var(--td-line-height-common)  );  --td-line-height-display-large: calc(    var(--td-font-size-display-large) + var(--td-line-height-common)  );  --td-font-link-small: var(--td-font-size-link-small) /    var(--td-line-height-link-small) var(--td-font-family);  --td-font-link-medium: var(--td-font-size-link-medium) /    var(--td-line-height-link-medium) var(--td-font-family);  --td-font-link-large: var(--td-font-size-link-large) /    var(--td-line-height-link-large) var(--td-font-family);  --td-font-mark-small: 600 var(--td-font-size-mark-small) /    var(--td-line-height-mark-small) var(--td-font-family);  --td-font-mark-medium: 600 var(--td-font-size-mark-medium) /    var(--td-line-height-mark-medium) var(--td-font-family);  --td-font-body-small: var(--td-font-size-body-small) /    var(--td-line-height-body-small) var(--td-font-family);  --td-font-body-medium: var(--td-font-size-body-medium) /    var(--td-line-height-body-medium) var(--td-font-family);  --td-font-body-large: var(--td-font-size-body-large) /    var(--td-line-height-body-large) var(--td-font-family);  --td-font-title-small: var(--td-font-size-title-small) /    var(--td-line-height-title-small) var(--td-font-family);  --td-font-title-medium: var(--td-font-size-title-medium) /    var(--td-line-height-title-medium) var(--td-font-family);  --td-font-title-large: var(--td-font-size-title-large) /    var(--td-line-height-title-large) var(--td-font-family);  --td-font-headline-small: var(--td-font-size-headline-small) /    var(--td-line-height-headline-small) var(--td-font-family);  --td-font-headline-medium: var(--td-font-size-headline-medium) /    var(--td-line-height-headline-medium) var(--td-font-family);  --td-font-headline-large: var(--td-font-size-headline-large) /    var(--td-line-height-headline-large) var(--td-font-family);  --td-font-display-medium: var(--td-font-size-display-medium) /    var(--td-line-height-display-medium) var(--td-font-family);  --td-font-display-large: var(--td-font-size-display-large) /    var(--td-line-height-display-large) var(--td-font-family);  /* 字体颜色 */  --td-text-color-primary: var(--td-font-gray-1);  --td-text-color-secondary: var(--td-font-gray-2);  --td-text-color-placeholder: var(--td-font-gray-3);  --td-text-color-disabled: var(--td-font-gray-4);  --td-text-color-anti: #fff;  --td-text-color-brand: var(--td-brand-color);  --td-text-color-link: var(--td-brand-color);  /* end 字体配置 */        /* 圆角配置 */  --td-radius-small: 2px;  --td-radius-default: 3px;  --td-radius-medium: 6px;  --td-radius-large: 9px;  --td-radius-extraLarge: 12px;  --td-radius-round: 999px;  --td-radius-circle: 50%;  /* end 圆角配置 */    /* 阴影配置 */  --td-shadow-1: 0px 1px 10px rgba(0, 0, 0, 0.05),    0px 4px 5px rgba(0, 0, 0, 0.08), 0px 2px 4px -1px rgba(0, 0, 0, 0.12);  --td-shadow-2: 0px 3px 14px 2px rgba(0, 0, 0, 0.05),    0px 8px 10px 1px rgba(0, 0, 0, 0.06), 0px 5px 5px -3px rgba(0, 0, 0, 0.1);  --td-shadow-3: 0px 6px 30px 5px rgba(0, 0, 0, 0.05),    0px 16px 24px 2px rgba(0, 0, 0, 0.04), 0px 8px 10px -5px rgba(0, 0, 0, 0.08);  /* end 阴影配置 */    }
-:root:root[theme-mode="dark"]{
-    --brand-main: var(--td-brand-color-6);
-    --td-brand-color-light: var(--td-brand-color-1);
-    --td-brand-color-focus: color-mix(in srgb, var(--td-brand-color) 28%, transparent);
-    --td-brand-color-disabled: #1a6b3b;
-    --td-brand-color-hover: var(--td-brand-color-5);
-    --td-brand-color: var(--td-brand-color-6);
-    --td-brand-color-active:var(--td-brand-color-7);
-    --td-brand-color-1: #06b04d20;
-    --td-brand-color-2: #015e0d;
-    --td-brand-color-3: #027218;
-    --td-brand-color-4: #038626;
-    --td-brand-color-5: #049b38;
-    --td-brand-color-6: #06b04d;
-    --td-brand-color-7: #07c05f;
-    --td-brand-color-8: #08dd6e;
-    --td-brand-color-9: #09f479; 
-    --td-brand-color-10: #a6fccf;
-    --td-warning-color-1: #4f2a1d;
---td-warning-color-2: #582f21;
---td-warning-color-3: #733c23;
---td-warning-color-4: #a75d2b;
---td-warning-color-5: #cf6e2d;
---td-warning-color-6: #dc7633;
---td-warning-color-7: #e8935c;
---td-warning-color-8: #ecbf91;
---td-warning-color-9: #eed7bf;
---td-warning-color-10: #f3e9dc; --td-error-color-1: #472324;
---td-error-color-2: #5e2a2d;
---td-error-color-3: #703439;
---td-error-color-4: #83383e;
---td-error-color-5: #a03f46;
---td-error-color-6: #c64751;
---td-error-color-7: #de6670;
---td-error-color-8: #ec888e;
---td-error-color-9: #edb1b6;
---td-error-color-10: #eeced0; --td-success-color-1: #193a2a;
---td-success-color-2: #1a4230;
---td-success-color-3: #17533d;
---td-success-color-4: #0d7a55;
---td-success-color-5: #059465;
---td-success-color-6: #43af8a;
---td-success-color-7: #46bf96;
---td-success-color-8: #80d2b6;
---td-success-color-9: #b4e1d3;
---td-success-color-10: #deede8; --td-gray-color-1: #f3f3f3;
---td-gray-color-2: #eee;
---td-gray-color-3: #e7e7e7;
---td-gray-color-4: #dcdcdc;
---td-gray-color-5: #c5c5c5;
---td-gray-color-6: #a6a6a6;
---td-gray-color-7: #8b8b8b;
---td-gray-color-8: #777;
---td-gray-color-9: #5e5e5e;
---td-gray-color-10: #4b4b4b;
---td-gray-color-11: #383838;
---td-gray-color-12: #2c2c2c;
---td-gray-color-13: #242424;
---td-gray-color-14: #181818;
---td-bg-color-page: var(--td-gray-color-14);
---td-bg-color-sidebar: #181818;
---td-bg-color-settings-modal: #181818;
---td-bg-color-container: var(--td-gray-color-13);
---td-bg-color-container-hover: var(--td-gray-color-12);
---td-bg-color-container-active: var(--td-gray-color-10);
---td-bg-color-container-select: var(--td-gray-color-9);
---td-bg-color-secondarycontainer: var(--td-gray-color-12);
---td-bg-color-secondarycontainer-hover: var(--td-gray-color-11);
---td-bg-color-secondarycontainer-active: var(--td-gray-color-9);
---td-bg-color-component: var(--td-gray-color-11);
---td-bg-color-component-hover: var(--td-gray-color-10);
---td-bg-color-component-active: var(--td-gray-color-9);
---td-bg-color-component-disabled: var(--td-gray-color-12);
---td-component-stroke: var(--td-gray-color-11);
---td-component-border: var(--td-gray-color-9); --td-font-white-1: rgba(255, 255, 255, 0.9);
---td-font-white-2: rgba(255, 255, 255, 0.55);
---td-font-white-3: rgba(255, 255, 255, 0.35);
---td-font-white-4: rgba(255, 255, 255, 0.22);
---td-font-gray-1: rgba(255, 255, 255, 0.9);
---td-font-gray-2: rgba(255, 255, 255, 0.55);
---td-font-gray-3: rgba(255, 255, 255, 0.35);
---td-font-gray-4: rgba(255, 255, 255, 0.22);
---td-text-color-primary: var(--td-font-white-1);
---td-text-color-secondary: var(--td-font-white-2);
---td-text-color-placeholder: var(--td-font-white-3);
---td-text-color-disabled: var(--td-font-white-4);
---td-text-color-anti: #fff;
---td-text-color-brand: var(--td-brand-color);
---td-text-color-link: var(--td-brand-color);
+/* ==========================================================================
+   CropCanon Design System Tokens — Direction B: Modern Botanical Studio
+   Aligned 1:1 with WeKnora v0.9.0 (--td-* / --app-*) & styleGuard.test.mjs
+   Hallmark (--scope app) + Qiaomu Chinese Typography + Emil Motion Spec
+   ========================================================================== */
 
-    /* 字体配置 */  --td-font-family: var(--app-font-family);  --td-font-family-medium: var(--app-font-family);  --td-font-family-mono: var(--app-font-family-mono);  --td-font-size-link-small: 12px;  --td-font-size-link-medium: 14px;  --td-font-size-link-large: 16px;  --td-font-size-mark-small: 12px;  --td-font-size-mark-medium: 14px;  --td-font-size-body-small: 12px;  --td-font-size-body-medium: 14px;  --td-font-size-body-large: 16px;  --td-font-size-title-small: 14px;  --td-font-size-title-medium: 16px;  --td-font-size-title-large: 20px;  --td-font-size-headline-small: 24px;  --td-font-size-headline-medium: 28px;  --td-font-size-headline-large: 36px;  --td-font-size-display-medium: 48px;  --td-font-size-display-large: 64px;  --td-line-height-common: 8px;  --td-line-height-link-small: calc(    var(--td-font-size-link-small) + var(--td-line-height-common)  );  --td-line-height-link-medium: calc(    var(--td-font-size-link-medium) + var(--td-line-height-common)  );  --td-line-height-link-large: calc(    var(--td-font-size-link-large) + var(--td-line-height-common)  );  --td-line-height-mark-small: calc(    var(--td-font-size-mark-small) + var(--td-line-height-common)  );  --td-line-height-mark-medium: calc(    var(--td-font-size-mark-medium) + var(--td-line-height-common)  );  --td-line-height-body-small: calc(    var(--td-font-size-body-small) + var(--td-line-height-common)  );  --td-line-height-body-medium: calc(    var(--td-font-size-body-medium) + var(--td-line-height-common)  );  --td-line-height-body-large: calc(    var(--td-font-size-body-large) + var(--td-line-height-common)  );  --td-line-height-title-small: calc(    var(--td-font-size-title-small) + var(--td-line-height-common)  );  --td-line-height-title-medium: calc(    var(--td-font-size-title-medium) + var(--td-line-height-common)  );  --td-line-height-title-large: calc(    var(--td-font-size-title-medium) + var(--td-line-height-common)  );  --td-line-height-headline-small: calc(    var(--td-font-size-headline-small) + var(--td-line-height-common)  );  --td-line-height-headline-medium: calc(    var(--td-font-size-headline-medium) + var(--td-line-height-common)  );  --td-line-height-headline-large: calc(    var(--td-font-size-headline-large) + var(--td-line-height-common)  );  --td-line-height-display-medium: calc(    var(--td-font-size-display-medium) + var(--td-line-height-common)  );  --td-line-height-display-large: calc(    var(--td-font-size-display-large) + var(--td-line-height-common)  );  --td-font-link-small: var(--td-font-size-link-small) /    var(--td-line-height-link-small) var(--td-font-family);  --td-font-link-medium: var(--td-font-size-link-medium) /    var(--td-line-height-link-medium) var(--td-font-family);  --td-font-link-large: var(--td-font-size-link-large) /    var(--td-line-height-link-large) var(--td-font-family);  --td-font-mark-small: 600 var(--td-font-size-mark-small) /    var(--td-line-height-mark-small) var(--td-font-family);  --td-font-mark-medium: 600 var(--td-font-size-mark-medium) /    var(--td-line-height-mark-medium) var(--td-font-family);  --td-font-body-small: var(--td-font-size-body-small) /    var(--td-line-height-body-small) var(--td-font-family);  --td-font-body-medium: var(--td-font-size-body-medium) /    var(--td-line-height-body-medium) var(--td-font-family);  --td-font-body-large: var(--td-font-size-body-large) /    var(--td-line-height-body-large) var(--td-font-family);  --td-font-title-small: var(--td-font-size-title-small) /    var(--td-line-height-title-small) var(--td-font-family);  --td-font-title-medium: var(--td-font-size-title-medium) /    var(--td-line-height-title-medium) var(--td-font-family);  --td-font-title-large: var(--td-font-size-title-large) /    var(--td-line-height-title-large) var(--td-font-family);  --td-font-headline-small: var(--td-font-size-headline-small) /    var(--td-line-height-headline-small) var(--td-font-family);  --td-font-headline-medium: var(--td-font-size-headline-medium) /    var(--td-line-height-headline-medium) var(--td-font-family);  --td-font-headline-large: var(--td-font-size-headline-large) /    var(--td-line-height-headline-large) var(--td-font-family);  --td-font-display-medium: var(--td-font-size-display-medium) /    var(--td-line-height-display-medium) var(--td-font-family);  --td-font-display-large: var(--td-font-size-display-large) /    var(--td-line-height-display-large) var(--td-font-family);  /* 字体颜色 */  --td-text-color-primary: var(--td-font-gray-1);  --td-text-color-secondary: var(--td-font-gray-2);  --td-text-color-placeholder: var(--td-font-gray-3);  --td-text-color-disabled: var(--td-font-gray-4);  --td-text-color-anti: #fff;  --td-text-color-brand: var(--td-brand-color);  --td-text-color-link: var(--td-brand-color);  /* end 字体配置 */
-    
-    /* 圆角配置 */  --td-radius-small: 2px;  --td-radius-default: 3px;  --td-radius-medium: 6px;  --td-radius-large: 9px;  --td-radius-extraLarge: 12px;  --td-radius-round: 999px;  --td-radius-circle: 50%;  /* end 圆角配置 */
+:root:root,
+:root:root[theme-mode="light"] {
+  /* --- Typography (System Chinese Sans + Editorial Serif + Tabular Mono) --- */
+  --app-font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Segoe UI", "Noto Sans SC", sans-serif;
+  --app-font-serif: "Songti SC", "STSong", "Noto Serif SC", Georgia, "Times New Roman", serif;
+  --app-font-family-mono: ui-monospace, SFMono-Regular, "SF Mono", "JetBrains Mono", Menlo, Monaco, Consolas, "Liberation Mono", monospace;
 
-    /* 阴影配置 */  --td-shadow-1: 0px 1px 10px rgba(0, 0, 0, 0.05),    0px 4px 5px rgba(0, 0, 0, 0.08), 0px 2px 4px -1px rgba(0, 0, 0, 0.12);  --td-shadow-2: 0px 3px 14px 2px rgba(0, 0, 0, 0.05),    0px 8px 10px 1px rgba(0, 0, 0, 0.06), 0px 5px 5px -3px rgba(0, 0, 0, 0.1);  --td-shadow-3: 0px 6px 30px 5px rgba(0, 0, 0, 0.05),    0px 16px 24px 2px rgba(0, 0, 0, 0.04), 0px 8px 10px -5px rgba(0, 0, 0, 0.08);  /* end 阴影配置 */
+  /* --- Deep Moss Green Brand Ramp (replaces WeChat green) --- */
+  --td-brand-color-1: #eef6f0;
+  --td-brand-color-2: #d8ece0;
+  --td-brand-color-3: #b3d8c3;
+  --td-brand-color-4: #1b4d3e;
+  --td-brand-color-5: #174235;
+  --td-brand-color-6: #13372c;
+  --td-brand-color-7: #0f2c23;
+  --td-brand-color-8: #0b221b;
+  --td-brand-color-9: #081813;
+  --td-brand-color-10: #040e0b;
 
-    }
+  --brand-main: var(--td-brand-color-4);
+  --td-brand-color: var(--td-brand-color-4);
+  --td-brand-color-hover: #225e4c;
+  --td-brand-color-active: #12372c;
+  --td-brand-color-disabled: #9dbcb0;
+  --td-brand-color-light: color-mix(in srgb, var(--td-brand-color) 11%, transparent);
+  --td-brand-color-focus: color-mix(in srgb, var(--td-brand-color) 20%, transparent);
+
+  /* --- Signature Secondary Accent: Ceramic Terracotta --- */
+  --cc-on-brand: #ffffff;
+  --cc-on-brand-sub: rgba(255, 255, 255, 0.84);
+  --cc-terracotta: #c85a32;
+  --cc-terracotta-hover: #b34d28;
+  --cc-terracotta-soft: #f8ece6;
+  --cc-terracotta-pill: #eed4c8;
+  --cc-terracotta-ink: #8f3718;
+  --cc-terracotta-glow: color-mix(in srgb, var(--cc-terracotta) 26%, transparent);
+
+  /* --- Four-Layer Botanical Tonal Elevation (Zero Harsh Wireframes) --- */
+  --cc-backdrop-start: #eff5f0;
+  --cc-backdrop-end: #e4ede6;
+  --cc-rail-bg: #dde8df;
+  --cc-rail-highlight: rgba(255, 255, 255, 0.72);
+  --cc-card-bg: #ffffff;
+  --cc-well-bg: #f2f4ef;
+  --cc-sage-well: #e6f1e9;
+  --cc-sage-pill: #d3e7d9;
+  --cc-sage-ink: #174a38;
+  --cc-ochre-pill: #e7d8b5;
+  --cc-ochre-ink: #6a4c16;
+
+  --cc-ink-1: #13211c;
+  --cc-ink-2: #4a5e56;
+  --cc-ink-3: #768a82;
+  --cc-hairline: color-mix(in srgb, var(--td-brand-color) 10%, transparent);
+  --cc-hairline-strong: color-mix(in srgb, var(--td-brand-color) 18%, transparent);
+
+  /* --- Soft Ambient Botanical Depth Shadows --- */
+  --cc-shadow-panel: 0 1px 2px rgba(18, 46, 36, 0.04), 0 14px 36px rgba(18, 46, 36, 0.075);
+  --cc-shadow-pill: 0 2px 10px rgba(18, 46, 36, 0.09), 0 1px 2px rgba(18, 46, 36, 0.04);
+  --cc-shadow-float: 0 8px 28px rgba(18, 46, 36, 0.11);
+  --cc-shadow-paper: 0 4px 18px rgba(18, 46, 36, 0.08), 0 1px 3px rgba(18, 46, 36, 0.05);
+
+  /* --- Semantic Ramps Calibrated to Botanical Palette --- */
+  --td-warning-color-1: #faf1e8;
+  --td-warning-color-2: #f2dac4;
+  --td-warning-color-3: #e7bd99;
+  --td-warning-color-4: #d88f5c;
+  --td-warning-color-5: #c85a32;
+  --td-warning-color-6: #b04a26;
+  --td-warning-color-7: #8f3718;
+  --td-warning-color-8: #722b12;
+  --td-warning-color-9: #58200d;
+  --td-warning-color-10: #3d1507;
+  --td-warning-color: var(--td-warning-color-5);
+  --td-warning-color-hover: var(--td-warning-color-4);
+  --td-warning-color-focus: var(--td-warning-color-2);
+  --td-warning-color-active: var(--td-warning-color-6);
+  --td-warning-color-disabled: var(--td-warning-color-3);
+  --td-warning-color-light: var(--td-warning-color-1);
+
+  --td-error-color-1: #fcedee;
+  --td-error-color-2: #f7d6d8;
+  --td-error-color-3: #f1b6ba;
+  --td-error-color-4: #e78a91;
+  --td-error-color-5: #d65e68;
+  --td-error-color-6: #be424d;
+  --td-error-color-7: #9f303a;
+  --td-error-color-8: #82222b;
+  --td-error-color-9: #65171f;
+  --td-error-color-10: #490d13;
+  --td-error-color: var(--td-error-color-6);
+  --td-error-color-hover: var(--td-error-color-5);
+  --td-error-color-focus: var(--td-error-color-2);
+  --td-error-color-active: var(--td-error-color-7);
+  --td-error-color-disabled: var(--td-error-color-3);
+  --td-error-color-light: var(--td-error-color-1);
+
+  --td-success-color-1: #e6f3ec;
+  --td-success-color-2: #c4e4d3;
+  --td-success-color-3: #92ceb0;
+  --td-success-color-4: #4fa983;
+  --td-success-color-5: #1f7a5a;
+  --td-success-color-6: #186449;
+  --td-success-color-7: #134f3a;
+  --td-success-color-8: #0e3d2c;
+  --td-success-color-9: #0a2d20;
+  --td-success-color-10: #061d14;
+  --td-success-color: var(--td-success-color-5);
+  --td-success-color-hover: var(--td-success-color-4);
+  --td-success-color-focus: var(--td-success-color-2);
+  --td-success-color-active: var(--td-success-color-6);
+  --td-success-color-disabled: var(--td-success-color-3);
+  --td-success-color-light: var(--td-success-color-1);
+
+  /* --- Mineral Botanical Neutrals --- */
+  --td-gray-color-1: #f2f5f1;
+  --td-gray-color-2: #eaf0eb;
+  --td-gray-color-3: #dee7e0;
+  --td-gray-color-4: #ccd8cf;
+  --td-gray-color-5: #b2c3b7;
+  --td-gray-color-6: #93a69b;
+  --td-gray-color-7: #768a82;
+  --td-gray-color-8: #5d7269;
+  --td-gray-color-9: #4a5e56;
+  --td-gray-color-10: #384942;
+  --td-gray-color-11: #273530;
+  --td-gray-color-12: #1c2723;
+  --td-gray-color-13: #15211c;
+  --td-gray-color-14: #0e1613;
+
+  --td-bg-color-container: var(--cc-card-bg);
+  --td-bg-color-container-select: var(--cc-card-bg);
+  --td-bg-color-page: var(--cc-backdrop-start);
+  --td-bg-color-sidebar: var(--cc-rail-bg);
+  --td-bg-color-settings-modal: var(--cc-well-bg);
+  --td-bg-color-container-hover: var(--cc-well-bg);
+  --td-bg-color-container-active: var(--cc-sage-well);
+  --td-bg-color-secondarycontainer: var(--cc-well-bg);
+  --td-bg-color-secondarycontainer-hover: var(--cc-sage-well);
+  --td-bg-color-secondarycontainer-active: var(--cc-sage-pill);
+  --td-bg-color-component: var(--td-gray-color-3);
+  --td-bg-color-component-hover: var(--td-gray-color-4);
+  --td-bg-color-component-active: var(--td-gray-color-5);
+  --td-bg-color-component-disabled: var(--td-gray-color-2);
+  --td-component-stroke: var(--cc-hairline);
+  --td-component-border: var(--cc-hairline-strong);
+
+  --td-font-white-1: #ffffff;
+  --td-font-white-2: rgba(255, 255, 255, 0.72);
+  --td-font-white-3: rgba(255, 255, 255, 0.45);
+  --td-font-white-4: rgba(255, 255, 255, 0.24);
+  --td-font-gray-1: #13211c;
+  --td-font-gray-2: #4a5e56;
+  --td-font-gray-3: #768a82;
+  --td-font-gray-4: #9ab0a5;
+  --td-text-color-primary: var(--td-font-gray-1);
+  --td-text-color-secondary: var(--td-font-gray-2);
+  --td-text-color-placeholder: var(--td-font-gray-3);
+  --td-text-color-disabled: var(--td-font-gray-4);
+  --td-text-color-anti: #ffffff;
+  --td-text-color-brand: var(--td-brand-color);
+  --td-text-color-link: var(--td-brand-color);
+
+  /* --- TDesign Typography Tokens --- */
+  --td-font-family: var(--app-font-family);
+  --td-font-family-medium: var(--app-font-family);
+  --td-font-family-mono: var(--app-font-family-mono);
+  --td-font-size-link-small: 12px;
+  --td-font-size-link-medium: 14px;
+  --td-font-size-link-large: 16px;
+  --td-font-size-mark-small: 12px;
+  --td-font-size-mark-medium: 14px;
+  --td-font-size-body-small: 12px;
+  --td-font-size-body-medium: 14px;
+  --td-font-size-body-large: 16px;
+  --td-font-size-title-small: 14px;
+  --td-font-size-title-medium: 16px;
+  --td-font-size-title-large: 20px;
+  --td-font-size-headline-small: 24px;
+  --td-font-size-headline-medium: 28px;
+  --td-font-size-headline-large: 36px;
+  --td-font-size-display-medium: 48px;
+  --td-font-size-display-large: 64px;
+  --td-line-height-common: 8px;
+  --td-line-height-link-small: calc(var(--td-font-size-link-small) + var(--td-line-height-common));
+  --td-line-height-link-medium: calc(var(--td-font-size-link-medium) + var(--td-line-height-common));
+  --td-line-height-link-large: calc(var(--td-font-size-link-large) + var(--td-line-height-common));
+  --td-line-height-mark-small: calc(var(--td-font-size-mark-small) + var(--td-line-height-common));
+  --td-line-height-mark-medium: calc(var(--td-font-size-mark-medium) + var(--td-line-height-common));
+  --td-line-height-body-small: calc(var(--td-font-size-body-small) + var(--td-line-height-common));
+  --td-line-height-body-medium: calc(var(--td-font-size-body-medium) + var(--td-line-height-common));
+  --td-line-height-body-large: calc(var(--td-font-size-body-large) + var(--td-line-height-common));
+  --td-line-height-title-small: calc(var(--td-font-size-title-small) + var(--td-line-height-common));
+  --td-line-height-title-medium: calc(var(--td-font-size-title-medium) + var(--td-line-height-common));
+  --td-line-height-title-large: calc(var(--td-font-size-title-medium) + var(--td-line-height-common));
+  --td-line-height-headline-small: calc(var(--td-font-size-headline-small) + var(--td-line-height-common));
+  --td-line-height-headline-medium: calc(var(--td-font-size-headline-medium) + var(--td-line-height-common));
+  --td-line-height-headline-large: calc(var(--td-font-size-headline-large) + var(--td-line-height-common));
+  --td-line-height-display-medium: calc(var(--td-font-size-display-medium) + var(--td-line-height-common));
+  --td-line-height-display-large: calc(var(--td-font-size-display-large) + var(--td-line-height-common));
+  --td-font-link-small: var(--td-font-size-link-small) / var(--td-line-height-link-small) var(--td-font-family);
+  --td-font-link-medium: var(--td-font-size-link-medium) / var(--td-line-height-link-medium) var(--td-font-family);
+  --td-font-link-large: var(--td-font-size-link-large) / var(--td-line-height-link-large) var(--td-font-family);
+  --td-font-mark-small: 600 var(--td-font-size-mark-small) / var(--td-line-height-mark-small) var(--td-font-family);
+  --td-font-mark-medium: 600 var(--td-font-size-mark-medium) / var(--td-line-height-mark-medium) var(--td-font-family);
+  --td-font-body-small: var(--td-font-size-body-small) / var(--td-line-height-body-small) var(--td-font-family);
+  --td-font-body-medium: var(--td-font-size-body-medium) / var(--td-line-height-body-medium) var(--td-font-family);
+  --td-font-body-large: var(--td-font-size-body-large) / var(--td-line-height-body-large) var(--td-font-family);
+  --td-font-title-small: var(--td-font-size-title-small) / var(--td-line-height-title-small) var(--td-font-family);
+  --td-font-title-medium: var(--td-font-size-title-medium) / var(--td-line-height-title-medium) var(--td-font-family);
+  --td-font-title-large: var(--td-font-size-title-large) / var(--td-line-height-title-large) var(--td-font-family);
+  --td-font-headline-small: var(--td-font-size-headline-small) / var(--td-line-height-headline-small) var(--td-font-family);
+  --td-font-headline-medium: var(--td-font-size-headline-medium) / var(--td-line-height-headline-medium) var(--td-font-family);
+  --td-font-headline-large: var(--td-font-size-headline-large) / var(--td-line-height-headline-large) var(--td-font-family);
+  --td-font-display-medium: var(--td-font-size-display-medium) / var(--td-line-height-display-medium) var(--td-font-family);
+  --td-font-display-large: var(--td-font-size-display-large) / var(--td-line-height-display-large) var(--td-font-family);
+
+  /* --- Soft Rounded TDesign Radii & Shadows --- */
+  --td-radius-small: 6px;
+  --td-radius-default: 8px;
+  --td-radius-medium: 10px;
+  --td-radius-large: 14px;
+  --td-radius-extraLarge: 18px;
+  --td-radius-round: 999px;
+  --td-radius-circle: 50%;
+
+  --td-shadow-1: var(--cc-shadow-pill);
+  --td-shadow-2: var(--cc-shadow-float);
+  --td-shadow-3: var(--cc-shadow-panel);
+}
+
+/* ==========================================================================
+   Calibrated Dark Theme — Obsidian Botanical (AAA 7:1+ Contrast, Zero Glare)
+   ========================================================================== */
+:root:root[theme-mode="dark"] {
+  --td-brand-color-1: #0e1e17;
+  --td-brand-color-2: #142c22;
+  --td-brand-color-3: #1f4435;
+  --td-brand-color-4: #4cc38a;
+  --td-brand-color-5: #5fd19a;
+  --td-brand-color-6: #4cc38a;
+  --td-brand-color-7: #62d29b;
+  --td-brand-color-8: #8ee2b9;
+  --td-brand-color-9: #c7f3dd;
+  --td-brand-color-10: #ebfbf3;
+
+  --brand-main: var(--td-brand-color-4);
+  --td-brand-color: var(--td-brand-color-4);
+  --td-brand-color-hover: #62d29b;
+  --td-brand-color-active: #3cb178;
+  --td-brand-color-disabled: #265943;
+  --td-brand-color-light: color-mix(in srgb, var(--td-brand-color) 16%, transparent);
+  --td-brand-color-focus: color-mix(in srgb, var(--td-brand-color) 28%, transparent);
+
+  --cc-on-brand: #0a1912;
+  --cc-on-brand-sub: rgba(10, 25, 18, 0.78);
+  --cc-terracotta: #e27d56;
+  --cc-terracotta-hover: #ee8e69;
+  --cc-terracotta-soft: #2a1d18;
+  --cc-terracotta-pill: #3f271e;
+  --cc-terracotta-ink: #f6b297;
+  --cc-terracotta-glow: color-mix(in srgb, var(--cc-terracotta) 34%, transparent);
+
+  --cc-backdrop-start: #0c110f;
+  --cc-backdrop-end: #101714;
+  --cc-rail-bg: #141c18;
+  --cc-rail-highlight: rgba(255, 255, 255, 0.05);
+  --cc-card-bg: #18211d;
+  --cc-well-bg: #1f2a25;
+  --cc-sage-well: #192b23;
+  --cc-sage-pill: #20392d;
+  --cc-sage-ink: #8ce2b6;
+  --cc-ochre-pill: #342c1a;
+  --cc-ochre-ink: #e5c67e;
+
+  --cc-ink-1: rgba(255, 255, 255, 0.88);
+  --cc-ink-2: rgba(218, 232, 224, 0.68);
+  --cc-ink-3: rgba(196, 214, 205, 0.48);
+  --cc-hairline: rgba(255, 255, 255, 0.08);
+  --cc-hairline-strong: rgba(255, 255, 255, 0.14);
+
+  --cc-shadow-panel: 0 1px 0 rgba(255, 255, 255, 0.04) inset, 0 18px 44px rgba(0, 0, 0, 0.44);
+  --cc-shadow-pill: 0 4px 14px rgba(0, 0, 0, 0.36);
+  --cc-shadow-float: 0 12px 32px rgba(0, 0, 0, 0.5);
+  --cc-shadow-paper: 0 8px 24px rgba(0, 0, 0, 0.4);
+
+  --td-warning-color-1: #2f1f19;
+  --td-warning-color-2: #43281d;
+  --td-warning-color-3: #633826;
+  --td-warning-color-4: #995437;
+  --td-warning-color-5: #e27d56;
+  --td-warning-color-6: #ee8e69;
+  --td-warning-color-7: #f4a98c;
+  --td-warning-color-8: #f7c3ae;
+  --td-warning-color-9: #fadbd0;
+  --td-warning-color-10: #fdf1ec;
+  --td-warning-color: var(--td-warning-color-5);
+
+  --td-error-color-1: #321b1d;
+  --td-error-color-2: #4b2327;
+  --td-error-color-3: #672e34;
+  --td-error-color-4: #8d3c44;
+  --td-error-color-5: #b84c56;
+  --td-error-color-6: #dc6872;
+  --td-error-color-7: #ea8891;
+  --td-error-color-8: #f1a8af;
+  --td-error-color-9: #f7c9cd;
+  --td-error-color-10: #fce9eb;
+  --td-error-color: var(--td-error-color-6);
+
+  --td-success-color-1: #162b21;
+  --td-success-color-2: #1c3b2d;
+  --td-success-color-3: #24503c;
+  --td-success-color-4: #317558;
+  --td-success-color-5: #4cc38a;
+  --td-success-color-6: #62d29b;
+  --td-success-color-7: #84dfb2;
+  --td-success-color-8: #a9ebcb;
+  --td-success-color-9: #cff5e3;
+  --td-success-color-10: #edfbf4;
+  --td-success-color: var(--td-success-color-5);
+
+  --td-gray-color-1: #eef4f0;
+  --td-gray-color-2: #dde7e0;
+  --td-gray-color-3: #c7d5cc;
+  --td-gray-color-4: #adbfb4;
+  --td-gray-color-5: #8da296;
+  --td-gray-color-6: #6f857a;
+  --td-gray-color-7: #556a60;
+  --td-gray-color-8: #40534a;
+  --td-gray-color-9: #31413a;
+  --td-gray-color-10: #26332d;
+  --td-gray-color-11: #1f2a25;
+  --td-gray-color-12: #1b2521;
+  --td-gray-color-13: #18211d;
+  --td-gray-color-14: #0c110f;
+
+  --td-bg-color-page: var(--cc-backdrop-start);
+  --td-bg-color-sidebar: var(--cc-rail-bg);
+  --td-bg-color-settings-modal: var(--cc-rail-bg);
+  --td-bg-color-container: var(--cc-card-bg);
+  --td-bg-color-container-hover: var(--cc-well-bg);
+  --td-bg-color-container-active: var(--cc-sage-well);
+  --td-bg-color-container-select: var(--cc-sage-pill);
+  --td-bg-color-secondarycontainer: var(--cc-well-bg);
+  --td-bg-color-secondarycontainer-hover: #25332d;
+  --td-bg-color-secondarycontainer-active: #2c3d36;
+  --td-bg-color-component: #22302a;
+  --td-bg-color-component-hover: #2a3b34;
+  --td-bg-color-component-active: #33473f;
+  --td-bg-color-component-disabled: #1b2521;
+  --td-component-stroke: var(--cc-hairline);
+  --td-component-border: var(--cc-hairline-strong);
+
+  --td-font-white-1: rgba(255, 255, 255, 0.88);
+  --td-font-white-2: rgba(218, 232, 224, 0.68);
+  --td-font-white-3: rgba(196, 214, 205, 0.48);
+  --td-font-white-4: rgba(196, 214, 205, 0.28);
+  --td-font-gray-1: rgba(255, 255, 255, 0.88);
+  --td-font-gray-2: rgba(218, 232, 224, 0.68);
+  --td-font-gray-3: rgba(196, 214, 205, 0.48);
+  --td-font-gray-4: rgba(196, 214, 205, 0.28);
+  --td-text-color-primary: var(--td-font-white-1);
+  --td-text-color-secondary: var(--td-font-white-2);
+  --td-text-color-placeholder: var(--td-font-white-3);
+  --td-text-color-disabled: var(--td-font-white-4);
+  --td-text-color-anti: #0a1912;
+  --td-text-color-brand: var(--td-brand-color);
+  --td-text-color-link: var(--td-brand-color);
+
+  --td-font-family: var(--app-font-family);
+  --td-font-family-medium: var(--app-font-family);
+  --td-font-family-mono: var(--app-font-family-mono);
+  --td-font-size-link-small: 12px;
+  --td-font-size-link-medium: 14px;
+  --td-font-size-link-large: 16px;
+  --td-font-size-mark-small: 12px;
+  --td-font-size-mark-medium: 14px;
+  --td-font-size-body-small: 12px;
+  --td-font-size-body-medium: 14px;
+  --td-font-size-body-large: 16px;
+  --td-font-size-title-small: 14px;
+  --td-font-size-title-medium: 16px;
+  --td-font-size-title-large: 20px;
+  --td-font-size-headline-small: 24px;
+  --td-font-size-headline-medium: 28px;
+  --td-font-size-headline-large: 36px;
+  --td-font-size-display-medium: 48px;
+  --td-font-size-display-large: 64px;
+  --td-line-height-common: 8px;
+  --td-line-height-link-small: calc(var(--td-font-size-link-small) + var(--td-line-height-common));
+  --td-line-height-link-medium: calc(var(--td-font-size-link-medium) + var(--td-line-height-common));
+  --td-line-height-link-large: calc(var(--td-font-size-link-large) + var(--td-line-height-common));
+  --td-line-height-mark-small: calc(var(--td-font-size-mark-small) + var(--td-line-height-common));
+  --td-line-height-mark-medium: calc(var(--td-font-size-mark-medium) + var(--td-line-height-common));
+  --td-line-height-body-small: calc(var(--td-font-size-body-small) + var(--td-line-height-common));
+  --td-line-height-body-medium: calc(var(--td-font-size-body-medium) + var(--td-line-height-common));
+  --td-line-height-body-large: calc(var(--td-font-size-body-large) + var(--td-line-height-common));
+  --td-line-height-title-small: calc(var(--td-font-size-title-small) + var(--td-line-height-common));
+  --td-line-height-title-medium: calc(var(--td-font-size-title-medium) + var(--td-line-height-common));
+  --td-line-height-title-large: calc(var(--td-font-size-title-medium) + var(--td-line-height-common));
+  --td-line-height-headline-small: calc(var(--td-font-size-headline-small) + var(--td-line-height-common));
+  --td-line-height-headline-medium: calc(var(--td-font-size-headline-medium) + var(--td-line-height-common));
+  --td-line-height-headline-large: calc(var(--td-font-size-headline-large) + var(--td-line-height-common));
+  --td-line-height-display-medium: calc(var(--td-font-size-display-medium) + var(--td-line-height-common));
+  --td-line-height-display-large: calc(var(--td-font-size-display-large) + var(--td-line-height-common));
+  --td-font-link-small: var(--td-font-size-link-small) / var(--td-line-height-link-small) var(--td-font-family);
+  --td-font-link-medium: var(--td-font-size-link-medium) / var(--td-line-height-link-medium) var(--td-font-family);
+  --td-font-link-large: var(--td-font-size-link-large) / var(--td-line-height-link-large) var(--td-font-family);
+  --td-font-mark-small: 600 var(--td-font-size-mark-small) / var(--td-line-height-mark-small) var(--td-font-family);
+  --td-font-mark-medium: 600 var(--td-font-size-mark-medium) / var(--td-line-height-mark-medium) var(--td-font-family);
+  --td-font-body-small: var(--td-font-size-body-small) / var(--td-line-height-body-small) var(--td-font-family);
+  --td-font-body-medium: var(--td-font-size-body-medium) / var(--td-line-height-body-medium) var(--td-font-family);
+  --td-font-body-large: var(--td-font-size-body-large) / var(--td-line-height-body-large) var(--td-font-family);
+  --td-font-title-small: var(--td-font-size-title-small) / var(--td-line-height-title-small) var(--td-font-family);
+  --td-font-title-medium: var(--td-font-size-title-medium) / var(--td-line-height-title-medium) var(--td-font-family);
+  --td-font-title-large: var(--td-font-size-title-large) / var(--td-line-height-title-large) var(--td-font-family);
+  --td-font-headline-small: var(--td-font-size-headline-small) / var(--td-line-height-headline-small) var(--td-font-family);
+  --td-font-headline-medium: var(--td-font-size-headline-medium) / var(--td-line-height-headline-medium) var(--td-font-family);
+  --td-font-headline-large: var(--td-font-size-headline-large) / var(--td-line-height-headline-large) var(--td-font-family);
+  --td-font-display-medium: var(--td-font-size-display-medium) / var(--td-line-height-display-medium) var(--td-font-family);
+  --td-font-display-large: var(--td-font-size-display-large) / var(--td-line-height-display-large) var(--td-font-family);
+
+  --td-radius-small: 6px;
+  --td-radius-default: 8px;
+  --td-radius-medium: 10px;
+  --td-radius-large: 14px;
+  --td-radius-extraLarge: 18px;
+  --td-radius-round: 999px;
+  --td-radius-circle: 50%;
+
+  --td-shadow-1: var(--cc-shadow-pill);
+  --td-shadow-2: var(--cc-shadow-float);
+  --td-shadow-3: var(--cc-shadow-panel);
+}
 
 /* 全局深色模式滚动条样式 */
 :root[theme-mode="dark"] *::-webkit-scrollbar-thumb {
-    background-color: #4b4b4b !important;
+  background-color: #2f4038 !important;
 }
 :root[theme-mode="dark"] *::-webkit-scrollbar-thumb:hover {
-    background-color: #5e5e5e !important;
+  background-color: #41584d !important;
 }
 :root[theme-mode="dark"] *::-webkit-scrollbar-track {
-    background-color: transparent !important;
+  background-color: transparent !important;
 }
 
 /* 深色模式下反转黑色图片图标（more.png 等通过 <img> 加载的图标） */
 :root[theme-mode="dark"] .more-icon {
-    filter: invert(1);
-    opacity: 0.55;
+  filter: invert(1);
+  opacity: 0.55;
 }
 :root[theme-mode="dark"] .more-wrap:hover .more-icon {
-    opacity: 0.9;
+  opacity: 0.9;
 }
 
-/* 全局 t-radio-button outline 选中态：填充品牌色（绿底白字） */
+/* 全局 t-radio-button outline 选中态：填充深松苔品牌色 */
 .t-radio-group .t-radio-button {
-    border-color: var(--td-component-stroke);
-    transition: all 0.2s ease;
+  border-color: var(--td-component-stroke);
+  transition: background-color var(--app-motion-fast) var(--app-ease-out),
+    border-color var(--app-motion-fast) var(--app-ease-out),
+    color var(--app-motion-fast) var(--app-ease-out);
 }
 .t-radio-group .t-radio-button:hover:not(.t-is-disabled) {
-    border-color: var(--td-brand-color);
-    color: var(--td-brand-color);
+  border-color: var(--td-brand-color);
+  color: var(--td-brand-color);
 }
 .t-radio-group .t-radio-button.t-is-checked,
 .t-radio-group .t-radio-button.t-is-checked .t-radio-button__label,
 .t-radio-group .t-radio-button.t-is-checked > span {
-    background: var(--td-brand-color);
-    border-color: var(--td-brand-color);
-    color: var(--td-text-color-anti);
+  background: var(--td-brand-color);
+  border-color: var(--td-brand-color);
+  color: var(--cc-on-brand);
 }
 .t-radio-group .t-radio-button.t-is-checked:hover:not(.t-is-disabled),
 .t-radio-group .t-radio-button.t-is-checked:hover:not(.t-is-disabled) .t-radio-button__label,
 .t-radio-group .t-radio-button.t-is-checked:hover:not(.t-is-disabled) > span {
-    background: var(--td-brand-color-active);
-    border-color: var(--td-brand-color-active);
-    color: var(--td-text-color-anti);
+  background: var(--td-brand-color-active);
+  border-color: var(--td-brand-color-active);
+  color: var(--cc-on-brand);
 }
 .t-radio-group .t-radio-button.t-is-disabled {
-    background: var(--td-bg-color-component-disabled);
-    border-color: var(--td-component-border);
-    color: var(--td-text-color-disabled);
-    cursor: not-allowed;
-    opacity: 0.6;
+  background: var(--td-bg-color-component-disabled);
+  border-color: var(--td-component-border);
+  color: var(--td-text-color-disabled);
+  cursor: not-allowed;
+  opacity: 0.6;
 }
 .t-radio-group .t-radio-button.t-is-disabled .t-radio-button__label,
 .t-radio-group .t-radio-button.t-is-disabled > span {
-    color: var(--td-text-color-disabled);
+  color: var(--td-text-color-disabled);
 }
-
 .t-radio-group .t-radio-button.t-is-disabled.t-is-checked,
 .t-radio-group .t-radio-button.t-is-disabled.t-is-checked .t-radio-button__label,
 .t-radio-group .t-radio-button.t-is-disabled.t-is-checked > span {
-    background: var(--td-brand-color-disabled) !important;
-    border-color: var(--td-brand-color-disabled) !important;
-    color: var(--td-text-color-anti) !important;
+  background: var(--td-brand-color-disabled) !important;
+  border-color: var(--td-brand-color-disabled) !important;
+  color: var(--cc-on-brand) !important;
 }
 
 /* 全局文档/外链样式：品牌色文字 + link 图标，hover 加下划线 */
 .doc-link {
-    display: inline-flex;
-    align-items: center;
-    gap: 4px;
-    font-weight: 450;
-    color: var(--td-brand-color);
-    text-decoration: none;
-    transition: color 0.2s ease;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-weight: 500;
+  color: var(--td-brand-color);
+  text-decoration: none;
+  transition: color var(--app-motion-fast) var(--app-ease-out);
 }
 .doc-link:hover {
-    color: var(--td-brand-color-active);
-    text-decoration: underline;
+  color: var(--td-brand-color-active);
+  text-decoration: underline;
 }
 .doc-link .link-icon {
-    font-size: 1em;
-    flex-shrink: 0;
+  font-size: 1em;
+  flex-shrink: 0;
 }
 
-/* 覆盖浏览器自动填充的背景色（Chrome 会强制加浅蓝/浅黄底色） */
+/* 覆盖浏览器自动填充的背景色 */
 input:-webkit-autofill,
 input:-webkit-autofill:hover,
 input:-webkit-autofill:focus,
 input:-webkit-autofill:active,
 textarea:-webkit-autofill,
 select:-webkit-autofill {
-    -webkit-box-shadow: 0 0 0 1000px var(--td-bg-color-container) inset !important;
-    -webkit-text-fill-color: var(--td-text-color-primary) !important;
-    caret-color: var(--td-text-color-primary) !important;
-    transition: background-color 5000s ease-in-out 0s;
+  -webkit-box-shadow: 0 0 0 1000px var(--td-bg-color-container) inset !important;
+  -webkit-text-fill-color: var(--td-text-color-primary) !important;
+  caret-color: var(--td-text-color-primary) !important;
+  transition: background-color 5000s ease-in-out 0s;
 }
 
-/* 全局：输入聚焦保留细绿描边（同 hover），去掉粗外发光环 */
+/* 全局：输入聚焦保留细深松苔描边，去掉粗外发光环 */
 .t-input:focus:not(.t-is-disabled):not(.t-is-error):not(.t-is-warning):not(.t-is-success),
 .t-input--focused:not(.t-is-error):not(.t-is-warning):not(.t-is-success),
 .t-textarea__inner:focus:not(.t-is-disabled):not(.t-is-error):not(.t-is-warning):not(.t-is-success),
 .t-textarea__inner.t-is-focused:not(.t-is-disabled):not(.t-is-error):not(.t-is-warning):not(.t-is-success) {
-    border-color: var(--td-brand-color);
-    box-shadow: none;
+  border-color: var(--td-brand-color);
+  box-shadow: none;
 }
 
 /* Keep selection surfaces quiet; small indicators retain the brand accent. */
 :root {
-    --app-selection-bg: color-mix(in srgb, var(--td-text-color-primary) 4%, var(--td-bg-color-container));
-    --app-selection-text: var(--td-text-color-primary);
-    --app-selection-border: color-mix(in srgb, var(--td-brand-color) 30%, var(--td-component-stroke));
-    --app-focus-border: var(--td-brand-color);
+  --app-selection-bg: color-mix(in srgb, var(--td-brand-color) 8%, var(--td-bg-color-container));
+  --app-selection-text: var(--td-text-color-primary);
+  --app-selection-border: color-mix(in srgb, var(--td-brand-color) 30%, var(--td-component-stroke));
+  --app-focus-border: var(--td-brand-color);
 }
 
-/* 应用级强调色：智能体 / 图谱等「非品牌但反复出现」的语义色，透明叠加请用 color-mix */
+/* 应用级强调色：农学本体/图谱/统计等非品牌语义色，透明叠加用 color-mix */
 :root {
-    --app-accent-purple: #7c4dff;
-    --app-accent-blue: #2f6bff;
-    --app-accent-teal: #0f8f83;
+  --app-accent-purple: #6b5699;
+  --app-accent-blue: #2f6c78;
+  --app-accent-teal: #1d7a64;
+  --app-accent-terracotta: var(--cc-terracotta);
 }
 :root[theme-mode="dark"] {
-    --app-accent-purple: #9d7cff;
-    --app-accent-blue: #6f9bff;
-    --app-accent-teal: #3cc4b4;
+  --app-accent-purple: #a592d4;
+  --app-accent-blue: #6fb5c4;
+  --app-accent-teal: #58c9a8;
+  --app-accent-terracotta: var(--cc-terracotta);
 }
 
-/* 引用原文定位：纸面荧光笔色，文字与整块区域使用不同强度。 */
+/* 引用原文定位：方向 B 暖赤陶荧光选框（PDF BBox 与证据片段高亮） */
 :root {
-    --app-source-highlight: #d6a124;
-    --app-source-highlight-bg: rgba(250, 204, 75, 0.34);
-    --app-source-highlight-soft-bg: rgba(250, 204, 75, 0.09);
-    --app-source-highlight-border: rgba(183, 130, 22, 0.5);
+  --app-source-highlight: #c85a32;
+  --app-source-highlight-bg: color-mix(in srgb, var(--cc-terracotta) 20%, transparent);
+  --app-source-highlight-soft-bg: color-mix(in srgb, var(--cc-terracotta) 10%, transparent);
+  --app-source-highlight-border: color-mix(in srgb, var(--cc-terracotta) 68%, transparent);
 }
 :root[theme-mode="dark"] {
-    --app-source-highlight: #e6b94f;
-    --app-source-highlight-bg: rgba(230, 185, 79, 0.26);
-    --app-source-highlight-soft-bg: rgba(230, 185, 79, 0.08);
-    --app-source-highlight-border: rgba(230, 185, 79, 0.5);
+  --app-source-highlight: #e27d56;
+  --app-source-highlight-bg: color-mix(in srgb, var(--cc-terracotta) 26%, transparent);
+  --app-source-highlight-soft-bg: color-mix(in srgb, var(--cc-terracotta) 12%, transparent);
+  --app-source-highlight-border: color-mix(in srgb, var(--cc-terracotta) 72%, transparent);
 }
 
-/* 全局旋转动画：spinner / 刷新图标统一用 `animation: wk-spin 0.8s linear infinite` */
+/* 全局旋转动画与方向 B 克制 GPU 动效关键帧 */
 @keyframes wk-spin {
-    to {
-        transform: rotate(360deg);
-    }
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+@keyframes cc-surface-enter {
+  from {
+    opacity: 0;
+    transform: translateY(6px) scale(0.985);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+@keyframes cc-bar-rise {
+  from {
+    opacity: 0;
+    transform: scaleY(0.15);
+  }
+  to {
+    opacity: 1;
+    transform: scaleY(1);
+  }
+}
+
+@keyframes cc-line-draw {
+  from {
+    stroke-dashoffset: 620;
+    opacity: 0.35;
+  }
+  to {
+    stroke-dashoffset: 0;
+    opacity: 1;
+  }
+}
+
+@keyframes cc-badge-pop {
+  from {
+    opacity: 0;
+    transform: scale(0.94);
+  }
+  to {
+    opacity: 1;
+    transform: scale(1);
+  }
 }
 
 /* ============================================================
- * 应用级设计令牌
- * 按代码库的事实刻度整理（圆角 4/6/8/10/12、字号 10~24、4px 间距网格、
- * 150/200ms 动效），值与既有写法一致，目的是让后续调整只改这里。
- * 新代码请引用令牌，样式守卫会统计残留字面量。
+ * 应用级设计令牌与动效曲线（对齐 styleGuard.test.mjs）
  * ============================================================ */
 :root {
-    /* 对话标题与右侧面板共用同一条头部分割线。 */
-    --app-chat-header-height: 40px;
+  --app-chat-header-height: 44px;
 
-    /* 圆角 */
-    --app-radius-xs: 4px;
-    --app-radius-sm: 6px;
-    --app-radius-md: 8px;
-    --app-radius-lg: 10px;
-    --app-radius-xl: 12px;
-    --app-radius-pill: 999px;
+  /* 圆角（含方向 B 悬浮工作台 16px / 20px 面板刻度） */
+  --app-radius-xs: 6px;
+  --app-radius-sm: 8px;
+  --app-radius-md: 12px;
+  --app-radius-lg: 14px;
+  --app-radius-xl: 18px;
+  --cc-radius-card: 16px;
+  --cc-radius-panel: 20px;
+  --app-radius-pill: 999px;
 
-    /* 字号 */
-    --app-text-2xs: 10px;
-    --app-text-xs: 11px;
-    --app-text-sm: 12px;
-    --app-text-md: 13px;
-    --app-text-base: 14px;
-    --app-text-lg: 15px;
-    --app-text-xl: 16px;
-    --app-text-2xl: 18px;
-    --app-text-3xl: 20px;
-    --app-text-4xl: 24px;
+  /* 字号（遵循中文排版规范：正文 14px，研究摘要 15px，标题宋体 20-26px） */
+  --app-text-2xs: 11px;
+  --app-text-xs: 12px;
+  --app-text-sm: 12.5px;
+  --app-text-md: 13.5px;
+  --app-text-base: 14px;
+  --app-text-lg: 15px;
+  --app-text-xl: 16px;
+  --app-text-2xl: 18px;
+  --app-text-3xl: 21px;
+  --app-text-4xl: 26px;
 
-    /* 间距（4px 网格） */
-    --app-space-1: 4px;
-    --app-space-2: 8px;
-    --app-space-3: 12px;
-    --app-space-4: 16px;
-    --app-space-5: 20px;
-    --app-space-6: 24px;
-    --app-space-8: 32px;
-    --app-space-10: 40px;
+  /* 间距（4px 网格） */
+  --app-space-1: 4px;
+  --app-space-2: 8px;
+  --app-space-3: 12px;
+  --app-space-4: 16px;
+  --app-space-5: 20px;
+  --app-space-6: 24px;
+  --app-space-8: 32px;
+  --app-space-10: 40px;
 
-    /* 动效时长 */
-    --app-motion-instant: 120ms;
-    --app-motion-fast: 150ms;
-    --app-motion-base: 200ms;
-    --app-motion-slow: 300ms;
+  /* 动效时长与曲线（全部 UI 动效 < 300ms，禁止 ease-in） */
+  --app-motion-instant: 120ms;
+  --app-motion-fast: 150ms;
+  --app-motion-base: 210ms;
+  --app-motion-slow: 280ms;
+  --app-ease-out: cubic-bezier(0.22, 1, 0.36, 1);
+  --app-ease-in-out: cubic-bezier(0.4, 0, 0.2, 1);
 
-    /* 层级：页面内 sticky < 下拉 < 全屏弹窗壳 < TDesign 抽屉/弹窗(2500) < 弹层 < 通知 */
-    --z-sticky: 10;
-    --z-dropdown: 1000;
-    --z-modal: 1100;
-    --z-drawer: 2500;
-    --z-popover: 3000;
-    --z-toast: 5000;
+  /* 层级 */
+  --z-sticky: 10;
+  --z-dropdown: 1000;
+  --z-modal: 1100;
+  --z-drawer: 2500;
+  --z-popover: 3000;
+  --z-toast: 5000;
+}
+
+/* 共享数字排版与方向 B 动效工具类 */
+.cc-tabular {
+  font-variant-numeric: tabular-nums;
+}
+
+.cc-serif-title {
+  font-family: var(--app-font-serif);
+  font-weight: 600;
+  letter-spacing: 0.01em;
+}
+
+.cc-enter {
+  animation: cc-surface-enter var(--app-motion-base) var(--app-ease-out) both;
+}
+
+.cc-enter-stagger-1 {
+  animation: cc-surface-enter var(--app-motion-base) var(--app-ease-out) 40ms both;
+}
+
+.cc-enter-stagger-2 {
+  animation: cc-surface-enter var(--app-motion-base) var(--app-ease-out) 80ms both;
+}
+
+.cc-enter-stagger-3 {
+  animation: cc-surface-enter var(--app-motion-base) var(--app-ease-out) 120ms both;
+}
+
+.cc-pressable {
+  transition: transform var(--app-motion-instant) var(--app-ease-out),
+    background-color var(--app-motion-fast) var(--app-ease-out),
+    box-shadow var(--app-motion-fast) var(--app-ease-out),
+    color var(--app-motion-fast) var(--app-ease-out);
+}
+
+.cc-pressable:active:not(:disabled) {
+  transform: scale(0.975);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .cc-lift {
+    transition: transform var(--app-motion-fast) var(--app-ease-out),
+      box-shadow var(--app-motion-fast) var(--app-ease-out);
+  }
+  .cc-lift:hover {
+    transform: translateY(-1.5px);
+    box-shadow: var(--cc-shadow-float);
+  }
+}
+
+/* 可访问性：减弱动态效果自动关闭所有入场与过渡位移 */
+@media (prefers-reduced-motion: reduce) {
+  .cc-enter,
+  .cc-enter-stagger-1,
+  .cc-enter-stagger-2,
+  .cc-enter-stagger-3 {
+    animation: none;
+  }
+  .cc-pressable,
+  .cc-lift {
+    transition: none;
+  }
+  .cc-pressable:active:not(:disabled),
+  .cc-lift:hover {
+    transform: none;
+  }
 }

@@ -3,7 +3,7 @@
         <!-- 展开时：Logo + 搜索/折叠按钮同行 -->
         <div class="logo_row" v-if="!uiStore.sidebarCollapsed">
             <div class="logo_box" @click="router.push('/platform/knowledge-bases')" style="cursor: pointer;">
-                <img class="logo" src="@/assets/img/weknora.png" alt="">
+                <CropCanonBrandMark />
                 <sup v-if="isLiteEdition" class="lite-badge">Lite</sup>
             </div>
             <div class="logo_actions">
@@ -94,7 +94,8 @@
                         :class="['menu_item', item.childrenPath && item.childrenPath == currentpath ? 'menu_item_c_active' : isMenuItemActive(item.path) ? 'menu_item_active' : '']">
                         <div class="menu_item-box">
                             <div class="menu_icon" :class="`menu_icon--${item.icon}`">
-                                <img class="icon"
+                                <t-icon v-if="item.icon === 'evaluation'" name="chart-analytics" size="17px" />
+                                <img v-else class="icon"
                                     :src="getImgSrc(item.icon == 'zhishiku' ? knowledgeIcon : item.icon == 'agent' ? agentIcon : item.icon == 'artifact' ? artifactIcon : item.icon == 'automation' ? automationIcon : item.icon == 'toolbox' ? toolboxIcon : item.icon == 'organization' ? organizationIcon : item.icon == 'logout' ? logoutIcon : item.icon == 'setting' ? settingIcon : prefixIcon)"
                                     alt="">
                             </div>
@@ -120,6 +121,11 @@
                         </div>
                     </div>
                 </t-tooltip>
+            </div>
+
+            <!-- Direction B: 置顶精装专著卡 -->
+            <div v-if="!uiStore.sidebarCollapsed" class="cc-rail-pinned-wrap">
+                <PinnedMonographCard />
             </div>
 
             <!-- 历史会话：按来源筛选后统一按日期分组展示 -->
@@ -213,8 +219,29 @@
             </div>
         </div>
 
-        <!-- 下半部分：用户菜单 -->
+        <!-- 下半部分：方向 B 快捷状态胶囊 + 用户菜单 -->
         <div class="menu_bottom">
+            <div v-if="!uiStore.sidebarCollapsed" class="cc-rail-quickbar">
+                <button
+                    type="button"
+                    class="cc-rail-chip cc-pressable"
+                    :class="{ 'cc-rail-chip--audit': cropcanonStore.auditMode }"
+                    @click="cropcanonStore.setAuditMode(!cropcanonStore.auditMode)"
+                    title="开启后允许检索与复核隔离区 ParseRisk 文献（需 Admin 或创建者权限）"
+                >
+                    <t-icon :name="cropcanonStore.auditMode ? 'secured' : 'filter'" size="13px" />
+                    <span>{{ cropcanonStore.auditMode ? '审计开启' : '风险审计' }}</span>
+                </button>
+                <button
+                    type="button"
+                    class="cc-rail-chip cc-pressable"
+                    @click="toggleBotanicalTheme"
+                    :title="isDarkTheme ? '切换至浅色植物纸面主题' : '切换至黑曜石植物深色主题'"
+                >
+                    <t-icon :name="isDarkTheme ? 'sunny' : 'moon'" size="13px" />
+                    <span>{{ isDarkTheme ? '浅色' : '深色' }}</span>
+                </button>
+            </div>
             <UserMenu />
         </div>
 
@@ -227,6 +254,10 @@ import { onMounted, onUnmounted, watch, computed, ref, h, nextTick } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
 import { getSessionsList, batchDelSessions, deleteAllSessions, getSession } from "@/api/chat/index";
 import { useChatResourcesStore } from '@/stores/chatResources';
+import { useCropCanonStore } from '@/stores/cropcanon';
+import { useTheme } from '@/composables/useTheme';
+import CropCanonBrandMark from '@/components/cropcanon/CropCanonBrandMark.vue';
+import PinnedMonographCard from '@/components/cropcanon/PinnedMonographCard.vue';
 import { listAllIMChannels } from '@/api/agent/index';
 import SessionSidebarRow from './SessionSidebarRow.vue';
 import PanelResizeHandle from './PanelResizeHandle.vue';
@@ -292,6 +323,16 @@ import { useEditorResourcesStore } from '@/stores/editorResources';
 
 const chatResources = useChatResourcesStore();
 const editorResources = useEditorResourcesStore();
+const cropcanonStore = useCropCanonStore();
+const { currentTheme, setTheme } = useTheme();
+const isDarkTheme = computed(() => {
+    if (currentTheme.value === 'dark') return true;
+    if (currentTheme.value === 'light') return false;
+    return typeof window !== 'undefined' && window.matchMedia('(prefers-color-scheme: dark)').matches;
+});
+const toggleBotanicalTheme = () => {
+    setTheme(isDarkTheme.value ? 'light' : 'dark');
+};
 // Platform logos reused from IMChannelsOverviewPanel — keeps the session list
 // visually consistent with the channels admin view.
 import wecomLogo from '@/assets/img/im/wecom.svg';
@@ -1281,8 +1322,8 @@ const resizeSidebar = (delta: number, keyboard: boolean) => {
     min-width: 0;
     width: var(--sidebar-width, 260px);
     flex-shrink: 0;
-    padding: 8px 4px 6px;
-    background: var(--td-bg-color-sidebar);
+    padding: 12px 8px 8px;
+    background: var(--cc-rail-bg);
     box-sizing: border-box;
     /* Avoid 100vh because <html> carries a `zoom` multiplier for font-size
        control; 100vh is evaluated against the unscaled viewport and then
@@ -1292,9 +1333,10 @@ const resizeSidebar = (delta: number, keyboard: boolean) => {
     overflow: visible;
     display: flex;
     flex-direction: column;
-    border-right: 1px solid var(--td-component-stroke);
-    box-shadow: 1px 0 0 rgba(0, 0, 0, 0.02);
-    transition: width 0.25s ease, min-width 0.25s ease;
+    border-radius: var(--cc-radius-panel);
+    border-right: 0;
+    box-shadow: var(--cc-shadow-paper);
+    transition: width var(--app-motion-base) var(--app-ease-out), min-width var(--app-motion-base) var(--app-ease-out);
     position: relative;
 
     // macOS Wails 桌面：红绿灯位于 HiddenInset 标题栏区域，需让出顶部空间
@@ -1472,12 +1514,14 @@ const resizeSidebar = (delta: number, keyboard: boolean) => {
     }
 
     .menu_item_active {
-        border-radius: var(--app-radius-xs);
-        background: var(--td-bg-color-secondarycontainer) !important;
+        border-radius: var(--app-radius-md);
+        background: var(--cc-card-bg);
+        box-shadow: var(--cc-shadow-pill);
 
         .menu_icon,
         .menu_title {
-            color: var(--td-brand-color) !important;
+            color: var(--td-brand-color);
+            font-weight: 600;
         }
     }
 
@@ -1494,25 +1538,71 @@ const resizeSidebar = (delta: number, keyboard: boolean) => {
         display: flex;
         align-items: center;
         justify-content: space-between;
-        height: 34px;
+        height: 36px;
         padding: 6px 8px 6px var(--sidebar-inset-x);
         box-sizing: border-box;
-        margin-bottom: 1px;
-        border-radius: var(--app-radius-xs);
-        transition: background-color var(--app-motion-base) ease;
+        margin-bottom: 2px;
+        border-radius: var(--app-radius-md);
+        transition: background-color var(--app-motion-fast) var(--app-ease-out),
+            box-shadow var(--app-motion-fast) var(--app-ease-out);
 
         .menu_item-box {
             display: flex;
             align-items: center;
         }
 
-        &:hover {
-            border-radius: var(--app-radius-xs);
-            background: var(--td-bg-color-container-hover);
+        &:hover:not(.menu_item_active) {
+            border-radius: var(--app-radius-md);
+            background: color-mix(in srgb, var(--cc-card-bg) 52%, transparent);
 
             .menu_icon,
             .menu_title {
                 color: var(--td-text-color-primary);
+            }
+        }
+    }
+
+    .cc-rail-pinned-wrap {
+        padding: var(--app-space-1) var(--app-space-1) 0;
+    }
+
+    .cc-rail-quickbar {
+        display: flex;
+        align-items: center;
+        gap: var(--app-space-2);
+        padding: var(--app-space-2) var(--app-space-1) var(--app-space-1);
+        border-top: 1px solid var(--cc-hairline);
+    }
+
+    .cc-rail-chip {
+        flex: 1;
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        gap: var(--app-space-1);
+        height: 30px;
+        padding: 0 var(--app-space-2);
+        border: 0;
+        border-radius: var(--app-radius-sm);
+        background: color-mix(in srgb, var(--cc-card-bg) 58%, transparent);
+        color: var(--cc-ink-2);
+        font-size: var(--app-text-xs);
+        font-weight: 500;
+        cursor: pointer;
+        white-space: nowrap;
+
+        &:hover {
+            background: var(--cc-card-bg);
+            color: var(--cc-ink-1);
+        }
+
+        &--audit {
+            background: var(--cc-terracotta-pill);
+            color: var(--cc-terracotta-ink);
+
+            &:hover {
+                background: var(--cc-terracotta-pill);
+                color: var(--cc-terracotta-ink);
             }
         }
     }
