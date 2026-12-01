@@ -59,9 +59,6 @@ func (p *PluginAnswerVerify) OnEvent(
 	chatManage *types.ChatManage,
 	next func() *PluginError,
 ) *PluginError {
-	if chatManage != nil && chatManage.AnswerVerifier == nil {
-		chatManage.AnswerVerifier = p
-	}
 	if chatManage == nil || !chatManage.NeedsRetrieval() || !chatManage.VerificationEnabled() {
 		return next()
 	}
@@ -80,13 +77,19 @@ func (p *PluginAnswerVerify) OnEvent(
 		return next()
 	}
 
-	// If streaming completion is active, wait for the stream goroutine to finish.
+	// If streaming completion is active, wait for the stream goroutine to finish
+	// BEFORE reading or mutating shared fields on chatManage (channel close
+	// establishes happens-before synchronization and prevents data races).
 	if chatManage.StreamDone != nil {
 		select {
 		case <-chatManage.StreamDone:
 		case <-ctx.Done():
 			return next()
 		}
+	}
+
+	if chatManage.AnswerVerifier == nil {
+		chatManage.AnswerVerifier = p
 	}
 
 	// Check whether stream hook already computed post-generation verification.
@@ -262,6 +265,18 @@ func runStreamAnswerVerification(ctx context.Context, chatManage *types.ChatMana
 	if chatManage == nil {
 		return
 	}
+	var mgr *EventManager
+	if len(em) > 0 {
+		mgr = em[0]
+	}
+	av := resolveAnswerVerifier(chatManage, mgr)
+	runStreamAnswerVerificationWith(ctx, chatManage, answer, av)
+}
+
+func runStreamAnswerVerificationWith(ctx context.Context, chatManage *types.ChatManage, answer string, av *PluginAnswerVerify) {
+	if chatManage == nil {
+		return
+	}
 	if chatManage.ChatResponse == nil {
 		chatManage.ChatResponse = &types.ChatResponse{
 			Content:      answer,
@@ -277,10 +292,8 @@ func runStreamAnswerVerification(ctx context.Context, chatManage *types.ChatMana
 	if !shouldAutoVerifyStream(chatManage) {
 		return
 	}
-	var mgr *EventManager
-	if len(em) > 0 {
-		mgr = em[0]
+	if av == nil {
+		av = &PluginAnswerVerify{RelativeTolerance: 0.01}
 	}
-	av := resolveAnswerVerifier(chatManage, mgr)
 	av.VerifyTurn(ctx, chatManage)
 }

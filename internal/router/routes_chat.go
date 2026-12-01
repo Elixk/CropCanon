@@ -45,6 +45,16 @@ func RegisterSessionRoutes(
 	suggestionHandler *handler.MessageSuggestionHandler,
 	g *rbacGuards,
 ) {
+	registerSessionRoutes(r, handler, suggestionHandler, g, true)
+}
+
+func registerSessionRoutes(
+	r *gin.RouterGroup,
+	handler *session.Handler,
+	suggestionHandler *handler.MessageSuggestionHandler,
+	g *rbacGuards,
+	includeSandboxRoutes bool,
+) {
 	// Sessions are per-user chat state, not knowledge-base content. The
 	// chat capability lets a scoped key run the full conversation flow
 	// (create/manage its own sessions) without full tenant access.
@@ -66,8 +76,10 @@ func RegisterSessionRoutes(
 		sessions.POST("/:session_id/stop", handler.StopSession)
 		sessions.POST("/:session_id/fork", handler.ForkSession)
 		sessions.POST("/:session_id/rewind", handler.RewindSession)
-		sessions.POST("/:session_id/sandbox/terminal-ticket", handler.IssueSandboxTerminalTicket)
-		sessions.POST("/:session_id/sandbox/desktop-ticket", handler.IssueSandboxDesktopTicket)
+		if includeSandboxRoutes {
+			sessions.POST("/:session_id/sandbox/terminal-ticket", handler.IssueSandboxTerminalTicket)
+			sessions.POST("/:session_id/sandbox/desktop-ticket", handler.IssueSandboxDesktopTicket)
+		}
 		sessions.POST("/:session_id/sandbox/desktop/activity", handler.ReportSandboxDesktopActivity)
 		sessions.GET("/:id/local-browser", handler.BrowserSkillConnection)
 		sessions.POST("/:session_id/local-browser", handler.BrowserSkillConnection)

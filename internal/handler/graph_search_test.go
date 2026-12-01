@@ -277,9 +277,10 @@ func TestGraphSearchHandler_KBGraphPrunesDisabledChunksExposesTruncationAndDrops
 	})
 	kbSvc := &stubKBOnlyService{getByID: func(_ context.Context, id string) (*types.KnowledgeBase, error) {
 		return &types.KnowledgeBase{
-			ID:           id,
-			TenantID:     1,
-			ExtractConfig: &types.ExtractConfig{Enabled: true},
+			ID:               id,
+			TenantID:         1,
+			IndexingStrategy: types.IndexingStrategy{GraphEnabled: true},
+			ExtractConfig:    &types.ExtractConfig{Enabled: true},
 		}, nil
 	}}
 	graphRepo := &graphInsightsRepoStub{

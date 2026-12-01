@@ -186,6 +186,11 @@ func (p *PluginChatCompletionStream) OnEvent(ctx context.Context,
 		"session_id": chatManage.SessionID,
 	})
 
+	// Resolve the answer verifier on the calling goroutine BEFORE launching the
+	// stream consumer so the spawned goroutine never reads/writes
+	// chatManage.AnswerVerifier concurrently with PluginAnswerVerify.OnEvent.
+	streamVerifier := resolveAnswerVerifier(chatManage, p.eventManager)
+
 	// Start goroutine to consume channel and emit events directly.
 	// reasoning_content is routed to EventAgentThought (SSE response_type=thinking)
 	// and plain answer text to EventAgentFinalAnswer, matching the Agent pipeline.
@@ -269,7 +274,7 @@ func (p *PluginChatCompletionStream) OnEvent(ctx context.Context,
 								FinishReason: "stop",
 							}
 						}
-						runStreamAnswerVerification(ctx, chatManage, fullAnswer.String(), p.eventManager)
+						runStreamAnswerVerificationWith(ctx, chatManage, fullAnswer.String(), streamVerifier)
 						eventBus.Emit(ctx, types.Event{
 							ID:        answerID,
 							Type:      types.EventType(event.EventAgentFinalAnswer),
@@ -364,7 +369,7 @@ func (p *PluginChatCompletionStream) OnEvent(ctx context.Context,
 							Content:      fullAnswer.String(),
 							FinishReason: response.FinishReason,
 						}
-						runStreamAnswerVerification(ctx, chatManage, fullAnswer.String(), p.eventManager)
+						runStreamAnswerVerificationWith(ctx, chatManage, fullAnswer.String(), streamVerifier)
 					}
 					eventBus.Emit(ctx, types.Event{
 						ID:        answerID,
