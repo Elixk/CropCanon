@@ -49,6 +49,9 @@ func BuildPlan(registry *Registry, intent *ParsedIntent) (*QueryPlan, error) {
 	if registry == nil || intent == nil || !intent.Matched {
 		return nil, errors.New("cannot build plan for unmatched intent")
 	}
+	if len(intent.CrossScopeCountries) > 0 && (len(intent.Provinces) > 0 || intent.ProvinceCue) {
+		return buildCrossScopePlan(registry, intent)
+	}
 
 	candidates := selectCandidateTables(registry, intent)
 	if len(candidates) == 0 {
@@ -495,7 +498,7 @@ func assembleSQL(plan *QueryPlan, tableAliases map[string]string) error {
 		}
 	}
 	if yearCol != "" && !isAgg {
-		selectExprs = append(selectExprs, fmt.Sprintf(`CAST(t0."%s" AS BIGINT) AS "year"`, yearCol))
+		selectExprs = append(selectExprs, fmt.Sprintf(`TRY_CAST(t0."%s" AS BIGINT) AS "year"`, yearCol))
 		columns = append(columns, ResultColumn{Key: "year", Label: "年份", Type: "integer"})
 	}
 
@@ -582,15 +585,15 @@ func assembleSQL(plan *QueryPlan, tableAliases map[string]string) error {
 				qs[i] = strconv.Itoa(y)
 				args = append(args, y)
 			}
-			whereParam = append(whereParam, fmt.Sprintf(`CAST(t0."%s" AS BIGINT) IN (%s)`, yearCol, strings.Join(ph, ", ")))
-			whereDisplay = append(whereDisplay, fmt.Sprintf(`CAST(t0."%s" AS BIGINT) IN (%s)`, yearCol, strings.Join(qs, ", ")))
+			whereParam = append(whereParam, fmt.Sprintf(`TRY_CAST(t0."%s" AS BIGINT) IN (%s)`, yearCol, strings.Join(ph, ", ")))
+			whereDisplay = append(whereDisplay, fmt.Sprintf(`TRY_CAST(t0."%s" AS BIGINT) IN (%s)`, yearCol, strings.Join(qs, ", ")))
 		case plan.YearStart > 0 && plan.YearEnd > plan.YearStart:
-			whereParam = append(whereParam, fmt.Sprintf(`CAST(t0."%s" AS BIGINT) BETWEEN ? AND ?`, yearCol))
-			whereDisplay = append(whereDisplay, fmt.Sprintf(`CAST(t0."%s" AS BIGINT) BETWEEN %d AND %d`, yearCol, plan.YearStart, plan.YearEnd))
+			whereParam = append(whereParam, fmt.Sprintf(`TRY_CAST(t0."%s" AS BIGINT) BETWEEN ? AND ?`, yearCol))
+			whereDisplay = append(whereDisplay, fmt.Sprintf(`TRY_CAST(t0."%s" AS BIGINT) BETWEEN %d AND %d`, yearCol, plan.YearStart, plan.YearEnd))
 			args = append(args, plan.YearStart, plan.YearEnd)
 		case plan.YearStart > 0:
-			whereParam = append(whereParam, fmt.Sprintf(`CAST(t0."%s" AS BIGINT) = ?`, yearCol))
-			whereDisplay = append(whereDisplay, fmt.Sprintf(`CAST(t0."%s" AS BIGINT) = %d`, yearCol, plan.YearStart))
+			whereParam = append(whereParam, fmt.Sprintf(`TRY_CAST(t0."%s" AS BIGINT) = ?`, yearCol))
+			whereDisplay = append(whereDisplay, fmt.Sprintf(`TRY_CAST(t0."%s" AS BIGINT) = %d`, yearCol, plan.YearStart))
 			args = append(args, plan.YearStart)
 		}
 	}
@@ -662,9 +665,343 @@ func assembleSQL(plan *QueryPlan, tableAliases map[string]string) error {
 	return nil
 }
 
+// buildCrossScopePlan plans a deterministic UNION ALL query comparing Chinese
+// province(s) against foreign country(ies) (e.g., "广西和泰国甘蔗产量对比"),
+// normalizing units across both scopes without dropping either side.
+func buildCrossScopePlan(registry *Registry, intent *ParsedIntent) (*QueryPlan, error) {
+	provIntent := *intent
+	provIntent.Scope = ScopeChinaProvince
+	provIntent.Regions = append([]string(nil), intent.Provinces...)
+	provIntent.Countries = nil
+	provIntent.CrossScopeCountries = nil
+
+	provCandidates := selectCandidateTables(registry, &provIntent)
+	if len(provCandidates) == 0 {
+		return nil, fmt.Errorf("no provincial table for crop=%s", intent.Crop)
+	}
+	provAnchor, provOwners, provJoins, err := resolveTablesAndJoins(registry, provCandidates, &provIntent)
+	if err != nil {
+		return nil, err
+	}
+
+	countryScope := ScopeGlobalCountry
+	if allASEAN(intent.CrossScopeCountries) && hasScopeTable(registry, ScopeASEANCountry, intent.Crop) {
+		countryScope = ScopeASEANCountry
+	}
+	ctryIntent := *intent
+	ctryIntent.Scope = countryScope
+	ctryIntent.Regions = append([]string(nil), intent.CrossScopeCountries...)
+	ctryIntent.Provinces = nil
+	ctryIntent.ProvinceCue = false
+	ctryIntent.CrossScopeCountries = nil
+
+	ctryCandidates := selectCandidateTables(registry, &ctryIntent)
+	if len(ctryCandidates) == 0 {
+		return nil, fmt.Errorf("no country table for scope=%s crop=%s", countryScope, intent.Crop)
+	}
+	ctryAnchor, ctryOwners, ctryJoins, err := resolveTablesAndJoins(registry, ctryCandidates, &ctryIntent)
+	if err != nil {
+		return nil, err
+	}
+
+	provAliases := map[string]string{provAnchor.Name: "p0"}
+	ctryAliases := map[string]string{ctryAnchor.Name: "c0"}
+	usedTables := []*TableSpec{provAnchor}
+	usedNames := []string{provAnchor.Name}
+	seenUsed := map[string]bool{provAnchor.Name: true}
+	var joinPath []string
+
+	addLegJoins := func(steps []JoinStep, aliases map[string]string, prefix string) error {
+		idx := 1
+		for _, st := range steps {
+			if _, exists := aliases[st.ToTable]; !exists {
+				aliases[st.ToTable] = fmt.Sprintf("%s%d", prefix, idx)
+				idx++
+			}
+			tbl, ok := registry.Table(st.ToTable)
+			if !ok {
+				return fmt.Errorf("joined table %q not found in registry", st.ToTable)
+			}
+			if !seenUsed[tbl.Name] {
+				seenUsed[tbl.Name] = true
+				usedTables = append(usedTables, tbl)
+				usedNames = append(usedNames, tbl.Name)
+			}
+			keyStrs := make([]string, len(st.Keys))
+			for i, kp := range st.Keys {
+				keyStrs[i] = fmt.Sprintf("%s.%s=%s.%s", st.FromTable, kp.LeftColumn, st.ToTable, kp.RightColumn)
+			}
+			joinPath = append(joinPath, fmt.Sprintf("%s %s JOIN %s ON (%s)", st.FromTable, st.JoinType, st.ToTable, strings.Join(keyStrs, " AND ")))
+		}
+		return nil
+	}
+	if err := addLegJoins(provJoins, provAliases, "p"); err != nil {
+		return nil, err
+	}
+	if !seenUsed[ctryAnchor.Name] {
+		seenUsed[ctryAnchor.Name] = true
+		usedTables = append(usedTables, ctryAnchor)
+		usedNames = append(usedNames, ctryAnchor.Name)
+	}
+	if err := addLegJoins(ctryJoins, ctryAliases, "c"); err != nil {
+		return nil, err
+	}
+	joinPath = append(joinPath, fmt.Sprintf("%s UNION ALL %s", provAnchor.Name, ctryAnchor.Name))
+
+	effMin, effMax := computeEffectiveYearCoverage(usedTables)
+	source := buildSourceAttribution(usedTables, effMin, effMax)
+
+	plan := &QueryPlan{
+		Intent:      intent,
+		AnchorTable: provAnchor,
+		TablesUsed:  usedTables,
+		JoinPath:    joinPath,
+		Source:      source,
+	}
+
+	hasYear := provAnchor.Dimensions.Year != "" && ctryAnchor.Dimensions.Year != ""
+	if hasYear && effMin > 0 && effMax > 0 {
+		if outOfRange, note, span, yStart, yEnd, yList := resolveYearWindow(intent, effMin, effMax); outOfRange {
+			plan.OutOfRange = true
+			plan.Source.RequestedYearSpan = span
+			plan.Source.CoverageNote = note
+			return plan, nil
+		} else {
+			plan.YearStart = yStart
+			plan.YearEnd = yEnd
+			plan.Years = yList
+			plan.Source.RequestedYearSpan = span
+			plan.Source.CoverageNote = note
+		}
+	}
+
+	// Align target units across both legs so UNION ALL columns share identical units.
+	sharedTargets := make(map[MetricKind]Unit, len(intent.Metrics))
+	for _, kind := range intent.Metrics {
+		if reqU, ok := intent.TargetUnits[kind]; ok && reqU != "" {
+			sharedTargets[kind] = reqU
+			continue
+		}
+		po := provOwners[kind]
+		if po.Table != nil {
+			sharedTargets[kind] = po.Table.Metrics[kind].Unit
+		} else {
+			sharedTargets[kind] = UnitTonPerHa
+		}
+	}
+	provIntent.TargetUnits = sharedTargets
+	ctryIntent.TargetUnits = sharedTargets
+
+	provSelects, provConv, err := buildMetricSelects(registry, provAliases, provOwners, &provIntent)
+	if err != nil {
+		return nil, err
+	}
+	ctrySelects, ctryConv, err := buildMetricSelects(registry, ctryAliases, ctryOwners, &ctryIntent)
+	if err != nil {
+		return nil, err
+	}
+	plan.MetricSelects = provSelects
+	plan.UnitConversions = append(append([]UnitConversionRecord(nil), provConv...), ctryConv...)
+
+	unitNotes := make([]string, 0, len(provSelects))
+	for _, ms := range provSelects {
+		unitNotes = append(unitNotes, fmt.Sprintf("%s=%s", ms.Alias, UnitDisplayLabel(ms.Unit)))
+	}
+	plan.Source.UnitPolicy = strings.Join(unitNotes, ", ")
+
+	hasCrop := intent.Crop != "" || (provAnchor.Dimensions.Crop != "" && ctryAnchor.Dimensions.Crop != "")
+	isAgg := intent.Operation == OpAggregate && (intent.AggFunc == "SUM" || intent.AggFunc == "AVG")
+
+	buildLegSQL := func(anchor *TableSpec, baseAlias string, aliases map[string]string, steps []JoinStep, selects []MetricSelect, regions []string) (string, string, []any, error) {
+		regCol := anchor.Dimensions.PrimaryRegionColumn()
+		if regCol == "" {
+			return "", "", nil, fmt.Errorf("table %s lacks region column for cross-scope comparison", anchor.Name)
+		}
+		var proj []string
+		proj = append(proj, fmt.Sprintf(`CAST(%s."%s" AS VARCHAR) AS "region"`, baseAlias, regCol))
+		if hasCrop {
+			if anchor.Dimensions.Crop != "" {
+				proj = append(proj, fmt.Sprintf(`CAST(%s."%s" AS VARCHAR) AS "crop"`, baseAlias, anchor.Dimensions.Crop))
+			} else {
+				proj = append(proj, fmt.Sprintf(`'%s' AS "crop"`, escapeSQLLiteral(intent.Crop)))
+			}
+		}
+		if hasYear {
+			proj = append(proj, fmt.Sprintf(`TRY_CAST(%s."%s" AS BIGINT) AS "year"`, baseAlias, anchor.Dimensions.Year))
+		}
+		for _, ms := range selects {
+			proj = append(proj, fmt.Sprintf(`%s AS "%s"`, ms.SQLExpr, ms.Alias))
+		}
+
+		var fb strings.Builder
+		fb.WriteString(fmt.Sprintf(`FROM "%s" AS %s`, anchor.Name, baseAlias))
+		for _, st := range steps {
+			fa := aliases[st.FromTable]
+			ta := aliases[st.ToTable]
+			conds := make([]string, len(st.Keys))
+			for i, kp := range st.Keys {
+				conds[i] = fmt.Sprintf(`%s."%s" = %s."%s"`, fa, kp.LeftColumn, ta, kp.RightColumn)
+			}
+			fb.WriteString(fmt.Sprintf(` %s JOIN "%s" AS %s ON %s`, st.JoinType, st.ToTable, ta, strings.Join(conds, " AND ")))
+		}
+
+		var wp, wd []string
+		var legArgs []any
+		if anchor.Dimensions.Crop != "" && intent.Crop != "" {
+			wp = append(wp, fmt.Sprintf(`LOWER(CAST(%s."%s" AS VARCHAR)) = ?`, baseAlias, anchor.Dimensions.Crop))
+			wd = append(wd, fmt.Sprintf(`LOWER(CAST(%s."%s" AS VARCHAR)) = '%s'`, baseAlias, anchor.Dimensions.Crop, escapeSQLLiteral(strings.ToLower(intent.Crop))))
+			legArgs = append(legArgs, strings.ToLower(intent.Crop))
+		}
+		if len(regions) > 0 {
+			var expanded []string
+			seen := map[string]bool{}
+			for _, r := range regions {
+				for _, a := range RegionLookupAliases(r) {
+					if !seen[a] {
+						seen[a] = true
+						expanded = append(expanded, a)
+					}
+				}
+			}
+			ph := make([]string, len(expanded))
+			qt := make([]string, len(expanded))
+			for i, v := range expanded {
+				ph[i] = "?"
+				qt[i] = "'" + escapeSQLLiteral(v) + "'"
+				legArgs = append(legArgs, v)
+			}
+			wp = append(wp, fmt.Sprintf(`LOWER(CAST(%s."%s" AS VARCHAR)) IN (%s)`, baseAlias, regCol, strings.Join(ph, ", ")))
+			wd = append(wd, fmt.Sprintf(`LOWER(CAST(%s."%s" AS VARCHAR)) IN (%s)`, baseAlias, regCol, strings.Join(qt, ", ")))
+		}
+		if hasYear {
+			yc := anchor.Dimensions.Year
+			switch {
+			case len(plan.Years) > 0:
+				ph := make([]string, len(plan.Years))
+				qs := make([]string, len(plan.Years))
+				for i, y := range plan.Years {
+					ph[i] = "?"
+					qs[i] = strconv.Itoa(y)
+					legArgs = append(legArgs, y)
+				}
+				wp = append(wp, fmt.Sprintf(`TRY_CAST(%s."%s" AS BIGINT) IN (%s)`, baseAlias, yc, strings.Join(ph, ", ")))
+				wd = append(wd, fmt.Sprintf(`TRY_CAST(%s."%s" AS BIGINT) IN (%s)`, baseAlias, yc, strings.Join(qs, ", ")))
+			case plan.YearStart > 0 && plan.YearEnd > plan.YearStart:
+				wp = append(wp, fmt.Sprintf(`TRY_CAST(%s."%s" AS BIGINT) BETWEEN ? AND ?`, baseAlias, yc))
+				wd = append(wd, fmt.Sprintf(`TRY_CAST(%s."%s" AS BIGINT) BETWEEN %d AND %d`, baseAlias, yc, plan.YearStart, plan.YearEnd))
+				legArgs = append(legArgs, plan.YearStart, plan.YearEnd)
+			case plan.YearStart > 0:
+				wp = append(wp, fmt.Sprintf(`TRY_CAST(%s."%s" AS BIGINT) = ?`, baseAlias, yc))
+				wd = append(wd, fmt.Sprintf(`TRY_CAST(%s."%s" AS BIGINT) = %d`, baseAlias, yc, plan.YearStart))
+				legArgs = append(legArgs, plan.YearStart)
+			}
+		}
+
+		render := func(w []string) string {
+			s := "SELECT " + strings.Join(proj, ", ") + " " + fb.String()
+			if len(w) > 0 {
+				s += " WHERE " + strings.Join(w, " AND ")
+			}
+			return s
+		}
+		return render(wp), render(wd), legArgs, nil
+	}
+
+	pParam, pDisp, pArgs, err := buildLegSQL(provAnchor, "p0", provAliases, provJoins, provSelects, intent.Provinces)
+	if err != nil {
+		return nil, err
+	}
+	cParam, cDisp, cArgs, err := buildLegSQL(ctryAnchor, "c0", ctryAliases, ctryJoins, ctrySelects, intent.CrossScopeCountries)
+	if err != nil {
+		return nil, err
+	}
+
+	var cols []ResultColumn
+	var outerSelect []string
+	var groupBy []string
+	outerSelect = append(outerSelect, `u."region" AS "region"`)
+	cols = append(cols, ResultColumn{Key: "region", Label: "地区", Type: "string"})
+	if isAgg {
+		groupBy = append(groupBy, `u."region"`)
+	}
+	if hasCrop {
+		outerSelect = append(outerSelect, `u."crop" AS "crop"`)
+		cols = append(cols, ResultColumn{Key: "crop", Label: "作物", Type: "string"})
+		if isAgg {
+			groupBy = append(groupBy, `u."crop"`)
+		}
+	}
+	if hasYear && !isAgg {
+		outerSelect = append(outerSelect, `u."year" AS "year"`)
+		cols = append(cols, ResultColumn{Key: "year", Label: "年份", Type: "integer"})
+	}
+	for _, ms := range provSelects {
+		expr := fmt.Sprintf(`u."%s"`, ms.Alias)
+		if isAgg {
+			expr = fmt.Sprintf(`%s(u."%s")`, intent.AggFunc, ms.Alias)
+		}
+		outerSelect = append(outerSelect, fmt.Sprintf(`%s AS "%s"`, expr, ms.Alias))
+		cols = append(cols, ResultColumn{
+			Key:   ms.Alias,
+			Label: ms.Label,
+			Unit:  UnitDisplayLabel(ms.Unit),
+			Type:  "number",
+		})
+	}
+	plan.Columns = cols
+
+	dir := "DESC"
+	if intent.SortAsc {
+		dir = "ASC"
+	}
+	primaryAlias := ""
+	if len(provSelects) > 0 {
+		primaryAlias = provSelects[0].Alias
+	}
+	orderBy := ""
+	switch intent.Operation {
+	case OpTrend:
+		if hasYear {
+			orderBy = `ORDER BY "year" ASC, "region" ASC`
+		}
+	default:
+		if primaryAlias != "" {
+			if hasYear && !isAgg {
+				orderBy = fmt.Sprintf(`ORDER BY "%s" %s NULLS LAST, "year" DESC`, primaryAlias, dir)
+			} else {
+				orderBy = fmt.Sprintf(`ORDER BY "%s" %s NULLS LAST`, primaryAlias, dir)
+			}
+		}
+	}
+	limit := intent.Limit
+	if limit <= 0 {
+		limit = 20
+	}
+	wrapOuter := func(leftSQL, rightSQL string) string {
+		s := fmt.Sprintf("SELECT %s FROM (%s UNION ALL %s) AS u", strings.Join(outerSelect, ", "), leftSQL, rightSQL)
+		if len(groupBy) > 0 {
+			s += " GROUP BY " + strings.Join(groupBy, ", ")
+		}
+		if orderBy != "" {
+			s += " " + orderBy
+		}
+		s += fmt.Sprintf(" LIMIT %d", limit)
+		return s
+	}
+
+	plan.SQL = wrapOuter(pParam, cParam)
+	plan.Args = append(append([]any(nil), pArgs...), cArgs...)
+	plan.DisplaySQL = wrapOuter(pDisp, cDisp)
+
+	if err := ValidateReadOnlySQL(plan.DisplaySQL, usedNames); err != nil {
+		return nil, fmt.Errorf("SQL safety validation failed: %w", err)
+	}
+	return plan, nil
+}
+
 var (
 	forbiddenSQLTokenRe = regexp.MustCompile(`(?i)\b(drop|delete|insert|update|create|alter|truncate|replace|copy|attach|detach|pragma|call|load|install|export|import|execute|grant|revoke)\b`)
-	tableRefRe          = regexp.MustCompile(`(?i)\b(?:from|join)\s+"?([A-Za-z_][A-Za-z0-9_]*)"?`)
+	tableRefRe          = regexp.MustCompile(`(?i)\b(?:from|join)\s+(?:"((?:[^"]|"")+)"|([A-Za-z_][A-Za-z0-9_]*))`)
 )
 
 // ValidateReadOnlySQL strictly guards against DDL/DML, stacked statements,
@@ -677,17 +1014,22 @@ func ValidateReadOnlySQL(sqlText string, allowedTables []string) error {
 	if !strings.HasPrefix(strings.ToUpper(trimmed), "SELECT ") {
 		return errors.New("only SELECT statements are permitted")
 	}
-	// Strip single-quoted string literals before checking comments/semicolons/keywords.
-	scrubbed := stripSingleQuotedLiterals(trimmed)
-	if strings.Contains(scrubbed, ";") || strings.Contains(scrubbed, "--") || strings.Contains(scrubbed, "/*") {
+	// Strip single-quoted string literals while retaining double-quoted identifiers for table checks.
+	noSingleQuotes := stripSingleQuotedLiterals(trimmed)
+	// Strip both single-quoted string literals and double-quoted identifiers (with "" escapes)
+	// so identifier aliases such as AS "export" / AS "import" never false-trigger keyword checks,
+	// while raw unquoted EXPORT / IMPORT / DROP / ATTACH statements remain strictly forbidden.
+	unquoted := stripSQLQuotedStringsAndIdentifiers(trimmed)
+	if strings.Contains(unquoted, ";") || strings.Contains(unquoted, "--") || strings.Contains(unquoted, "/*") {
 		return errors.New("stacked statements or SQL comments are forbidden")
 	}
-	if forbiddenSQLTokenRe.MatchString(scrubbed) {
-		return fmt.Errorf("forbidden non-read-only keyword detected in SQL: %s", scrubbed)
+	if forbiddenSQLTokenRe.MatchString(unquoted) {
+		return fmt.Errorf("forbidden non-read-only keyword detected in SQL: %s", unquoted)
 	}
-	lowerScrubbed := strings.ToLower(scrubbed)
+	lowerNoSingle := strings.ToLower(noSingleQuotes)
+	lowerUnquoted := strings.ToLower(unquoted)
 	for _, dangerFn := range []string{"read_csv", "read_parquet", "read_json", "read_xlsx", "glob(", "httpfs"} {
-		if strings.Contains(lowerScrubbed, dangerFn) {
+		if strings.Contains(lowerNoSingle, dangerFn) || strings.Contains(lowerUnquoted, dangerFn) {
 			return fmt.Errorf("forbidden function %q in read-only query", dangerFn)
 		}
 	}
@@ -696,11 +1038,19 @@ func ValidateReadOnlySQL(sqlText string, allowedTables []string) error {
 		for _, t := range allowedTables {
 			allow[strings.ToLower(t)] = true
 		}
-		for _, m := range tableRefRe.FindAllStringSubmatch(scrubbed, -1) {
-			ref := strings.ToLower(m[1])
-			if !allow[ref] {
-				return fmt.Errorf("table %q is not in allowed registered table list", m[1])
+		seenRefs := 0
+		for _, m := range tableRefRe.FindAllStringSubmatch(noSingleQuotes, -1) {
+			rawIdent := m[2]
+			if m[1] != "" {
+				rawIdent = strings.ReplaceAll(m[1], `""`, `"`)
 			}
+			if !allow[strings.ToLower(rawIdent)] {
+				return fmt.Errorf("table %q is not in allowed registered table list", rawIdent)
+			}
+			seenRefs++
+		}
+		if seenRefs == 0 {
+			return errors.New("query does not reference any allowed registered table")
 		}
 	}
 	return nil
@@ -723,6 +1073,32 @@ func stripSingleQuotedLiterals(s string) string {
 		if !inQuote {
 			out.WriteByte(ch)
 		}
+	}
+	return out.String()
+}
+
+func stripSQLQuotedStringsAndIdentifiers(s string) string {
+	var out strings.Builder
+	var quoteChar byte
+	for i := 0; i < len(s); i++ {
+		ch := s[i]
+		if quoteChar != 0 {
+			if ch == quoteChar {
+				if i+1 < len(s) && s[i+1] == quoteChar {
+					i++ // Escaped '' or ""
+					continue
+				}
+				quoteChar = 0
+				out.WriteByte(' ')
+			}
+			continue
+		}
+		if ch == '\'' || ch == '"' {
+			quoteChar = ch
+			out.WriteByte(' ')
+			continue
+		}
+		out.WriteByte(ch)
 	}
 	return out.String()
 }

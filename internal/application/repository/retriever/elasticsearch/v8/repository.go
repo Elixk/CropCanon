@@ -381,6 +381,11 @@ func (e *elasticsearchRepository) getBaseConds(params typesLocal.RetrieveParams)
 			TermsQuery: map[string]types.TermsQueryField{e.idField("knowledge_id"): params.ExcludeKnowledgeIDs},
 		}})
 	}
+	if len(params.ExcludeTagIDs) > 0 {
+		mustNot = append(mustNot, types.Query{Terms: &types.TermsQuery{
+			TermsQuery: map[string]types.TermsQueryField{e.idField("tag_id"): params.ExcludeTagIDs},
+		}})
+	}
 	if len(params.ExcludeChunkIDs) > 0 {
 		mustNot = append(mustNot, types.Query{Terms: &types.TermsQuery{
 			TermsQuery: map[string]types.TermsQueryField{e.idField("chunk_id"): params.ExcludeChunkIDs},

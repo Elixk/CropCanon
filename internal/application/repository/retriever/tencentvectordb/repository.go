@@ -522,6 +522,9 @@ func (r *repository) baseFilter(params types.RetrieveParams) *tcvectordb.Filter 
 	if len(params.ExcludeKnowledgeIDs) > 0 {
 		conditions = append(conditions, tcvectordb.NotIn(fieldKnowledgeID, params.ExcludeKnowledgeIDs))
 	}
+	if len(params.ExcludeTagIDs) > 0 {
+		conditions = append(conditions, tcvectordb.NotIn(fieldTagID, params.ExcludeTagIDs))
+	}
 	if len(params.ExcludeChunkIDs) > 0 {
 		conditions = append(conditions, tcvectordb.NotIn(fieldChunkID, params.ExcludeChunkIDs))
 	}

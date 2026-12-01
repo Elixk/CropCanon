@@ -91,8 +91,8 @@ Every ingested `Knowledge` document and recalled `SearchResult.Metadata` exposes
 
 - **Database Quarantine Enforcement**: All chunks and embeddings of a `parse_risk=true` document are bound to `tag_id = "parse_risk"`.
 - **Hybrid Search & Chat Audit Mode (`audit_mode`)**:
-  - When `audit_mode: false` (default): `ExcludeTagIDs` automatically includes `"parse_risk"` and is pushed down into both PostgreSQL ParadeDB BM25 (`KeywordsRetrieve`) and `pgvector` (`VectorRetrieve`) `WHERE` clauses prior to `LIMIT`, guaranteeing zero leakage.
-  - When `audit_mode: true`: `"parse_risk"` is not excluded, and recalled results include `metadata.parse_risk = "true"`, `metadata.parse_quality_score`, and `metadata.risk_reasons`.
+  - When `audit_mode: false` (default): `ExcludeTagIDs` automatically includes `"parse_risk"` and is pushed down into both PostgreSQL ParadeDB BM25 (`KeywordsRetrieve`) and `pgvector` (`VectorRetrieve`) `WHERE` clauses prior to `LIMIT` (plus SQLite/other retriever drivers and defense-in-depth post-filtering in `assembleSearchResults`), guaranteeing zero leakage.
+  - When `audit_mode: true`: `"parse_risk"` is not excluded, and recalled results include `metadata.parse_risk = "true"`, `metadata.parse_quality_score`, and `metadata.risk_reasons`. Requests setting `audit_mode: true` on `POST /api/v1/knowledge-bases/:id/hybrid-search` or chat endpoints require workspace `Admin+`, KB creator `Contributor+`, or `FullAccess`/`Ingest` API key privileges (regular viewers receive `403 Forbidden`).
 - **External Parser Engines (`GET /api/v1/system/parser-engines` & `POST /api/v1/system/parser-engines/check`)**: Exposes `grobid` (`internal/infrastructure/docparser/grobid_converter.go`, TEI XML academic structure & `References` stripping) and `mineru` alongside `docreader`.
 - **On-Demand Visual Page Inspection Tool (`read_vision_page` in `internal/agent/tools/read_vision_page.go`)**:
   - Input schema (`ReadVisionPageInput`): `{"id": "doc://1 or knowledge_id", "page": 3, "question": "Verify Table 2 sucrose values"}` (`id` and `page` required).
@@ -102,7 +102,9 @@ Every ingested `Knowledge` document and recalled `SearchResult.Metadata` exposes
 
 ## 3. M3 — Multi-Crop Domain Routing, `[S1]` Evidence Registry & Dual-Stage Verification
 
-### 3.1 Request Controls (`PipelineRequest` / `SearchParams`)
+### 3.1 Request Controls (`CreateKnowledgeQARequest` / `PipelineRequest` / `SearchParams`)
+
+Both `POST /api/v1/knowledge-chat/:session_id` (`CreateKnowledgeQARequest`) and `POST /api/v1/knowledge-bases/:id/hybrid-search` (`SearchParams`) accept the CropCanon domain controls below (`audit_mode: true` is RBAC-gated to workspace `Admin+`, KB creator `Contributor+`, or `FullAccess`/`Ingest` API keys):
 
 ```json
 {
@@ -167,7 +169,7 @@ Emitted at the end of a RAG answer turn by `PluginAnswerVerify` (`internal/appli
 
 - **Tri-State `data.verification.status` Enum**: `"supported"` | `"unsupported"` | `"abstained"`
 - **`data.verification.conflicts[].type` Enum**: `"quote_mismatch"` | `"numeric_mismatch"` | `"magnitude_error"` | `"anchor_mismatch"` | `"negation_flip"` | `"undisclosed_as_zero"` | `"missing_evidence"` | `"lettucedetect_span"`
-- **Abstention Reference Clearing**: When `abstained: true` or `citations_cleared: true`, `AgentStreamHandler.handleVerification` clears `KnowledgeReferences` on the assistant message so unverified citations never leak.
+- **Abstention Reference Clearing**: When `abstained: true` or `citations_cleared: true`, `AgentStreamHandler.handleVerification` clears `KnowledgeReferences` on the assistant message and emits a cleared `response_type: "references"` SSE event (`references: []`) so unverified citations never leak to live clients or persisted history.
 - **Source Locators (`source_locators` in `internal/types/source_locator.go`)**: Stored on chunk rows (`chunks.source_locators`) and surfaced in citation references with `type`, `page` (1-based), `bbox: [x0, y0, x1, y1]` (normalized `[0, 1]` fractions), and `quote` for PDF.js drawer highlighting.
 - **Document Outline Tool (`doc_outline` in `internal/agent/tools/doc_outline.go`)**:
   - Input schema (`DocOutlineInput`): `{"id": "doc://1 or knowledge_id", "section": "2.1", "max_depth": 4}` (`id` required).
@@ -276,7 +278,7 @@ When `PluginDataAnalysis` matches a structured agricultural statistics query (`i
 - **Endpoints (`internal/router/routes_graph.go`)**:
   - `POST /api/v1/knowledge-bases/:id/graph-insights` (`Viewer+` + `KBAccessRead("id")`, API key capability `retrieve`)
   - `POST /api/v1/graph-insights` (`Viewer+`, API key capability `retrieve`, resolves KB access from `knowledge_base_id` when supplied)
-- **Handler**: `internal/handler/graph_search.go` (`GraphSearchHandler.AnalyzeAgronomicInsights`)
+- **Handler**: `internal/handler/graph_search.go` (`GraphSearchHandler.AnalyzeAgronomicInsights`) — prunes graph nodes and edges whose backing chunks are deleted or disabled via `GetGraphSourceChunks` (matching `graphSearchService.Search` liveness) and excludes non-agronomic tags (`Person`, `Organization`, `Author`, `Institution`) via `graphinsights.IsKnownNonAgronomicTag`.
 - **Request (`AgronomicGraphInsightsRequest`)**:
 
 ```json
@@ -305,6 +307,7 @@ When `PluginDataAnalysis` matches a structured agricultural statistics query (`i
   "success": true,
   "data": {
     "knowledge_base_id": "kb-sugarcane-01",
+    "truncated": false,
     "snapshot": {
       "nodes": [
         { "id": "n1", "title": "ROC22", "type": "Cultivar", "description": "高糖主栽甘蔗品种" },
@@ -376,19 +379,21 @@ When `PluginDataAnalysis` matches a structured agricultural statistics query (`i
 }
 ```
 
+  - Note: When KB graph projection hits safety caps (`maxNodes`, `maxEdges`, `maxPassages`), `data.truncated` is `true` and `data.truncation_reasons` (`string[]`, `omitempty`) lists each triggered bound.
+
 ### 5.3 Topic Wiki Lint, Patch Linkification & Query-to-Wiki Promotion
 
 - **Wiki Lint (`GET /api/v1/knowledgebase/:kb_id/wiki/lint`, `Viewer+` + `KBAccessRead("kb_id")`)**:
   - Issue Types (`WikiLintIssueType` in `internal/application/service/wiki_lint.go:22-31`):
-    - `"orphan_page"`, `"broken_link"`, `"stale_ref"`, `"missing_cross_ref"`, `"empty_content"`, `"duplicate_slug"`
+    - `"orphan_page"`, `"broken_link"`, `"stale_ref"`, `"missing_cross_ref"`, `"empty_content"` (`utf8.RuneCountInString(content) < 50`), `"duplicate_slug"`
     - `"contradiction"` (`LintIssueContradiction`: detects conflicting agronomic numbers/units across Wiki pages for the same cultivar/trait)
     - `"outdated_standard"` (`LintIssueOutdatedStandard`: detects superseded agricultural standard codes e.g. `NY/T`, `GB/T`)
-  - Broken link issues populate `repair_candidates: ["slug-a", "slug-b"]` ranked by Levenshtein + CJK bigram similarity (`WikiLintIssue`: `type`, `severity`, `page_slug`, `target_slug`, `repair_candidates`, `description`, `auto_fixable`).
-- **Non-Destructive Patch Linkification (`POST /api/v1/knowledgebase/:kb_id/wiki/rebuild-links`, `internal/application/service/wiki_linkify.go`)**:
-  - Masks existing `[[...]]` links, Markdown links, headings, fenced/inline code, and citations before inserting `[[slug|display]]` wiki links without altering prose.
+  - Broken link issues populate `repair_candidates: ["slug-a", "slug-b"]` ranked by Levenshtein + CJK bigram similarity (`WikiLintIssue`: `type`, `severity`, `page_slug`, `target_slug`, `repair_candidates`, `description`, `auto_fixable`); `AutoFix` unwraps `[[target|display]]` broken links to their `display` text and propagates `RebuildLinks` errors.
+- **Non-Destructive Patch Linkification (`POST /api/v1/knowledgebase/:kb_id/wiki/rebuild-links`, `internal/application/service/wiki_linkify.go` & `wiki_page.go`)**:
+  - Masks existing `[[...]]` links, Markdown links/images, ATX headings (`# ...`), fenced/indented/inline code blocks, HTML tags/comments/anchors, and `[S1]`/`[1]` citations before inserting `[[slug|display]]` wiki links without altering prose; `RebuildLinks` persists `UpdateMeta` only when `OutLinks` or `InLinks` actually changed.
 - **Query-to-Wiki Promotion (`POST /api/v1/wiki/promote-qa` & `POST /api/v1/knowledgebase/:kb_id/wiki/promote-qa`)**:
   - Auth: `OwnedWikiKBOrAdmin` / `OwnedWikiKBFromBodyOrAdmin("knowledge_base_id")` + `KBAccessWrite` (`Contributor+` owner or `Admin+`; API key requires `ingest`).
-  - Rejects unverified (`verified: false` or `verification_status != "supported"`) or abstained (`abstained: true`) QA turns with `400 Bad Request`.
+  - Rejects unverified (`verified: false` or `verification_status` not in `{"supported", "verified", "passed"}`) or abstained (`abstained: true`) QA turns with `400 Bad Request`.
   - Request (`WikiPromoteQARequest`):
     ```json
     {
@@ -412,9 +417,10 @@ When `PluginDataAnalysis` matches a structured agricultural statistics query (`i
 ### 5.4 Compliant Academic Literature Connector (`internal/datasource/connector/academic/`)
 
 - **Connector Type**: `"academic"` (exposed via `GET /api/v1/datasource/types` and `POST /api/v1/datasource`)
-- **Strict Open Whitelist (`internal/datasource/connector/academic/records.go:19-68`)**:
-  - Metadata platforms (`platforms`): `"openalex"`, `"crossref"`, `"semantic_scholar"`, `"europe_pmc"`, `"pubmed"`, `"arxiv"`, `"journal_rss"`
-  - OA full-text providers: `"arxiv"`, `"europe_pmc"`, `"pubmed"`, `"unpaywall"` (with `unpaywall_email`), `"openaire"`, `"openalex"`, `"crossref"`, `"pmc"`
+- **Strict Open Whitelist & Outbound SSRF Hardening (`internal/datasource/connector/academic/records.go` & `connector.go`)**:
+  - Metadata platforms (`platforms`): `"openalex"`, `"crossref"`, `"semantic_scholar"` (Semantic Scholar Graph API), `"europe_pmc"` / `"pubmed"` (Europe PMC REST API), `"arxiv"` (arXiv Atom 1.0 XML), `"journal_rss"`
+  - OA full-text providers: `"arxiv"`, `"europe_pmc"`, `"pubmed"`, `"unpaywall"` (v2 OA lookup when `unpaywall_email` is configured), `"openaire"`, `"openalex"`, `"crossref"`, `"pmc"`
+  - All outbound requests execute via `datasource.NewConnectorHTTPClient` with SSRF validation (`datasource.ValidateConnectorBaseURL` + `utils.ValidateURLForSSRF` enforced on `endpoint_base_url`, `rss_feed_urls`, and `pdf_url` during both `Validate` and runtime redirects) and a strict `32 MiB` (`maxPDFBytes + 1`) body cap.
 - **Connector Config Schema (`academic.Config`)**:
   ```json
   {
@@ -426,10 +432,10 @@ When `PluginDataAnalysis` matches a structured agricultural statistics query (`i
     "rss_feed_urls": ["https://example.org/agronomy-journal/rss.xml"]
   }
   ```
-- **Fetched Item Metadata (`records.go:29-37`)**:
-  - Canonical `ExternalID`: `doi:<normalized_doi>` -> `arxiv:<id>` -> `pmid:<id>`
-  - `metadata.access_status`: `"open_access"` or `"needs_institution"` (when closed-access or an HTML paywall/landing page is intercepted; metadata and abstract are preserved without failing the sync batch).
-  - `metadata.pdf_verification_status`: `"verified"` | `"not_checked"` | `"rejected_not_pdf"` | `"rejected_title_mismatch"` (plus `metadata.pdf_sha256` when verified).
+- **Fetched Item Metadata (`records.go`)**:
+  - Canonical `ExternalID`: `doi:<normalized_doi>` -> `arxiv:<id>` -> `pmid:<id>`; incremental sync checks `seen_fingerprints` on metadata prior to downloading OA PDFs.
+  - `metadata.access_status`: `"open_access"` or `"needs_institution"` (when closed-access, OA PDF download fails, or `VerifyOAPDF` rejects an HTML paywall/interstitial or invalid PDF; metadata and abstract are preserved with cleared `pdf_url`/full-text bytes without failing the sync batch).
+  - `metadata.pdf_verification_status`: `"verified"` | `"not_checked"` | `"rejected_not_pdf"` | `"rejected_title_mismatch"` (supports UTF-16BE/UTF-16LE `/Title` strings and bounded `FlateDecode` stream decompression; populates `metadata.pdf_sha256` when verified).
   - `metadata.field_sources`: JSON-serialized map of field name (`title`, `abstract`, `doi`, `pdf_url`, etc.) to `[]FieldSourceProvenance` (`platform`, `source_url`, `checked_at`, `evidence_type`).
 
 ---
@@ -438,17 +444,21 @@ When `PluginDataAnalysis` matches a structured agricultural statistics query (`i
 
 ### 6.1 Persistent Evaluation & Cross-Version Regression API (`internal/handler/evaluation.go`)
 
-- **Database Tables**: `evaluation_runs` and `evaluation_case_results` (PostgreSQL migration `000135_evaluation_runs` & SQLite migration `000052_evaluation_runs`). `evaluationMemoryStorage` is retired; `DatasetService` scopes imported Agronomy Bench datasets per tenant (`<tenant_id>:<dataset_id>`).
+- **Database Tables**: `evaluation_runs` and `evaluation_case_results` (PostgreSQL migration `000135_evaluation_runs` & SQLite migration `000052_evaluation_runs`). `evaluationMemoryStorage` is retired; `DatasetService` scopes imported Agronomy Bench datasets per tenant (`<tenant_id>:<dataset_id>`, with optional on-disk persistence via `CROP_EVAL_DATASET_DIR`).
+- **Execution & Error Semantics**:
+  - Evaluating an existing `knowledge_base_id` with zero inline dataset `passages` queries the caller's `knowledge_base_id` directly without creating or leaking an ephemeral `"evaluation"` KB; when inline `passages` are supplied, an ephemeral KB is created and cleaned up immediately via `defer`.
+  - `Stats` datasets (`dataset_format: "Stats"`) enable `DataAnalysisEnabled = true` and execute the `DATA_ANALYSIS` pipeline stage (`evalStatsPipeline`).
+  - Missing evaluation runs/datasets return `404 Not Found`, cross-tenant run reads/comparisons return `403 Forbidden`, and dataset import bodies above `32 MiB` return `413 Request Entity Too Large`.
 - **Endpoints** (all gated under `/api/v1/evaluation` with tenant isolation and API key capability `run_evaluations`):
 
 | Method & Path | RBAC Role | Purpose |
 |---|---|---|
-| `POST /api/v1/evaluation` | `Admin+` | Start an evaluation run against a dataset and knowledge base (`EvaluationRequest`: `dataset_id`, `knowledge_base_id`, `chat_id`, `rerank_id`) |
+| `POST /api/v1/evaluation` | `Admin+` | Start an evaluation run (`EvaluationRequest`: `dataset_id`, `knowledge_base_id`, `chat_id`, `rerank_id`, plus optional `version_tag`, `dataset_format`, `crop_scope`, `audit_mode`) |
 | `GET /api/v1/evaluation?task_id=<id>` | `Viewer+` | Retrieve persisted `EvaluationDetail` (including `AgronomyMetrics` & per-case `CaseResults[].PipelineTrace`) |
 | `GET /api/v1/evaluation/runs?dataset_id=<id>` | `Viewer+` | List persisted evaluation runs for the current tenant |
 | `GET /api/v1/evaluation/compare?base_run_id=<a>&target_run_id=<b>` | `Viewer+` | Compare two evaluation runs and return exact metric deltas & case regression diffs |
 | `POST /api/v1/evaluation/runs/compare` | `Viewer+` | Compare two evaluation runs via JSON body `{"base_run_id": "...", "target_run_id": "..."}` |
-| `POST /api/v1/evaluation/datasets/import` | `Admin+` | Import `SugarcaneLit` / `AgriLit` / `CropBridge` / `Stats` dataset (`ImportDatasetRequest`: `dataset_id`, `format`, `payload` or `cases`) |
+| `POST /api/v1/evaluation/datasets/import` | `Admin+` | Import `SugarcaneLit` / `AgriLit` / `CropBridge` / `Stats` dataset (`ImportDatasetRequest`: `dataset_id`, `format`, `payload` or `cases`; `32 MiB` max body) |
 
 - **`EvaluationDetail` Response Payload (`GET /api/v1/evaluation?task_id=<id>`)**:
 
@@ -598,14 +608,15 @@ When `PluginDataAnalysis` matches a structured agricultural statistics query (`i
 - **Endpoints** (API key capability `run_evaluations`, non-zero authenticated `tenant_id` required):
   - `POST /api/v1/cropcanon/book-distill` (alias `POST /api/v1/evaluation/book-distill`, `Admin+`)
   - `GET /api/v1/cropcanon/book-distill/:book_id/status` (alias `GET /api/v1/evaluation/book-distill/:book_id`, `Viewer+`)
-- **Multi-Tenant Isolation & Path Confinement**:
+- **Multi-Tenant Isolation, Concurrency & Body/Error Guards**:
   - Checkpoints are strictly server-managed under `<CROPCANON_BOOKDISTILL_CHECKPOINT_DIR>/tenant_<tenant_id>/<safe_book_id>.checkpoint.json` (defaulting to `<os.TempDir()>/cropcanon-bookdistill-checkpoints`), validated via `filepath.Abs` + `filepath.Rel` with traversal tokens stripped from `book_id` and `CheckpointState.tenant_id` verified fail-closed (`ErrTenantMismatch`) on load/resume.
-  - Client-supplied `checkpoint_dir` in either the JSON request body or URL query string is **explicitly rejected** with `400 Bad Request` (`"checkpoint_dir override is not permitted"`). Cross-tenant status lookups return `404 Not Found` / `403 Forbidden`.
+  - Concurrent `Distill` invocations on the same `(tenant_id, book_id)` are serialized across the entire run (`reset`, checkpoint load, page loop, periodic compression, and trailing compression), and checkpoints are written via unique `os.CreateTemp` files in `filepath.Dir(cpPath)` before atomic `os.Rename`.
+  - Request bodies are capped at `32 MiB` via `http.MaxBytesReader` (`413 Request Entity Too Large`). Client-supplied `checkpoint_dir` in either the JSON request body or URL query string is **explicitly rejected** with `400 Bad Request` (`"checkpoint_dir override is not permitted"`). `ErrTenantMismatch` maps to `403 Forbidden`, `ErrInvalidBookPath` / `ErrSHA256Mismatch` / `ErrInterrupted` / empty `pages` map to `400 Bad Request`, `context.Canceled` / `context.DeadlineExceeded` map to `504 Gateway Timeout`, and backend/IO failures map to `500 Internal Server Error`.
 - **Rolling Memory State Machine Invariants**:
   - `PrevTailRunes = 600` (`prev_tail_600`: trailing 600 runes of page `N-1`)
   - `RecentGistsWindow = 5` (`recent_gists`: last 5 non-empty page gists)
   - `RecentNotesWindow = 8` (`recent_notes`: last 8 agronomic notes)
-  - `CompressInterval = 20` (`running_understanding` folded every 20 pages, capped at `MaxUnderstandingRunes = 2500`)
+  - `CompressInterval = 20` (`running_understanding` folded every 20 pages, capped at `MaxUnderstandingRunes = 2500`; completed page state is persisted before surfacing any boundary compression error, and trailing notes are folded and saved atomically at end-of-book)
   - Atomic per-page JSON checkpoint verified by `content_sha256` on resume (`ErrSHA256Mismatch` if input changed without `reset: true`).
 - **Request (`DistillRequest` over HTTP)**:
   ```json

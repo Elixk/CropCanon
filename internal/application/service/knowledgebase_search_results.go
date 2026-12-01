@@ -15,7 +15,9 @@ import (
 func (s *knowledgeBaseService) processSearchResults(ctx context.Context,
 	chunks []*types.IndexWithScore,
 	skipEnrichment bool,
+	auditMode ...bool,
 ) ([]*types.SearchResult, error) {
+	allowParseRisk := len(auditMode) > 0 && auditMode[0]
 	if len(chunks) == 0 {
 		return nil, nil
 	}
@@ -46,12 +48,16 @@ func (s *knowledgeBaseService) processSearchResults(ctx context.Context,
 
 	// Build chunk map and collect enrichment IDs (parent, related, nearby)
 	chunkMap := make(map[string]*types.Chunk, len(allChunks))
+	primaryForEnrichment := make([]*types.Chunk, 0, len(allChunks))
 	for _, chunk := range allChunks {
 		chunkMap[chunk.ID] = chunk
+		if allowParseRisk || !isQuarantinedHit(chunk, knowledgeMap[chunk.KnowledgeID], "") {
+			primaryForEnrichment = append(primaryForEnrichment, chunk)
+		}
 	}
 
 	if !skipEnrichment {
-		additionalChunkIDs := s.collectEnrichmentChunkIDs(ctx, allChunks, index)
+		additionalChunkIDs := s.collectEnrichmentChunkIDs(ctx, primaryForEnrichment, index)
 		if len(additionalChunkIDs) > 0 {
 			logger.Infof(ctx, "Fetching %d additional chunks", len(additionalChunkIDs))
 			additionalChunks, err := s.listChunksByIDWithShared(ctx, tenantID, additionalChunkIDs)
@@ -64,7 +70,7 @@ func (s *knowledgeBaseService) processSearchResults(ctx context.Context,
 				// Second round: only needed when image chunks are among primary
 				// results (image → text resolved above, now text → parent_text).
 				// For normal text-only results this is a no-op.
-				if s.hasImageChunks(allChunks) {
+				if s.hasImageChunks(primaryForEnrichment) {
 					parentIDs := s.collectParentChunkIDs(additionalChunks, index)
 					if len(parentIDs) > 0 {
 						logger.Infof(ctx, "Fetching %d second-level parent chunks", len(parentIDs))
@@ -83,7 +89,7 @@ func (s *knowledgeBaseService) processSearchResults(ctx context.Context,
 	}
 
 	// Build final search results
-	searchResults := s.assembleSearchResults(ctx, chunks, chunkMap, knowledgeMap, index, skipEnrichment)
+	searchResults := s.assembleSearchResults(ctx, chunks, chunkMap, knowledgeMap, index, skipEnrichment, allowParseRisk)
 
 	// Results can come from org-shared KBs owned by another workspace; the
 	// chunks above were already permission checked, so look up their image
@@ -209,6 +215,21 @@ func (s *knowledgeBaseService) hasImageChunks(chunks []*types.Chunk) bool {
 	return false
 }
 
+// isQuarantinedHit reports whether a chunk, knowledge record, or raw index tag
+// belongs to a ParseRisk-quarantined document.
+func isQuarantinedHit(chunk *types.Chunk, knowledge *types.Knowledge, rawTagID string) bool {
+	if rawTagID == quarantine.ParseRiskTagID || rawTagID == types.DefaultParseRiskTagID {
+		return true
+	}
+	if chunk != nil && (chunk.TagID == quarantine.ParseRiskTagID || chunk.TagID == types.DefaultParseRiskTagID) {
+		return true
+	}
+	if knowledge != nil && quarantine.ExtractFromKnowledge(knowledge).ParseRisk {
+		return true
+	}
+	return false
+}
+
 // assembleSearchResults builds the final []*types.SearchResult from chunk data and knowledge data.
 // Primary results (from input chunks) are added first in order, then enrichment results.
 func (s *knowledgeBaseService) assembleSearchResults(
@@ -218,7 +239,9 @@ func (s *knowledgeBaseService) assembleSearchResults(
 	knowledgeMap map[string]*types.Knowledge,
 	idx *chunkIndex,
 	skipEnrichment bool,
+	auditMode ...bool,
 ) []*types.SearchResult {
+	allowParseRisk := len(auditMode) > 0 && auditMode[0]
 	var searchResults []*types.SearchResult
 	addedChunkIDs := make(map[string]bool)
 	const maxInvalidChunkLog = 8
@@ -245,9 +268,15 @@ func (s *knowledgeBaseService) assembleSearchResults(
 
 		score := idx.scores[chunk.ID]
 		if knowledge, ok := knowledgeMap[chunk.KnowledgeID]; ok {
+			if !allowParseRisk && isQuarantinedHit(chunk, knowledge, inputChunk.TagID) {
+				continue
+			}
 			matchType := idx.matchTypes[chunk.ID]
 			matchedContent := idx.matchedContents[chunk.ID]
 			result := s.buildSearchResult(chunk, knowledge, score, matchType, matchedContent)
+			if !allowParseRisk && quarantine.IsParseRiskResult(result) {
+				continue
+			}
 			result.VectorScore = idx.vectorScores[chunk.ID]
 			searchutil.CaptureImageEvidence(result)
 			searchResults = append(searchResults, result)
@@ -276,6 +305,9 @@ func (s *knowledgeBaseService) assembleSearchResults(
 			}
 
 			if knowledge, ok := knowledgeMap[chunk.KnowledgeID]; ok {
+				if !allowParseRisk && isQuarantinedHit(chunk, knowledge, "") {
+					continue
+				}
 				matchType := types.MatchTypeParentChunk
 				if specificType, exists := idx.matchTypes[chunkID]; exists {
 					matchType = specificType
@@ -284,7 +316,11 @@ func (s *knowledgeBaseService) assembleSearchResults(
 					continue
 				}
 				matchedContent := idx.matchedContents[chunkID]
-				searchResults = append(searchResults, s.buildSearchResult(chunk, knowledge, score, matchType, matchedContent))
+				res := s.buildSearchResult(chunk, knowledge, score, matchType, matchedContent)
+				if !allowParseRisk && quarantine.IsParseRiskResult(res) {
+					continue
+				}
+				searchResults = append(searchResults, res)
 			}
 		}
 	}

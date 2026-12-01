@@ -105,11 +105,37 @@ type qaRequestContext struct {
 	// resume continues a suspended run on assistantMessage instead of
 	// starting a turn.
 	resume *types.AgentResume
+
+	// CropCanon M3 retrieval & verification runtime overrides
+	qaRuntimeOpts types.QARuntimeOptions
 }
 
 // buildQARequest converts the qaRequestContext into a types.QARequest for service invocation.
 // steerSink rides along when the caller set one, so agent runs drain mid-run
 // message injections at round boundaries.
+func canCallerAuditQAParseRisk(c *gin.Context, ctx context.Context, sharedAgentReadOnly bool) bool {
+	if sharedAgentReadOnly {
+		return false
+	}
+	if scope, ok := types.TenantAPIKeyScopeFromContext(ctx); ok {
+		return scope.FullAccess || scope.HasCapability(types.APIKeyCapabilityIngest)
+	}
+	role := types.TenantRoleFromContext(ctx)
+	if !role.IsValid() && c != nil {
+		if raw, exists := c.Get(types.TenantRoleContextKey.String()); exists {
+			switch v := raw.(type) {
+			case types.TenantRole:
+				role = v
+			case string:
+				role = types.TenantRole(v)
+			}
+		}
+	}
+	if role == types.TenantRoleViewer {
+		return false
+	}
+	return !role.IsValid() || role.HasPermission(types.TenantRoleContributor)
+}
 // calledWithAPIKey reports an X-API-Key caller; the prompt endpoints are
 // closed to API keys, so such a caller cannot answer a question.
 func calledWithAPIKey(ctx context.Context) bool {
@@ -468,6 +494,19 @@ func (h *Handler) parseQARequest(c *gin.Context, logPrefix string) (*qaRequestCo
 
 	executionContext.LocalBrowserEnabled = request.LocalBrowserEnabled
 
+	wantsAuditMode := request.AuditMode ||
+		(customAgent != nil && customAgent.ID == types.BuiltinCropCanonParseRiskAuditID)
+	effectiveAuditMode := false
+	if wantsAuditMode {
+		if !canCallerAuditQAParseRisk(c, ctx, sharedAgentReadOnly) {
+			if request.AuditMode {
+				return nil, nil, errors.NewForbiddenError("audit_mode requires knowledge base contributor or admin privilege")
+			}
+		} else {
+			effectiveAuditMode = true
+		}
+	}
+
 	// Build request context
 	reqCtx := &qaRequestContext{
 		ctx:         ctx,
@@ -515,6 +554,12 @@ func (h *Handler) parseQARequest(c *gin.Context, logPrefix string) (*qaRequestCo
 		reqAgentEnabled:       request.AgentEnabled,
 		reqAgentID:            request.AgentID,
 		resourceRewriter:      resourceRewriter,
+		qaRuntimeOpts: types.QARuntimeOptions{
+			AuditMode:          effectiveAuditMode,
+			CropScope:          dedupRequestStrings(request.CropScope),
+			EnableMultiHop:     request.EnableMultiHop,
+			EnableVerification: request.EnableVerification,
+		},
 	}
 
 	return reqCtx, &request, nil
@@ -1544,15 +1589,16 @@ func (h *Handler) executeQA(reqCtx *qaRequestContext, mode qaMode, generateTitle
 
 		// Build QA request and invoke the appropriate service
 		qaReq := reqCtx.buildQARequest()
+		qaCtx := types.WithQARuntimeOptions(streamCtx.asyncCtx, reqCtx.qaRuntimeOpts)
 
 		var serviceErr error
 		var stageName string
 		if mode == qaModeNormal {
 			stageName = "knowledge_qa_execution"
-			serviceErr = h.sessionService.KnowledgeQA(streamCtx.asyncCtx, qaReq, streamCtx.eventBus)
+			serviceErr = h.sessionService.KnowledgeQA(qaCtx, qaReq, streamCtx.eventBus)
 		} else {
 			stageName = "agent_execution"
-			serviceErr = h.sessionService.AgentQA(streamCtx.asyncCtx, qaReq, streamCtx.eventBus)
+			serviceErr = h.sessionService.AgentQA(qaCtx, qaReq, streamCtx.eventBus)
 		}
 
 		if serviceErr != nil {

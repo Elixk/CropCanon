@@ -264,6 +264,21 @@ func AnnotateSearchResult(result *types.SearchResult, knowledge *types.Knowledge
 	}
 }
 
+// IsParseRiskResult reports whether a hydrated SearchResult carries a ParseRisk
+// quarantine marker via Metadata or QuarantineTagID.
+func IsParseRiskResult(result *types.SearchResult) bool {
+	if result == nil || len(result.Metadata) == 0 {
+		return false
+	}
+	if raw := strings.ToLower(strings.TrimSpace(result.Metadata[MetadataKeyParseRisk])); raw == "true" || raw == "1" || raw == "yes" {
+		return true
+	}
+	if strings.TrimSpace(result.Metadata[MetadataKeyQuarantineTagID]) == ParseRiskTagID {
+		return true
+	}
+	return false
+}
+
 func parseReasons(raw string) []string {
 	var list []string
 	if err := json.Unmarshal([]byte(raw), &list); err == nil {

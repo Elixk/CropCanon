@@ -176,6 +176,21 @@ func (s *sessionService) KnowledgeQA(
 	// Apply custom agent overrides (system prompt, temperature, retrieval params,
 	// rewrite, fallback, FAQ strategy, history turns)
 	s.applyAgentOverridesToChatManage(ctx, req.CustomAgent, chatManage)
+	if qaOpts, ok := types.QARuntimeOptionsFromContext(ctx); ok {
+		if qaOpts.AuditMode {
+			chatManage.AuditMode = true
+		}
+		if len(qaOpts.CropScope) > 0 {
+			chatManage.CropScope = append([]string(nil), qaOpts.CropScope...)
+		}
+		if qaOpts.EnableMultiHop != nil {
+			chatManage.EnableMultiHop = *qaOpts.EnableMultiHop
+		}
+		if qaOpts.EnableVerification != nil {
+			v := *qaOpts.EnableVerification
+			chatManage.EnableVerification = &v
+		}
+	}
 	applyRequestReasoningEffort(
 		req.ReasoningEffort, &chatManage.SummaryConfig.Thinking, &chatManage.SummaryConfig.ReasoningEffort,
 	)

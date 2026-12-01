@@ -159,25 +159,33 @@ func (t *ReadVisionPageTool) Execute(ctx context.Context, args json.RawMessage) 
 		tenantID = t.searchTargets.GetTenantIDForKB(knowledge.KnowledgeBaseID)
 	}
 
-	// Collect chunks on the requested page (text + image OCR/caption chunks)
+	// Collect chunks across all pages of the document (text + image OCR/caption chunks)
 	enabled := true
-	allChunks, _, listErr := t.chunkService.GetRepository().ListPagedChunksByKnowledgeID(
-		ctx,
-		tenantID,
-		knowledge.ID,
-		&types.Pagination{Page: 1, PageSize: 200},
-		[]types.ChunkType{
-			types.ChunkTypeText,
-			types.ChunkTypeImageOCR,
-			types.ChunkTypeImageCaption,
-		},
-		nil, "", "", "", "", &enabled,
-	)
-	if listErr != nil {
-		return &types.ToolResult{
-			Success: false,
-			Error:   fmt.Sprintf("failed to load chunks for page %d: %v", input.Page, listErr),
-		}, listErr
+	const visionPageChunkBatchSize = 200
+	var allChunks []*types.Chunk
+	for pageNum := 1; ; pageNum++ {
+		batch, total, listErr := t.chunkService.GetRepository().ListPagedChunksByKnowledgeID(
+			ctx,
+			tenantID,
+			knowledge.ID,
+			&types.Pagination{Page: pageNum, PageSize: visionPageChunkBatchSize},
+			[]types.ChunkType{
+				types.ChunkTypeText,
+				types.ChunkTypeImageOCR,
+				types.ChunkTypeImageCaption,
+			},
+			nil, "", "", "", "", &enabled,
+		)
+		if listErr != nil {
+			return &types.ToolResult{
+				Success: false,
+				Error:   fmt.Sprintf("failed to load chunks for page %d: %v", input.Page, listErr),
+			}, listErr
+		}
+		allChunks = append(allChunks, batch...)
+		if len(batch) < visionPageChunkBatchSize || (total > 0 && int64(len(allChunks)) >= total) {
+			break
+		}
 	}
 
 	var imageURLs []string
@@ -441,8 +449,12 @@ func firstNonEmptyString(vals ...string) string {
 }
 
 func truncateString(s string, maxLen int) string {
-	if len(s) <= maxLen {
+	if maxLen <= 0 {
+		return ""
+	}
+	runes := []rune(s)
+	if len(runes) <= maxLen {
 		return s
 	}
-	return s[:maxLen] + "..."
+	return string(runes[:maxLen]) + "..."
 }

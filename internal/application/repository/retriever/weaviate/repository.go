@@ -541,6 +541,12 @@ func (w *weaviateRepository) getBaseFilter(params types.RetrieveParams) *filters
 			WithOperator(filters.NotEqual).
 			WithValueText(params.ExcludeKnowledgeIDs...))
 	}
+	for _, tagID := range params.ExcludeTagIDs {
+		operands = append(operands, filters.Where().
+			WithPath([]string{fieldTagID}).
+			WithOperator(filters.NotEqual).
+			WithValueText(tagID))
+	}
 	if len(params.ExcludeChunkIDs) > 0 {
 		operands = append(operands, filters.Where().
 			WithPath([]string{fieldChunkID}).

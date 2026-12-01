@@ -60,6 +60,7 @@ import (
 	"github.com/Tencent/WeKnora/internal/browserskill"
 	"github.com/Tencent/WeKnora/internal/common"
 	"github.com/Tencent/WeKnora/internal/config"
+	"github.com/Tencent/WeKnora/internal/cropcanon/agristats"
 	"github.com/Tencent/WeKnora/internal/cropcanon/bookdistill"
 	"github.com/Tencent/WeKnora/internal/database"
 	"github.com/Tencent/WeKnora/internal/datasource"
@@ -317,7 +318,18 @@ func BuildContainer(container *dig.Container) *dig.Container {
 	must(container.Provide(service.NewWikiLintService))
 	must(container.Provide(service.NewEmbedChannelService))
 	must(container.Provide(service.NewMCPEndpointService))
-	must(container.Provide(mcpserver.NewServer))
+	must(container.Provide(func(cleaner interfaces.ResourceCleaner) *agristats.Engine {
+		engine, err := agristats.LoadEngineFromEnv()
+		if err != nil {
+			logger.Warnf(ctx, "[Container] Failed to load shared agristats catalog from env: %v", err)
+			return nil
+		}
+		if engine != nil {
+			cleaner.RegisterWithName("AgriStatsEngine", engine.Close)
+		}
+		return engine
+	}))
+	must(container.Provide(mcpserver.NewServerWithAgriStatsEngine))
 
 	// Web search service (needed by AgentService)
 	logger.Debugf(ctx, "[Container] Registering web search registry and providers...")
@@ -561,7 +573,7 @@ func BuildContainer(container *dig.Container) *dig.Container {
 	must(container.Invoke(chatpipeline.NewPluginRerank))
 	must(container.Invoke(chatpipeline.NewPluginWebFetch))
 	must(container.Invoke(chatpipeline.NewPluginMerge))
-	must(container.Invoke(chatpipeline.NewPluginDataAnalysis))
+	must(container.Invoke(chatpipeline.NewPluginDataAnalysisWithEngine))
 	must(container.Invoke(chatpipeline.NewPluginIntoChatMessage))
 	must(container.Invoke(chatpipeline.NewPluginChatCompletion))
 	must(container.Invoke(chatpipeline.NewPluginChatCompletionStream))
@@ -593,15 +605,20 @@ func BuildContainer(container *dig.Container) *dig.Container {
 		skills.WithPlacer(a)
 	}))
 	// Tombstones are allocation rows. Wire the cleaner only where a remote
-	// sandbox config can be resolved. Lite and host stay unwired, so a delete
-	// there does not write one.
+	// sandbox config can be resolved. Lite, CropCanon, and host stay unwired,
+	// so a delete there does not write one.
 	must(container.Provide(sandboxalloc.NewWorkspaceCleaner))
 	must(container.Invoke(func(
+		cfg *config.Config,
 		s interfaces.SessionService,
 		c *sandboxalloc.WorkspaceCleaner,
 		resolver sandbox.TenantSandboxResolver,
 	) {
-		if handler.Edition == "lite" || resolver == nil {
+		var cfgEdition string
+		if cfg != nil {
+			cfgEdition = cfg.Edition
+		}
+		if handler.Edition == "lite" || handler.ResolveEdition(cfgEdition) == handler.EditionCropCanon || resolver == nil {
 			return
 		}
 		if svc, ok := s.(interface {
@@ -611,14 +628,19 @@ func BuildContainer(container *dig.Container) *dig.Container {
 		}
 	}))
 	// Deleting a Web account retires that account's sessions before the user
-	// row goes. Lite and host stay unwired, same as session deletion, so a
-	// delete there does not write allocation rows.
+	// row goes. Lite, CropCanon, and host stay unwired, same as session
+	// deletion, so a delete there does not write allocation rows.
 	must(container.Invoke(func(
+		cfg *config.Config,
 		u interfaces.UserService,
 		c *sandboxalloc.WorkspaceCleaner,
 		resolver sandbox.TenantSandboxResolver,
 	) {
-		if handler.Edition == "lite" || resolver == nil {
+		var cfgEdition string
+		if cfg != nil {
+			cfgEdition = cfg.Edition
+		}
+		if handler.Edition == "lite" || handler.ResolveEdition(cfgEdition) == handler.EditionCropCanon || resolver == nil {
 			return
 		}
 		if svc, ok := u.(interface {
@@ -627,14 +649,19 @@ func BuildContainer(container *dig.Container) *dig.Container {
 			svc.WithSandboxReleaser(c)
 		}
 	}))
-	// Admin release uses the same cleaner. Lite and host stay unwired, so
-	// those editions do not gain a path that writes allocation rows.
+	// Admin release uses the same cleaner. Lite, CropCanon, and host stay
+	// unwired, so those editions do not gain a path that writes allocation rows.
 	must(container.Invoke(func(
+		cfg *config.Config,
 		cfgSvc *service.TenantSandboxConfigService,
 		cleaner *sandboxalloc.WorkspaceCleaner,
 		resolver sandbox.TenantSandboxResolver,
 	) {
-		if handler.Edition == "lite" || resolver == nil {
+		var cfgEdition string
+		if cfg != nil {
+			cfgEdition = cfg.Edition
+		}
+		if handler.Edition == "lite" || handler.ResolveEdition(cfgEdition) == handler.EditionCropCanon || resolver == nil {
 			return
 		}
 		cfgSvc.WithUserMachineReleaser(cleaner)

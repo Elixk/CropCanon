@@ -15,7 +15,14 @@ import (
 
 	"github.com/Tencent/WeKnora/internal/datasource"
 	"github.com/Tencent/WeKnora/internal/types"
+	"github.com/Tencent/WeKnora/internal/utils"
 )
+
+func TestMain(m *testing.M) {
+	_ = os.Setenv("SSRF_WHITELIST", "127.0.0.1,::1")
+	utils.ResetSSRFWhitelistForTest()
+	os.Exit(m.Run())
+}
 
 func TestAcademicConnector_StaticComplianceGuard(t *testing.T) {
 	// Assemble prohibited tokens dynamically so even a raw grep over this test file
@@ -238,10 +245,11 @@ func TestAcademicConnector_OpenAlexCrossRefDedupFakePDFAndCursor(t *testing.T) {
 		t.Fatalf("expected Retry-After=1s backoff to be honored, got slept=%v", sleptDurations)
 	}
 
-	// Paper 1 (valid OA PDF, deduplicated across OpenAlex + CrossRef) and Paper 2 (needs_institution metadata-only)
-	// MUST be returned, while Paper 3 (fake HTML PDF) MUST be rejected and NOT ingested!
-	if len(items) != 2 {
-		t.Fatalf("expected exactly 2 ingested items (1 deduplicated OA PDF + 1 needs_institution; fake HTML PDF rejected), got %d: %+v", len(items), items)
+	// Paper 1 (valid OA PDF, deduplicated across OpenAlex + CrossRef), Paper 2 (needs_institution metadata-only),
+	// AND Paper 3 (intercepted fake HTML PDF downgraded to needs_institution metadata-only per contract §5.4)
+	// MUST all be returned as 3 items, with Paper 3 NEVER ingested as application/pdf!
+	if len(items) != 3 {
+		t.Fatalf("expected 3 items (1 verified OA PDF + 1 closed + 1 fake-PDF downgraded to needs_institution), got %d: %+v", len(items), items)
 	}
 
 	byID := make(map[string]types.FetchedItem)
@@ -268,8 +276,19 @@ func TestAcademicConnector_OpenAlexCrossRefDedupFakePDFAndCursor(t *testing.T) {
 		t.Fatalf("expected paywalled paper to be metadata-only with access_status=needs_institution, got contentType=%s meta=%+v", p2.ContentType, p2.Metadata)
 	}
 
-	if _, fakeIngested := byID["doi:10.1016/j.agwat.2024.999999"]; fakeIngested {
-		t.Fatalf("HTML fake-PDF paper should have been rejected and NEVER ingested")
+	p3, ok := byID["doi:10.1016/j.agwat.2024.999999"]
+	if !ok {
+		t.Fatalf("HTML-intercepted paper metadata must be preserved as needs_institution instead of dropped")
+	}
+	if p3.ContentType != "text/markdown" ||
+		p3.Metadata["access_status"] != AccessStatusNeedsInstitution ||
+		p3.Metadata["pdf_verification_status"] != PDFVerifyStatusRejectedNotPDF ||
+		p3.Metadata["pdf_sha256"] != "" {
+		t.Fatalf("expected HTML-intercepted paper to downgrade to markdown needs_institution with rejected_not_pdf, got contentType=%s meta=%+v",
+			p3.ContentType, p3.Metadata)
+	}
+	if strings.Contains(strings.ToLower(string(p3.Content)), "<!doctype html") {
+		t.Fatalf("fake HTML interstitial content leaked into preserved metadata item: %s", string(p3.Content))
 	}
 
 	// Second incremental sync with unchanged upstream: 0 items emitted
@@ -430,5 +449,251 @@ func TestAcademicConnector_JournalRSSRetryAfterAndCascadingDedup(t *testing.T) {
 	}
 	if _, ok := byID["arxiv:2502.09999"]; !ok {
 		t.Fatalf("missing canonical arXiv item arxiv:2502.09999 in %+v", byID)
+	}
+}
+
+func TestAcademicConnector_SemanticScholarEuropePMCArXivUnpaywallAndUTF16PDF(t *testing.T) {
+	var pdfDownloadHits int32
+	mux := http.NewServeMux()
+	var srvURL string
+
+	mux.HandleFunc("/s2", func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("query") != "sugarcane drought" || r.URL.Query().Get("limit") != "5" {
+			t.Errorf("unexpected Semantic Scholar query params: %s", r.URL.RawQuery)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"total": 1,
+			"data": []map[string]any{
+				{
+					"paperId":      "s2-paper-1",
+					"title":        "Drought Tolerance Mechanisms in Sugarcane Cultivar GT42",
+					"abstract":     "Semantic Scholar abstract on sugarcane cultivar GT42 drought tolerance.",
+					"venue":        "Plant Physiology",
+					"year":         2024,
+					"isOpenAccess": false,
+					"externalIds":  map[string]any{"DOI": "10.1104/pp.2024.00111"},
+					"authors":      []map[string]any{{"name": "Fang Liu"}, {"name": "Jun Li"}},
+				},
+			},
+		})
+	})
+
+	mux.HandleFunc("/epmc", func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("format") != "json" || r.URL.Query().Get("pageSize") != "5" {
+			t.Errorf("unexpected Europe PMC query params: %s", r.URL.RawQuery)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"resultList": map[string]any{
+				"result": []map[string]any{
+					{
+						"id":           "38990011",
+						"source":       "MED",
+						"pmid":         "38990011",
+						"pmcid":        "PMC10990011",
+						"title":        "Transcriptomic Profiling of Saccharum Hybrids Under Water Deficit",
+						"authorString": "Zhang Y, Wang H.",
+						"journalTitle": "BMC Plant Biology",
+						"pubYear":      "2024",
+						"abstractText": "Europe PMC core abstract on Saccharum water deficit.",
+						"isOpenAccess": "Y",
+						"fullTextUrlList": map[string]any{
+							"fullTextUrl": []map[string]any{
+								{
+									"documentStyle":    "pdf",
+									"availabilityCode": "OA",
+									"url":              srvURL + "/pdf/utf16-title.pdf",
+								},
+							},
+						},
+					},
+				},
+			},
+		})
+	})
+
+	mux.HandleFunc("/arxiv", func(w http.ResponseWriter, r *http.Request) {
+		if !strings.Contains(r.URL.Query().Get("search_query"), "sugarcane drought") || r.URL.Query().Get("max_results") != "5" {
+			t.Errorf("unexpected arXiv query params: %s", r.URL.RawQuery)
+		}
+		w.Header().Set("Content-Type", "application/atom+xml; charset=utf-8")
+		_, _ = w.Write([]byte(`<?xml version="1.0" encoding="UTF-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom" xmlns:arxiv="http://arxiv.org/schemas/atom">
+  <entry>
+    <id>http://arxiv.org/abs/2408.05432v1</id>
+    <updated>2024-08-10T00:00:00Z</updated>
+    <published>2024-08-09T00:00:00Z</published>
+    <title>Graph Neural Phenotyping for Sugarcane Canopy Architecture</title>
+    <summary>Atom XML entry from arXiv API describing 3D canopy phenotyping.</summary>
+    <author><name>Ming Zhao</name></author>
+    <link href="http://arxiv.org/abs/2408.05432v1" rel="alternate" type="text/html"/>
+    <link title="pdf" href="` + srvURL + `/pdf/arxiv-failed.pdf" rel="related" type="application/pdf"/>
+  </entry>
+</feed>`))
+	})
+
+	mux.HandleFunc("/unpaywall/", func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("email") != "cropcanon-team@example.org" {
+			t.Errorf("expected Unpaywall email param, got %s", r.URL.RawQuery)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"is_oa": true,
+			"best_oa_location": map[string]any{
+				"url_for_pdf": srvURL + "/pdf/unpaywall-gt42.pdf",
+				"license":     "cc-by",
+			},
+		})
+	})
+
+	mux.HandleFunc("/pdf/unpaywall-gt42.pdf", func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(&pdfDownloadHits, 1)
+		w.Header().Set("Content-Type", "application/pdf")
+		_, _ = w.Write([]byte("%PDF-1.7\n1 0 obj << /Title (Drought Tolerance Mechanisms in Sugarcane Cultivar GT42) >> endobj\n%%EOF\n"))
+	})
+
+	// Valid PDF with UTF-16BE BOM (\xFE\xFF) /Title and binary FlateDecode stream containing "(bt...)" noise.
+	mux.HandleFunc("/pdf/utf16-title.pdf", func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(&pdfDownloadHits, 1)
+		w.Header().Set("Content-Type", "application/pdf")
+		// Encode "Transcriptomic Profiling of Saccharum Hybrids" in UTF-16BE with FE FF BOM.
+		titleASCII := "Transcriptomic Profiling of Saccharum Hybrids"
+		var utf16Buf []byte
+		utf16Buf = append(utf16Buf, 0xFE, 0xFF)
+		for i := 0; i < len(titleASCII); i++ {
+			utf16Buf = append(utf16Buf, 0x00, titleASCII[i])
+		}
+		var payload []byte
+		payload = append(payload, []byte("%PDF-1.6\n1 0 obj << /Title (")...)
+		payload = append(payload, utf16Buf...)
+		payload = append(payload, []byte(") >> endobj\n2 0 obj << /Filter /FlateDecode /Length 24 >>\nstream\nx\x9cbt(unrelated_binary_noise)\nendstream\nendobj\n%%EOF\n")...)
+		_, _ = w.Write(payload)
+	})
+
+	// Simulate failed OA PDF download (HTTP 500) -> metadata must still be preserved as needs_institution!
+	mux.HandleFunc("/pdf/arxiv-failed.pdf", func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusNotFound)
+		_, _ = w.Write([]byte("not found"))
+	})
+
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+	srvURL = srv.URL
+
+	conn := NewConnectorWithHTTPClient(srv.Client())
+	dsCfg := &types.DataSourceConfig{
+		Type: ConnectorTypeAcademic,
+		Settings: map[string]any{
+			"query":           "sugarcane drought",
+			"platforms":       []string{PlatformSemanticScholar, PlatformEuropePMC, PlatformArXiv},
+			"unpaywall_email": "cropcanon-team@example.org",
+			"download_oa_pdf": true,
+			"max_results":     5,
+			"endpoint_base_url": map[string]string{
+				PlatformSemanticScholar: srvURL + "/s2",
+				PlatformEuropePMC:       srvURL + "/epmc",
+				PlatformArXiv:           srvURL + "/arxiv",
+				PlatformUnpaywall:       srvURL + "/unpaywall",
+			},
+		},
+	}
+
+	if err := conn.Validate(context.Background(), dsCfg); err != nil {
+		t.Fatalf("Validate failed: %v", err)
+	}
+
+	items, cursor1, err := conn.FetchIncremental(context.Background(), dsCfg, nil)
+	if err != nil {
+		t.Fatalf("FetchIncremental failed: %v", err)
+	}
+	if len(items) != 3 {
+		t.Fatalf("expected 3 items across S2+Unpaywall, EuropePMC UTF-16BE PDF, and arXiv downgraded metadata, got %d", len(items))
+	}
+
+	byID := map[string]types.FetchedItem{}
+	for _, it := range items {
+		byID[it.ExternalID] = it
+	}
+
+	// 1. S2 closed record upgraded to verified OA PDF via Unpaywall!
+	s2Item, ok := byID["doi:10.1104/pp.2024.00111"]
+	if !ok || s2Item.ContentType != "application/pdf" || !strings.Contains(s2Item.Metadata["field_sources"], PlatformUnpaywall) {
+		t.Fatalf("expected Unpaywall-enriched verified PDF for S2 paper, got %+v", s2Item)
+	}
+
+	// 2. Europe PMC PDF with UTF-16BE BOM /Title and binary FlateDecode stream accepted!
+	epmcItem, ok := byID["pmid:38990011"]
+	if !ok || epmcItem.ContentType != "application/pdf" || epmcItem.Metadata["pdf_verification_status"] != PDFVerifyStatusVerified {
+		t.Fatalf("expected UTF-16BE PDF to pass VerifyOAPDF, got %+v", epmcItem)
+	}
+
+	// 3. arXiv paper whose OA PDF returned 404 preserved as markdown needs_institution!
+	axItem, ok := byID["arxiv:2408.05432"]
+	if !ok || axItem.ContentType != "text/markdown" || axItem.Metadata["access_status"] != AccessStatusNeedsInstitution {
+		t.Fatalf("expected failed-PDF arXiv paper preserved as markdown needs_institution, got %+v", axItem)
+	}
+
+	// 4. Incremental sync skips unchanged verified PDFs BEFORE re-downloading!
+	hitsBeforeIncremental := atomic.LoadInt32(&pdfDownloadHits)
+	items2, _, err := conn.FetchIncremental(context.Background(), dsCfg, cursor1)
+	if err != nil {
+		t.Fatalf("second FetchIncremental failed: %v", err)
+	}
+	if len(items2) != 0 {
+		t.Fatalf("expected 0 items on unchanged second sync, got %d", len(items2))
+	}
+	if gotAfter := atomic.LoadInt32(&pdfDownloadHits); gotAfter != hitsBeforeIncremental {
+		t.Fatalf("incremental sync re-downloaded PDFs (%d -> %d) instead of checking seen_fingerprints first",
+			hitsBeforeIncremental, gotAfter)
+	}
+}
+
+func TestAcademicConnector_SSRFValidationRejectsPrivateLoopbackAndMetadataTargets(t *testing.T) {
+	// Temporarily restore strict production SSRF policy (empty whitelist).
+	_ = os.Setenv("SSRF_WHITELIST", "")
+	utils.ResetSSRFWhitelistForTest()
+	defer func() {
+		_ = os.Setenv("SSRF_WHITELIST", "127.0.0.1,::1")
+		utils.ResetSSRFWhitelistForTest()
+	}()
+
+	conn := NewConnector()
+
+	badConfigs := []*types.DataSourceConfig{
+		{
+			Type: ConnectorTypeAcademic,
+			Settings: map[string]any{
+				"query":     "sugarcane",
+				"platforms": []string{PlatformOpenAlex},
+				"endpoint_base_url": map[string]string{
+					PlatformOpenAlex: "http://127.0.0.1:8080/internal",
+				},
+			},
+		},
+		{
+			Type: ConnectorTypeAcademic,
+			Settings: map[string]any{
+				"platforms":     []string{PlatformJournalRSS},
+				"rss_feed_urls": []string{"http://169.254.169.254/latest/meta-data/"},
+			},
+		},
+		{
+			Type: ConnectorTypeAcademic,
+			Settings: map[string]any{
+				"platforms":     []string{PlatformJournalRSS},
+				"rss_feed_urls": []string{"http://localhost:6379/rss.xml"},
+			},
+		},
+	}
+
+	for i, badCfg := range badConfigs {
+		if err := conn.Validate(context.Background(), badCfg); err == nil {
+			t.Fatalf("expected Validate to reject SSRF target #%d (%+v)", i, badCfg.Settings)
+		}
+	}
+
+	if _, err := conn.doGETWithRetryAfter(context.Background(), "http://169.254.169.254/latest/meta-data/"); err == nil {
+		t.Fatal("expected runtime doGETWithRetryAfter to block link-local metadata SSRF URL")
 	}
 }

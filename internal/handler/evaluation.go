@@ -60,12 +60,38 @@ func evaluationContextWithTenant(c *gin.Context) (context.Context, uint64, bool)
 	return ctx, 0, false
 }
 
+const (
+	// maxEvaluationBodyBytes caps dataset import and book-distill HTTP request bodies at 32 MiB.
+	maxEvaluationBodyBytes = 32 << 20
+)
+
+func handleEvaluationServiceError(c *gin.Context, err error) {
+	var appErr *errors.AppError
+	if stderrors.As(err, &appErr) {
+		c.Error(appErr)
+		return
+	}
+	msg := err.Error()
+	switch {
+	case strings.Contains(msg, "tenant ID does not match"):
+		c.Error(errors.NewForbiddenError("Forbidden"))
+	case strings.Contains(msg, "not found"):
+		c.Error(errors.NewNotFoundError(msg))
+	default:
+		c.Error(errors.NewInternalServerError(msg))
+	}
+}
+
 // EvaluationRequest contains parameters for evaluation request
 type EvaluationRequest struct {
-	DatasetID       string `json:"dataset_id"`        // ID of dataset to evaluate
-	KnowledgeBaseID string `json:"knowledge_base_id"` // ID of knowledge base to use
-	ChatModelID     string `json:"chat_id"`           // ID of chat model to use
-	RerankModelID   string `json:"rerank_id"`         // ID of rerank model to use
+	DatasetID       string   `json:"dataset_id"`               // ID of dataset to evaluate
+	KnowledgeBaseID string   `json:"knowledge_base_id"`        // ID of knowledge base to use
+	ChatModelID     string   `json:"chat_id"`                  // ID of chat model to use
+	RerankModelID   string   `json:"rerank_id"`                // ID of rerank model to use
+	VersionTag      string   `json:"version_tag,omitempty"`    // Optional version/release tag for run comparison
+	DatasetFormat   string   `json:"dataset_format,omitempty"` // Optional dataset format override (SugarcaneLit / AgriLit / CropBridge / Stats)
+	CropScope       []string `json:"crop_scope,omitempty"`     // Optional crop domain scope filter
+	AuditMode       bool     `json:"audit_mode,omitempty"`     // Optional strict parse-risk audit mode
 }
 
 // Evaluation godoc
@@ -95,23 +121,38 @@ func (e *EvaluationHandler) Evaluation(c *gin.Context) {
 		return
 	}
 
-	logger.Infof(ctx, "Executing evaluation, tenant: %v, dataset: %s, knowledge_base: %s, chat: %s, rerank: %s",
+	logger.Infof(ctx, "Executing evaluation, tenant: %v, dataset: %s, knowledge_base: %s, chat: %s, rerank: %s, version_tag: %s, format: %s",
 		tenantID,
 		secutils.SanitizeForLog(request.DatasetID),
 		secutils.SanitizeForLog(request.KnowledgeBaseID),
 		secutils.SanitizeForLog(request.ChatModelID),
 		secutils.SanitizeForLog(request.RerankModelID),
+		secutils.SanitizeForLog(request.VersionTag),
+		secutils.SanitizeForLog(request.DatasetFormat),
 	)
+
+	sanitizedCropScope := make([]string, 0, len(request.CropScope))
+	for _, crop := range request.CropScope {
+		if cleaned := secutils.SanitizeForLog(strings.TrimSpace(crop)); cleaned != "" {
+			sanitizedCropScope = append(sanitizedCropScope, cleaned)
+		}
+	}
 
 	task, err := e.evaluationService.Evaluation(ctx,
 		secutils.SanitizeForLog(request.DatasetID),
 		secutils.SanitizeForLog(request.KnowledgeBaseID),
 		secutils.SanitizeForLog(request.ChatModelID),
 		secutils.SanitizeForLog(request.RerankModelID),
+		types.EvaluationRunOptions{
+			VersionTag:    secutils.SanitizeForLog(request.VersionTag),
+			DatasetFormat: secutils.SanitizeForLog(request.DatasetFormat),
+			CropScope:     sanitizedCropScope,
+			AuditMode:     request.AuditMode,
+		},
 	)
 	if err != nil {
 		logger.ErrorWithFields(ctx, err, nil)
-		c.Error(errors.NewInternalServerError(err.Error()))
+		handleEvaluationServiceError(c, err)
 		return
 	}
 
@@ -155,7 +196,7 @@ func (e *EvaluationHandler) GetEvaluationResult(c *gin.Context) {
 	result, err := e.evaluationService.EvaluationResult(ctx, secutils.SanitizeForLog(request.TaskID))
 	if err != nil {
 		logger.ErrorWithFields(ctx, err, nil)
-		c.Error(errors.NewInternalServerError(err.Error()))
+		handleEvaluationServiceError(c, err)
 		return
 	}
 
@@ -176,7 +217,7 @@ func (e *EvaluationHandler) ListEvaluationRuns(c *gin.Context) {
 	runs, err := e.evaluationService.ListEvaluationRuns(ctx, datasetID)
 	if err != nil {
 		logger.ErrorWithFields(ctx, err, nil)
-		c.Error(errors.NewInternalServerError(err.Error()))
+		handleEvaluationServiceError(c, err)
 		return
 	}
 	c.JSON(http.StatusOK, gin.H{
@@ -219,11 +260,7 @@ func (e *EvaluationHandler) CompareEvaluationRuns(c *gin.Context) {
 	)
 	if err != nil {
 		logger.ErrorWithFields(ctx, err, nil)
-		if strings.Contains(err.Error(), "tenant ID does not match") {
-			c.Error(errors.NewForbiddenError("Forbidden"))
-			return
-		}
-		c.Error(errors.NewInternalServerError(err.Error()))
+		handleEvaluationServiceError(c, err)
 		return
 	}
 
@@ -249,8 +286,21 @@ func (e *EvaluationHandler) ImportDataset(c *gin.Context) {
 		return
 	}
 
+	if c.Request != nil && c.Request.Body != nil {
+		c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, maxEvaluationBodyBytes)
+	}
+
 	var req ImportDatasetRequest
 	if err := c.ShouldBindJSON(&req); err != nil {
+		var maxBytesErr *http.MaxBytesError
+		if stderrors.As(err, &maxBytesErr) {
+			c.Error(&errors.AppError{
+				Code:     errors.ErrBadRequest,
+				Message:  "dataset import payload exceeds 32 MiB limit",
+				HTTPCode: http.StatusRequestEntityTooLarge,
+			})
+			return
+		}
 		c.Error(errors.NewBadRequestError("Invalid dataset import payload").WithDetails(err.Error()))
 		return
 	}
@@ -302,8 +352,18 @@ func (e *EvaluationHandler) RunBookDistill(c *gin.Context) {
 		c.Error(errors.NewBadRequestError("Invalid book-distill request"))
 		return
 	}
+	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, maxEvaluationBodyBytes)
 	rawBody, err := io.ReadAll(c.Request.Body)
 	if err != nil {
+		var maxBytesErr *http.MaxBytesError
+		if stderrors.As(err, &maxBytesErr) {
+			c.Error(&errors.AppError{
+				Code:     errors.ErrBadRequest,
+				Message:  "book-distill request body exceeds 32 MiB limit",
+				HTTPCode: http.StatusRequestEntityTooLarge,
+			})
+			return
+		}
 		c.Error(errors.NewBadRequestError("Invalid book-distill request").WithDetails(err.Error()))
 		return
 	}
@@ -328,11 +388,24 @@ func (e *EvaluationHandler) RunBookDistill(c *gin.Context) {
 
 	res, err := e.getBookDistiller().Distill(ctx, req)
 	if err != nil {
-		if stderrors.Is(err, bookdistill.ErrTenantMismatch) {
+		switch {
+		case stderrors.Is(err, bookdistill.ErrTenantMismatch):
 			c.Error(errors.NewForbiddenError("Forbidden"))
-			return
+		case stderrors.Is(err, bookdistill.ErrInvalidBookPath),
+			stderrors.Is(err, bookdistill.ErrSHA256Mismatch),
+			stderrors.Is(err, bookdistill.ErrInterrupted),
+			strings.Contains(err.Error(), "pages cannot be empty"):
+			c.Error(errors.NewBadRequestError("Book distillation stopped or failed").WithDetails(err.Error()))
+		case stderrors.Is(err, context.Canceled), stderrors.Is(err, context.DeadlineExceeded):
+			c.Error(&errors.AppError{
+				Code:     errors.ErrTimeout,
+				Message:  "Book distillation timed out or canceled",
+				Details:  err.Error(),
+				HTTPCode: http.StatusGatewayTimeout,
+			})
+		default:
+			c.Error(errors.NewInternalServerError("Book distillation failed").WithDetails(err.Error()))
 		}
-		c.Error(errors.NewBadRequestError("Book distillation stopped or failed").WithDetails(err.Error()))
 		return
 	}
 
@@ -355,6 +428,7 @@ func (e *EvaluationHandler) GetBookDistillStatus(c *gin.Context) {
 		return
 	}
 	if c.Request != nil && c.Request.Body != nil && c.Request.ContentLength != 0 {
+		c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, maxEvaluationBodyBytes)
 		if rawBody, err := io.ReadAll(c.Request.Body); err == nil && len(bytes.TrimSpace(rawBody)) > 0 {
 			var rawFields map[string]json.RawMessage
 			if json.Unmarshal(rawBody, &rawFields) == nil {

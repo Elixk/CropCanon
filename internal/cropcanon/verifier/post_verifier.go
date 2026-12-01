@@ -4,6 +4,7 @@ package verifier
 import (
 	"context"
 	"fmt"
+	"html"
 	"math"
 	"regexp"
 	"strconv"
@@ -80,7 +81,10 @@ type VerifyOptions struct {
 
 var (
 	inlineCitationRe   = regexp.MustCompile(`\[(S\d+)\]`)
-	modelHandleStripRe = regexp.MustCompile(`(?i)(<ref\s+[^>]*/?>|\[S\d+\]|chunk://\d+|doc://\d+|kb://\d+)`)
+	kbTagRe            = regexp.MustCompile(`(?i)<kb\b[^>]*/?>`)
+	kbChunkIDAttrRe    = regexp.MustCompile(`(?i)\bchunk_id\s*=\s*(?:"([^"]*)"|'([^']*)')`)
+	nonKBModelTagRe    = regexp.MustCompile(`(?i)<(?:ref|web)\b[^>]*/?>`)
+	modelHandleStripRe = regexp.MustCompile(`(?i)(<(?:ref|kb|web)\b[^>]*/?>|\[S\d+\]|chunk://\d+|doc://\d+|kb://\d+)`)
 	verbatimQuoteRe    = regexp.MustCompile(`[“"「『]([^”"」』]{12,})[”"」』]`)
 	numberTokenRe      = regexp.MustCompile(`(?:^|[^A-Za-z0-9_-])(-?\d[\d,]*(?:\.\d+)?)\s*(%|‰|t/ha|kg/ha|kg/mu|kg/亩|吨/公顷|公斤/亩|万亩|万吨|亿元|mg/L|mg/kg|g/kg|cm|mm|m|kt|Mt|Gt|thousand|million|billion|千|万|百万|亿|十亿)?`)
 	codeAnchorRe       = regexp.MustCompile(`\b(?:[A-Z]{2,}[0-9]{1,4}(?:-[0-9]+)?|(?:NY|GB|DB)[/T\s-]*[0-9]{3,6}(?:-[0-9]{4})?|CO_[0-9]{3}(?::[0-9]+)?|TO:[0-9]{4,7})\b`)
@@ -151,6 +155,7 @@ func VerifyAnswer(
 
 	nonEmptyEntries := make([]*EvidenceEntry, 0, len(entries))
 	byID := make(map[string]*EvidenceEntry, len(entries))
+	byChunkID := make(map[string]*EvidenceEntry, len(entries)*2)
 	for _, e := range entries {
 		if e == nil || strings.TrimSpace(e.Content) == "" {
 			continue
@@ -161,6 +166,10 @@ func VerifyAnswer(
 		nonEmptyEntries = append(nonEmptyEntries, e)
 		if e.CitationID != "" {
 			byID[strings.ToUpper(e.CitationID)] = e
+		}
+		if cidKey := strings.TrimSpace(e.ChunkID); cidKey != "" {
+			byChunkID[cidKey] = e
+			byChunkID[strings.ToLower(cidKey)] = e
 		}
 	}
 
@@ -174,9 +183,14 @@ func VerifyAnswer(
 		}
 	}
 
-	sentences := splitClaimSentences(trimmed)
+	// Normalize expanded modelcontext <kb ... chunk_id="..." /> tags into [Sn] handles
+	// and strip <web .../> / <ref .../> tags BEFORE sentence splitting so periods inside
+	// document titles or URLs never split a citation tag across sentences or leak UUID digits.
+	normalizedText := rewriteExpandedCitationTags(trimmed, byChunkID)
+
+	sentences := splitClaimSentences(normalizedText)
 	if len(sentences) == 0 {
-		sentences = []string{trimmed}
+		sentences = []string{normalizedText}
 	}
 
 	var checks []SentenceVerification
@@ -232,7 +246,11 @@ func VerifyAnswer(
 		for _, e := range nonEmptyEntries {
 			contexts = append(contexts, e.Content)
 		}
-		spans, err := opts.LettuceClient.Check(ctx, query, contexts, trimmed)
+		cleanFullAnswer := strings.TrimSpace(modelHandleStripRe.ReplaceAllString(normalizedText, " "))
+		if cleanFullAnswer == "" {
+			cleanFullAnswer = trimmed
+		}
+		spans, err := opts.LettuceClient.Check(ctx, query, contexts, cleanFullAnswer)
 		if err != nil {
 			res.Warnings = append(res.Warnings, fmt.Sprintf("lettucedetect_fail_open: %v", err))
 		} else {
@@ -367,17 +385,25 @@ func verifySingleSentence(
 			continue
 		}
 
-		// 3b. Undisclosed-as-zero guard: claiming 0 when evidence never discloses 0
-		// (or explicitly marks N/A / 未披露 / 未测定).
+		// 3b. Undisclosed-as-zero guard: claiming 0 when evidence never discloses an
+		// explicit non-undisclosed 0 value.
 		if math.Abs(cn.Value) < 1e-12 {
-			hasExplicitZero := false
-			for _, en := range evNumbers {
-				if !en.IsYear && math.Abs(en.Value) < 1e-12 {
-					hasExplicitZero = true
+			hasDisclosedZero := false
+			for _, line := range strings.Split(allEvRaw, "\n") {
+				if undisclosedMarker.MatchString(line) {
+					continue
+				}
+				for _, en := range extractNumbers(line) {
+					if !en.IsYear && math.Abs(en.Value) < 1e-12 {
+						hasDisclosedZero = true
+						break
+					}
+				}
+				if hasDisclosedZero {
 					break
 				}
 			}
-			if !hasExplicitZero || undisclosedMarker.MatchString(allEvRaw) {
+			if !hasDisclosedZero {
 				sv.Conflicts = append(sv.Conflicts, ConflictItem{
 					SentenceIndex: idx,
 					Type:          ConflictUndisclosedZero,
@@ -822,6 +848,36 @@ func tokenCoverage(units []string, normEvidence string) float64 {
 		}
 	}
 	return float64(hits) / float64(len(units))
+}
+
+func rewriteExpandedCitationTags(text string, byChunkID map[string]*EvidenceEntry) string {
+	if text == "" {
+		return ""
+	}
+	rewritten := kbTagRe.ReplaceAllStringFunc(text, func(tag string) string {
+		m := kbChunkIDAttrRe.FindStringSubmatch(tag)
+		if len(m) < 3 {
+			return " "
+		}
+		rawChunkID := m[1]
+		if rawChunkID == "" {
+			rawChunkID = m[2]
+		}
+		chunkID := strings.TrimSpace(html.UnescapeString(rawChunkID))
+		if chunkID == "" {
+			return " "
+		}
+		if entry, ok := byChunkID[chunkID]; ok && entry != nil && entry.CitationID != "" {
+			return " [" + entry.CitationID + "] "
+		}
+		if entry, ok := byChunkID[strings.ToLower(chunkID)]; ok && entry != nil && entry.CitationID != "" {
+			return " [" + entry.CitationID + "] "
+		}
+		// Unmapped chunk_id maps to non-existent S0 so resolveSentenceEvidence
+		// fails closed with ConflictMissingEvidence instead of degrading to all chunks.
+		return " [S0] "
+	})
+	return nonKBModelTagRe.ReplaceAllString(rewritten, " ")
 }
 
 func extractCitedIDs(sentence string) []string {

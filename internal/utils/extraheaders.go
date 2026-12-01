@@ -8,16 +8,18 @@ import (
 // reservedHeaderKeys 列出不允许被用户自定义头覆盖的关键请求头。
 // 这些头由各 provider 的签名、鉴权或 SSE 流程控制，覆盖后可能直接导致调用失败。
 var reservedHeaderKeys = map[string]struct{}{
-	"authorization":     {},
-	"api-key":           {},
-	"x-api-key":         {},
-	"x-goog-api-key":    {},
-	"content-type":      {},
-	"content-length":    {},
-	"accept-encoding":   {},
-	"host":              {},
-	"connection":        {},
-	"transfer-encoding": {},
+	"authorization":      {},
+	"api-key":            {},
+	"x-api-key":          {},
+	"x-goog-api-key":     {},
+	"x-opencode-token":   {},
+	"x-opencode-session": {},
+	"content-type":       {},
+	"content-length":     {},
+	"accept-encoding":    {},
+	"host":               {},
+	"connection":         {},
+	"transfer-encoding":  {},
 }
 
 // IsReservedHeader 判断某个 header key 是否为保留 header，保留 header 不允许被自定义头覆盖。

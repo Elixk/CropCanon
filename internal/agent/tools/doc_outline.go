@@ -248,15 +248,26 @@ func (t *DocOutlineTool) loadDocumentChunks(ctx context.Context, knowledge *type
 	}
 	if repo := t.chunkService.GetRepository(); repo != nil {
 		enabled := true
-		chunks, _, err := repo.ListPagedChunksByKnowledgeID(
-			ctx,
-			tenantID,
-			knowledge.ID,
-			&types.Pagination{Page: 1, PageSize: 500},
-			[]types.ChunkType{types.ChunkTypeText, types.ChunkTypeTableSummary},
-			nil, "", "", "", "", &enabled,
-		)
-		return chunks, err
+		const outlineChunkBatchSize = 500
+		var allChunks []*types.Chunk
+		for pageNum := 1; ; pageNum++ {
+			batch, total, err := repo.ListPagedChunksByKnowledgeID(
+				ctx,
+				tenantID,
+				knowledge.ID,
+				&types.Pagination{Page: pageNum, PageSize: outlineChunkBatchSize},
+				[]types.ChunkType{types.ChunkTypeText, types.ChunkTypeTableSummary},
+				nil, "", "", "", "", &enabled,
+			)
+			if err != nil {
+				return nil, err
+			}
+			allChunks = append(allChunks, batch...)
+			if len(batch) < outlineChunkBatchSize || (total > 0 && int64(len(allChunks)) >= total) {
+				break
+			}
+		}
+		return allChunks, nil
 	}
 	return t.chunkService.ListChunksByKnowledgeID(ctx, knowledge.ID)
 }

@@ -168,7 +168,7 @@ func (e *Engine) loadTableLocked(ctx context.Context, tbl *TableSpec) error {
 			return errors.New("csv file_path is empty")
 		}
 		stmt := fmt.Sprintf(
-			`CREATE OR REPLACE TABLE "%s" AS SELECT * FROM read_csv_auto('%s', header=true)`,
+			`CREATE OR REPLACE TABLE "%s" AS SELECT * FROM read_csv_auto('%s', header=true, all_varchar=true)`,
 			tbl.Name, escapeSQLLiteral(tbl.FilePath),
 		)
 		_, err := e.db.ExecContext(ctx, stmt)
@@ -197,7 +197,7 @@ func (e *Engine) loadTableLocked(ctx context.Context, tbl *TableSpec) error {
 			return fmt.Errorf("write temp csv: %w", err)
 		}
 		stmt := fmt.Sprintf(
-			`CREATE OR REPLACE TABLE "%s" AS SELECT * FROM read_csv_auto('%s', header=true)`,
+			`CREATE OR REPLACE TABLE "%s" AS SELECT * FROM read_csv_auto('%s', header=true, all_varchar=true)`,
 			tbl.Name, escapeSQLLiteral(csvPath),
 		)
 		_, err = e.db.ExecContext(ctx, stmt)

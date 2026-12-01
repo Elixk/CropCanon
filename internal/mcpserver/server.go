@@ -59,8 +59,9 @@ type Server struct {
 	db               *gorm.DB
 	cfg              *config.Config
 
-	agristatsMu     sync.RWMutex
-	agristatsEngine *agristats.Engine
+	agristatsMu         sync.RWMutex
+	agristatsEngine     *agristats.Engine
+	ownsAgriStatsEngine bool
 
 	limiter   *ratelimit.Limiter
 	lastTouch sync.Map // endpoint id -> time.Time of the last last_used_at write
@@ -92,24 +93,69 @@ func NewServer(
 	if err != nil {
 		logger.Warnf(context.Background(), "[mcpserver] failed to load agristats catalog from env: %v", err)
 	}
+	s := NewServerWithAgriStatsEngine(
+		kbService,
+		knowledgeService,
+		chunkService,
+		wikiService,
+		sessionService,
+		messageService,
+		agentService,
+		kbShareService,
+		tenantService,
+		endpointRepo,
+		db,
+		cfg,
+		redisClient,
+		resourceCatalog,
+		fileService,
+		storageResolver,
+		agriEngine,
+	)
+	s.ownsAgriStatsEngine = agriEngine != nil
+	return s
+}
+
+// NewServerWithAgriStatsEngine builds the MCP server bound to a caller-managed
+// shared *agristats.Engine without opening a duplicate DuckDB catalog handle.
+func NewServerWithAgriStatsEngine(
+	kbService interfaces.KnowledgeBaseService,
+	knowledgeService interfaces.KnowledgeService,
+	chunkService interfaces.ChunkService,
+	wikiService interfaces.WikiPageService,
+	sessionService interfaces.SessionService,
+	messageService interfaces.MessageService,
+	agentService interfaces.CustomAgentService,
+	kbShareService interfaces.KBShareService,
+	tenantService interfaces.TenantService,
+	endpointRepo interfaces.MCPEndpointRepository,
+	db *gorm.DB,
+	cfg *config.Config,
+	redisClient *redis.Client,
+	resourceCatalog interfaces.ResourceCatalog,
+	fileService interfaces.FileService,
+	storageResolver interfaces.StorageBackendResolver,
+	agriEngine *agristats.Engine,
+) *Server {
 	s := &Server{
-		kbService:        kbService,
-		knowledgeService: knowledgeService,
-		chunkService:     chunkService,
-		wikiService:      wikiService,
-		sessionService:   sessionService,
-		messageService:   messageService,
-		agentService:     agentService,
-		kbShareService:   kbShareService,
-		tenantService:    tenantService,
-		endpointRepo:     endpointRepo,
-		db:               db,
-		cfg:              cfg,
-		agristatsEngine:  agriEngine,
-		resourceCatalog:  resourceCatalog,
-		fileService:      fileService,
-		storageResolver:  storageResolver,
-		limiter:          ratelimit.New(redisClient, rateLimitKeyPrefix, time.Minute, ""),
+		kbService:           kbService,
+		knowledgeService:    knowledgeService,
+		chunkService:        chunkService,
+		wikiService:         wikiService,
+		sessionService:      sessionService,
+		messageService:      messageService,
+		agentService:        agentService,
+		kbShareService:      kbShareService,
+		tenantService:       tenantService,
+		endpointRepo:        endpointRepo,
+		db:                  db,
+		cfg:                 cfg,
+		agristatsEngine:     agriEngine,
+		ownsAgriStatsEngine: false,
+		resourceCatalog:     resourceCatalog,
+		fileService:         fileService,
+		storageResolver:     storageResolver,
+		limiter:             ratelimit.New(redisClient, rateLimitKeyPrefix, time.Minute, ""),
 	}
 	// The local fallback map only grows without periodic eviction; the server
 	// lives for the whole process so the cleanup goroutine never stops.
@@ -138,11 +184,38 @@ func (s *Server) Handler() http.Handler {
 }
 
 // SetAgriStatsEngine attaches or replaces the deterministic multi-table
-// agricultural statistics engine used by cropcanon_agristats_query.
+// agricultural statistics engine used by cropcanon_agristats_query, closing
+// any previously owned engine cleanly.
 func (s *Server) SetAgriStatsEngine(engine *agristats.Engine) {
+	if s == nil {
+		return
+	}
 	s.agristatsMu.Lock()
+	prev := s.agristatsEngine
+	owned := s.ownsAgriStatsEngine
 	s.agristatsEngine = engine
+	s.ownsAgriStatsEngine = false
 	s.agristatsMu.Unlock()
+	if owned && prev != nil && prev != engine {
+		_ = prev.Close()
+	}
+}
+
+// Close releases any DuckDB agristats engine owned directly by Server.
+func (s *Server) Close() error {
+	if s == nil {
+		return nil
+	}
+	s.agristatsMu.Lock()
+	prev := s.agristatsEngine
+	owned := s.ownsAgriStatsEngine
+	s.agristatsEngine = nil
+	s.ownsAgriStatsEngine = false
+	s.agristatsMu.Unlock()
+	if owned && prev != nil {
+		return prev.Close()
+	}
+	return nil
 }
 
 func (s *Server) getAgriStatsEngine() *agristats.Engine {

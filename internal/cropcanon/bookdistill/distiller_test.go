@@ -228,3 +228,117 @@ func TestDistillerMultiTenantIsolationAndPathConfinement(t *testing.T) {
 	_, err = verifyPathConfinement(absTenant101, filepath.Join(absTenant101, "..", "escape.checkpoint.json"), true)
 	require.ErrorIs(t, err, ErrInvalidBookPath)
 }
+
+type concurrencyAndFaultBackend struct {
+	mu                  sync.Mutex
+	inner               Backend
+	activeInFlight      int
+	maxConcurrentSeen   int
+	failCompressOnceAt  int
+	failedCompressCount int
+	extractedPages      []int
+}
+
+func (b *concurrencyAndFaultBackend) ExtractPage(ctx context.Context, pageNum int, totalPages int, pageText string, window RollingMemoryWindow, prompt string) (PageExtraction, error) {
+	b.mu.Lock()
+	b.activeInFlight++
+	if b.activeInFlight > b.maxConcurrentSeen {
+		b.maxConcurrentSeen = b.activeInFlight
+	}
+	b.extractedPages = append(b.extractedPages, pageNum)
+	b.mu.Unlock()
+
+	defer func() {
+		b.mu.Lock()
+		b.activeInFlight--
+		b.mu.Unlock()
+	}()
+	return b.inner.ExtractPage(ctx, pageNum, totalPages, pageText, window, prompt)
+}
+
+func (b *concurrencyAndFaultBackend) CompressUnderstanding(ctx context.Context, pageNum int, totalPages int, prev RunningUnderstanding, newNotes []AgronomicNote, prompt string) (string, error) {
+	b.mu.Lock()
+	shouldFail := b.failCompressOnceAt == pageNum && b.failedCompressCount == 0
+	if shouldFail {
+		b.failedCompressCount++
+	}
+	b.mu.Unlock()
+	if shouldFail {
+		return "", errors.New("transient compression failure")
+	}
+	return b.inner.CompressUnderstanding(ctx, pageNum, totalPages, prev, newNotes, prompt)
+}
+
+func TestDistillerConcurrentSerializationAndCompressionFaultCheckpoint(t *testing.T) {
+	baseDir := t.TempDir()
+	backend := &concurrencyAndFaultBackend{
+		inner:              NewHeuristicBackend(),
+		failCompressOnceAt: 20,
+	}
+	distiller := NewDistiller(backend, baseDir)
+	pages21 := buildSyntheticAgronomyMonograph(21)
+
+	// 1. Page 20 compression fails once, but page 20 extraction MUST already be saved in checkpoint!
+	_, err := distiller.Distill(context.Background(), DistillRequest{
+		TenantID:   77,
+		BookID:     "fault-tolerant-book",
+		BookTitle:  "甘蔗病理学专著",
+		CropDomain: "sugarcane",
+		Pages:      pages21,
+	})
+	require.ErrorContains(t, err, "transient compression failure")
+
+	cpState, err := distiller.LoadCheckpoint(77, "fault-tolerant-book", baseDir)
+	require.NoError(t, err)
+	require.Equal(t, 20, cpState.LastCompletedPage)
+	require.Len(t, cpState.Pages, 20)
+	require.NotEmpty(t, cpState.NotesSinceCompress)
+
+	// 2. Resume completes pending page-20 compression + extracts ONLY page 21 + trailing fold
+	res, err := distiller.Distill(context.Background(), DistillRequest{
+		TenantID:   77,
+		BookID:     "fault-tolerant-book",
+		BookTitle:  "甘蔗病理学专著",
+		CropDomain: "sugarcane",
+		Pages:      pages21,
+	})
+	require.NoError(t, err)
+	require.Equal(t, 20, res.ResumedFromPage)
+	require.Equal(t, 1, res.RunPageLLMCalls, "pages 1..20 must not be re-extracted after compression failure")
+	require.Equal(t, 21, res.ProcessedPages)
+	require.Equal(t, 21, res.RunningUnderstanding.ThroughPage)
+
+	// 3. Concurrent Distill calls on the same (tenantID, bookID) serialize cleanly without tmp file collisions
+	concBackend := &concurrencyAndFaultBackend{inner: NewHeuristicBackend()}
+	concDistiller := NewDistiller(concBackend, baseDir)
+	shortPages := buildSyntheticAgronomyMonograph(8)
+
+	var wg sync.WaitGroup
+	errs := make([]error, 4)
+	for g := 0; g < 4; g++ {
+		idx := g
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_, errs[idx] = concDistiller.Distill(context.Background(), DistillRequest{
+				TenantID:   88,
+				BookID:     "concurrent-monograph",
+				BookTitle:  "并发安全测试专著",
+				CropDomain: "sugarcane",
+				Pages:      shortPages,
+				Reset:      idx == 0,
+			})
+		}()
+	}
+	wg.Wait()
+	for _, e := range errs {
+		require.NoError(t, e)
+	}
+	require.Equal(t, 1, concBackend.maxConcurrentSeen, "same (tenantID, bookID) Distill runs must never overlap")
+
+	entries, err := os.ReadDir(filepath.Join(baseDir, "tenant_88"))
+	require.NoError(t, err)
+	for _, ent := range entries {
+		require.False(t, strings.HasSuffix(ent.Name(), ".tmp"), "no leftover .tmp files should remain")
+	}
+}

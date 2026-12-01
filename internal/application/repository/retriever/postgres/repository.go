@@ -735,6 +735,7 @@ func (g *pgRepository) CopyIndices(ctx context.Context,
 				ChunkID:         targetChunkID,         // Update to target chunk ID
 				KnowledgeID:     targetKnowledgeID,     // Update to target knowledge ID
 				KnowledgeBaseID: targetKnowledgeBaseID, // Update to target knowledge base ID
+				TagID:           sourceVector.TagID,    // Preserve quarantine/category tag_id across KB/doc copy
 				Dimension:       sourceVector.Dimension,
 				Embedding:       sourceVector.Embedding, // Copy the vector embedding directly, avoid recalculation
 				IsEnabled:       sourceVector.IsEnabled,

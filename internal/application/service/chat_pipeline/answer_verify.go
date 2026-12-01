@@ -6,14 +6,11 @@ import (
 	"fmt"
 	"os"
 	"strings"
-	"sync/atomic"
 
 	"github.com/Tencent/WeKnora/internal/cropcanon/agristats"
 	"github.com/Tencent/WeKnora/internal/cropcanon/verifier"
 	"github.com/Tencent/WeKnora/internal/types"
 )
-
-var defaultAnswerVerifier atomic.Pointer[PluginAnswerVerify]
 
 // PluginAnswerVerify implements CropCanon's post-generation sentence-level
 // verification stage (ANSWER_VERIFY). It evaluates 70-char normalized quote
@@ -35,7 +32,6 @@ func NewPluginAnswerVerify(eventManager *EventManager) *PluginAnswerVerify {
 		LettuceClient:     verifier.NewLettuceDetectClient(verifier.LettuceDetectConfig{Endpoint: endpoint}),
 		RelativeTolerance: 0.01,
 	}
-	defaultAnswerVerifier.Store(res)
 	if eventManager != nil {
 		eventManager.Register(res)
 	}
@@ -48,7 +44,6 @@ func (p *PluginAnswerVerify) WithLettuceClient(client *verifier.LettuceDetectCli
 		return nil
 	}
 	p.LettuceClient = client
-	defaultAnswerVerifier.Store(p)
 	return p
 }
 
@@ -64,6 +59,9 @@ func (p *PluginAnswerVerify) OnEvent(
 	chatManage *types.ChatManage,
 	next func() *PluginError,
 ) *PluginError {
+	if chatManage != nil && chatManage.AnswerVerifier == nil {
+		chatManage.AnswerVerifier = p
+	}
 	if chatManage == nil || !chatManage.NeedsRetrieval() || !chatManage.VerificationEnabled() {
 		return next()
 	}
@@ -94,7 +92,8 @@ func (p *PluginAnswerVerify) OnEvent(
 	// Check whether stream hook already computed post-generation verification.
 	if existing, ok := chatManage.VerificationResult.(*verifier.VerificationResult); ok && existing != nil &&
 		(len(existing.SentenceChecks) > 0 || len(existing.Conflicts) > 0 || existing.Abstained) {
-		needLettuceRerun := p != nil && p.LettuceClient != nil && p.LettuceClient.Enabled() && !existing.LettuceDetectUsed
+		lettuceAlreadyAttempted := existing.LettuceDetectUsed || hasLettuceFailOpenWarning(existing.Warnings)
+		needLettuceRerun := p != nil && p.LettuceClient != nil && p.LettuceClient.Enabled() && !lettuceAlreadyAttempted
 		if !needLettuceRerun {
 			emitVerificationEvent(ctx, chatManage, existing)
 			return next()
@@ -139,7 +138,10 @@ func (p *PluginAnswerVerify) VerifyTurn(
 	}
 
 	reg := bindEvidenceRegistry(chatManage)
-	entries := reg.CurrentTurnEntries()
+	entries := reg.Entries()
+	if len(entries) == 0 {
+		entries = reg.CurrentTurnEntries()
+	}
 
 	query := strings.TrimSpace(chatManage.Query)
 	if query == "" {
@@ -224,7 +226,39 @@ func shouldAutoVerifyStream(chatManage *types.ChatManage) bool {
 		chatManage.VerificationResult != nil
 }
 
-func runStreamAnswerVerification(ctx context.Context, chatManage *types.ChatManage, answer string) {
+func hasLettuceFailOpenWarning(warnings []string) bool {
+	for _, w := range warnings {
+		if strings.HasPrefix(w, "lettucedetect_fail_open:") {
+			return true
+		}
+	}
+	return false
+}
+
+func resolveAnswerVerifier(chatManage *types.ChatManage, em *EventManager) *PluginAnswerVerify {
+	if chatManage != nil {
+		if av, ok := chatManage.AnswerVerifier.(*PluginAnswerVerify); ok && av != nil {
+			return av
+		}
+	}
+	if em != nil && em.listeners != nil {
+		for _, listener := range em.listeners[types.ANSWER_VERIFY] {
+			if av, ok := listener.(*PluginAnswerVerify); ok && av != nil {
+				if chatManage != nil {
+					chatManage.AnswerVerifier = av
+				}
+				return av
+			}
+		}
+	}
+	av := &PluginAnswerVerify{RelativeTolerance: 0.01}
+	if chatManage != nil {
+		chatManage.AnswerVerifier = av
+	}
+	return av
+}
+
+func runStreamAnswerVerification(ctx context.Context, chatManage *types.ChatManage, answer string, em ...*EventManager) {
 	if chatManage == nil {
 		return
 	}
@@ -243,9 +277,10 @@ func runStreamAnswerVerification(ctx context.Context, chatManage *types.ChatMana
 	if !shouldAutoVerifyStream(chatManage) {
 		return
 	}
-	av := defaultAnswerVerifier.Load()
-	if av == nil {
-		av = &PluginAnswerVerify{RelativeTolerance: 0.01}
+	var mgr *EventManager
+	if len(em) > 0 {
+		mgr = em[0]
 	}
+	av := resolveAnswerVerifier(chatManage, mgr)
 	av.VerifyTurn(ctx, chatManage)
 }

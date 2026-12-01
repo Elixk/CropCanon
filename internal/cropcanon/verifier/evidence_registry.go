@@ -224,6 +224,28 @@ func (r *EvidenceRegistry) GetByCitationID(id string) (*EvidenceEntry, bool) {
 	return e, ok
 }
 
+// GetByChunkID looks up a registered EvidenceEntry by its canonical ChunkID.
+func (r *EvidenceRegistry) GetByChunkID(chunkID string) (*EvidenceEntry, bool) {
+	if r == nil {
+		return nil, false
+	}
+	clean := strings.TrimSpace(chunkID)
+	if clean == "" {
+		return nil, false
+	}
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	if e, ok := r.byChunkKey[clean]; ok {
+		return e, true
+	}
+	for _, e := range r.entries {
+		if e != nil && strings.EqualFold(strings.TrimSpace(e.ChunkID), clean) {
+			return e, true
+		}
+	}
+	return nil, false
+}
+
 // Clear removes all registered entries (used when abstention clears citations).
 func (r *EvidenceRegistry) Clear() {
 	if r == nil {

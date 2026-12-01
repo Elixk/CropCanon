@@ -44,7 +44,9 @@ func TestCropCanonBuiltinAgentsInitializedAndValidated(t *testing.T) {
 	stats := byID[BuiltinCropCanonAgriStatsID]
 	audit := byID[BuiltinCropCanonParseRiskAuditID]
 
-	// 1. Agronomy Research QA: citation/retrieval + graph/wiki read, no SQL or sandbox exec.
+	// 1. Agronomy Research QA: routes through verified quick-answer RAG pipeline, no SQL or sandbox exec.
+	require.Equal(t, AgentModeQuickAnswer, qa.Config.AgentMode)
+	require.False(t, qa.IsAgentMode())
 	require.True(t, qa.Config.EnableQueryExpansion)
 	require.Contains(t, qa.Config.AllowedTools, "search_knowledge")
 	require.Contains(t, qa.Config.AllowedTools, "query_knowledge_graph")

@@ -662,6 +662,10 @@ func (q *qdrantRepository) getBaseFilter(params types.RetrieveParams) *qdrant.Fi
 		mustNot = append(mustNot, qdrant.NewMatchKeywords(fieldKnowledgeID, params.ExcludeKnowledgeIDs...))
 	}
 
+	if len(params.ExcludeTagIDs) > 0 {
+		mustNot = append(mustNot, qdrant.NewMatchKeywords(fieldTagID, params.ExcludeTagIDs...))
+	}
+
 	if len(params.ExcludeChunkIDs) > 0 {
 		mustNot = append(mustNot, qdrant.NewMatchKeywords(fieldChunkID, params.ExcludeChunkIDs...))
 	}

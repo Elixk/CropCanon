@@ -15,7 +15,9 @@ import (
 	"time"
 
 	"github.com/Tencent/WeKnora/internal/config"
+	"github.com/Tencent/WeKnora/internal/cropcanon/agristats"
 	"github.com/Tencent/WeKnora/internal/cropcanon/verifier"
+	apperrors "github.com/Tencent/WeKnora/internal/errors"
 	"github.com/Tencent/WeKnora/internal/logger"
 	"github.com/Tencent/WeKnora/internal/types"
 	"github.com/Tencent/WeKnora/internal/types/interfaces"
@@ -66,6 +68,30 @@ func newEvaluationPersistentStore(db *gorm.DB) *evaluationPersistentStore {
 	return &evaluationPersistentStore{db: db}
 }
 
+func snapshotEvaluationDetail(detail *types.EvaluationDetail) *types.EvaluationDetail {
+	if detail == nil {
+		return nil
+	}
+	cp := *detail
+	if detail.Task != nil {
+		taskCopy := *detail.Task
+		if detail.Task.EndTime != nil {
+			endCopy := *detail.Task.EndTime
+			taskCopy.EndTime = &endCopy
+		}
+		cp.Task = &taskCopy
+	}
+	if detail.Metric != nil {
+		metricCopy := *detail.Metric
+		if detail.Metric.AgronomyMetrics != nil {
+			agroCopy := *detail.Metric.AgronomyMetrics
+			metricCopy.AgronomyMetrics = &agroCopy
+		}
+		cp.Metric = &metricCopy
+	}
+	return &cp
+}
+
 func (s *evaluationPersistentStore) saveRun(ctx context.Context, detail *types.EvaluationDetail) error {
 	if s.db == nil || detail == nil || detail.Task == nil {
 		return errors.New("evaluation database store is not initialized")
@@ -77,7 +103,6 @@ func (s *evaluationPersistentStore) saveRun(ctx context.Context, detail *types.E
 	startTime := detail.Task.StartTime
 	if startTime.IsZero() {
 		startTime = now
-		detail.Task.StartTime = startTime
 	}
 
 	configBytes, err := json.Marshal(detail.Params)
@@ -156,7 +181,7 @@ func (s *evaluationPersistentStore) getRun(ctx context.Context, taskID string) (
 	var row evaluationRunRow
 	if err := s.db.WithContext(ctx).Where("id = ?", taskID).First(&row).Error; err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
-			return nil, errors.New("task not found")
+			return nil, apperrors.NewNotFoundError("task not found")
 		}
 		return nil, err
 	}
@@ -308,7 +333,7 @@ func (e *EvaluationService) EvaluationResult(ctx context.Context, taskID string)
 	tenantID := types.MustTenantIDFromContext(ctx)
 	if tenantID != detail.Task.TenantID {
 		logger.Error(ctx, "Tenant ID mismatch")
-		return nil, errors.New("tenant ID does not match")
+		return nil, apperrors.NewForbiddenError("tenant ID does not match")
 	}
 
 	logger.Info(ctx, "Evaluation result retrieved successfully")
@@ -320,7 +345,7 @@ func (e *EvaluationService) CompareEvaluationRuns(ctx context.Context, baseRunID
 	baseRunID = strings.TrimSpace(baseRunID)
 	targetRunID = strings.TrimSpace(targetRunID)
 	if baseRunID == "" || targetRunID == "" {
-		return nil, errors.New("base_run_id and target_run_id are required")
+		return nil, apperrors.NewBadRequestError("base_run_id and target_run_id are required")
 	}
 
 	baseDetail, err := e.EvaluationResult(ctx, baseRunID)
@@ -460,9 +485,60 @@ func roundMetric(v float64) float64 {
 	return math.Round(v*1e6) / 1e6
 }
 
+var evalStatsPipeline = []types.EventType{
+	types.DOMAIN_ROUTE,
+	types.CHUNK_SEARCH,
+	types.MULTIHOP_SEARCH,
+	types.CHUNK_RERANK,
+	types.CHUNK_MERGE,
+	types.DATA_ANALYSIS,
+	types.INTO_CHAT_MESSAGE,
+	types.EVIDENCE_GATE,
+	types.CHAT_COMPLETION,
+	types.ANSWER_VERIFY,
+}
+
+func (e *EvaluationService) createEphemeralEvaluationKB(ctx context.Context, baseKBID string) (*types.KnowledgeBase, error) {
+	if e.knowledgeBaseService == nil {
+		return nil, errors.New("knowledge base service is not configured")
+	}
+	var embeddingModelID, llmModelID string
+	if strings.TrimSpace(baseKBID) != "" {
+		existingKB, err := e.knowledgeBaseService.GetKnowledgeBaseByID(ctx, baseKBID)
+		if err != nil {
+			return nil, err
+		}
+		embeddingModelID = existingKB.EmbeddingModelID
+		llmModelID = existingKB.SummaryModelID
+	} else {
+		if e.modelService == nil {
+			return nil, errors.New("model service is not configured")
+		}
+		models, err := e.modelService.ListModels(ctx)
+		if err != nil {
+			logger.Errorf(ctx, "Failed to list models: %v", err)
+			return nil, err
+		}
+		embeddingModel := types.PickDefaultModel(models, types.ModelTypeEmbedding)
+		llmModel := types.PickChatModel(models, "")
+		if embeddingModel == nil || llmModel == nil {
+			return nil, fmt.Errorf("no default models found for evaluation")
+		}
+		embeddingModelID, llmModelID = embeddingModel.ID, llmModel.ID
+	}
+
+	return e.knowledgeBaseService.CreateKnowledgeBase(ctx, &types.KnowledgeBase{
+		Name:             "evaluation",
+		Description:      "evaluation",
+		EmbeddingModelID: embeddingModelID,
+		SummaryModelID:   llmModelID,
+	})
+}
+
 // Evaluation starts a new evaluation task with given parameters
 func (e *EvaluationService) Evaluation(ctx context.Context,
 	datasetID string, knowledgeBaseID string, chatModelID string, rerankModelID string,
+	opts ...types.EvaluationRunOptions,
 ) (*types.EvaluationDetail, error) {
 	logger.Info(ctx, "Start evaluation")
 	logger.Infof(ctx, "Dataset ID: %s, Knowledge Base ID: %s, Chat Model ID: %s, Rerank Model ID: %s",
@@ -470,69 +546,51 @@ func (e *EvaluationService) Evaluation(ctx context.Context,
 
 	tenantID := types.MustTenantIDFromContext(ctx)
 
-	if knowledgeBaseID == "" {
-		models, err := e.modelService.ListModels(ctx)
-		if err != nil {
-			logger.Errorf(ctx, "Failed to list models: %v", err)
-			return nil, err
-		}
-
-		embeddingModel := types.PickDefaultModel(models, types.ModelTypeEmbedding)
-		llmModel := types.PickChatModel(models, "")
-		if embeddingModel == nil || llmModel == nil {
-			return nil, fmt.Errorf("no default models found for evaluation")
-		}
-		embeddingModelID, llmModelID := embeddingModel.ID, llmModel.ID
-
-		kb, err := e.knowledgeBaseService.CreateKnowledgeBase(ctx, &types.KnowledgeBase{
-			Name:             "evaluation",
-			Description:      "evaluation",
-			EmbeddingModelID: embeddingModelID,
-			SummaryModelID:   llmModelID,
-		})
-		if err != nil {
-			logger.Errorf(ctx, "Failed to create knowledge base: %v", err)
-			return nil, err
-		}
-		knowledgeBaseID = kb.ID
-	} else {
-		kb, err := e.knowledgeBaseService.GetKnowledgeBaseByID(ctx, knowledgeBaseID)
-		if err != nil {
-			logger.Errorf(ctx, "Failed to get knowledge base: %v", err)
-			return nil, err
-		}
-
-		kb, err = e.knowledgeBaseService.CreateKnowledgeBase(ctx, &types.KnowledgeBase{
-			Name:             "evaluation",
-			Description:      "evaluation",
-			EmbeddingModelID: kb.EmbeddingModelID,
-			SummaryModelID:   kb.SummaryModelID,
-		})
-		if err != nil {
-			logger.Errorf(ctx, "Failed to create knowledge base: %v", err)
-			return nil, err
-		}
-		knowledgeBaseID = kb.ID
+	var runOpts types.EvaluationRunOptions
+	if len(opts) > 0 {
+		runOpts = opts[0]
 	}
 
+	datasetID = strings.TrimSpace(datasetID)
 	if datasetID == "" {
 		datasetID = "default"
 	}
-
-	if rerankModelID == "" && e.modelService != nil {
-		models, err := e.modelService.ListModels(ctx)
-		if err == nil {
-			if model := types.PickDefaultModel(models, types.ModelTypeRerank); model != nil {
-				rerankModelID = model.ID
-			}
+	if e.dataset != nil && !strings.EqualFold(datasetID, "default") {
+		if _, err := e.dataset.GetDatasetByID(ctx, datasetID); err != nil {
+			return nil, err
 		}
 	}
 
-	if chatModelID == "" && e.modelService != nil {
+	knowledgeBaseID = strings.TrimSpace(knowledgeBaseID)
+	if knowledgeBaseID != "" && e.knowledgeBaseService != nil {
+		if _, err := e.knowledgeBaseService.GetKnowledgeBaseByID(ctx, knowledgeBaseID); err != nil {
+			logger.Errorf(ctx, "Failed to get knowledge base: %v", err)
+			return nil, err
+		}
+	}
+
+	if e.modelService != nil && (rerankModelID == "" || chatModelID == "" || knowledgeBaseID == "") {
 		models, err := e.modelService.ListModels(ctx)
-		if err == nil {
-			if model := types.PickChatModel(models, ""); model != nil {
-				chatModelID = model.ID
+		if err != nil {
+			if knowledgeBaseID == "" {
+				logger.Errorf(ctx, "Failed to list models: %v", err)
+				return nil, err
+			}
+		} else {
+			if rerankModelID == "" {
+				if model := types.PickDefaultModel(models, types.ModelTypeRerank); model != nil {
+					rerankModelID = model.ID
+				}
+			}
+			if chatModelID == "" {
+				if model := types.PickChatModel(models, ""); model != nil {
+					chatModelID = model.ID
+				}
+			}
+			if knowledgeBaseID == "" && NormalizeAgronomyDatasetFormat(runOpts.DatasetFormat) != types.DatasetFormatStats {
+				if types.PickDefaultModel(models, types.ModelTypeEmbedding) == nil {
+					return nil, fmt.Errorf("no default models found for evaluation")
+				}
 			}
 		}
 		if chatModelID == "" {
@@ -563,12 +621,25 @@ func (e *EvaluationService) Evaluation(ctx context.Context,
 		}
 	}
 
+	canonicalFormat := ""
+	if strings.TrimSpace(runOpts.DatasetFormat) != "" {
+		canonicalFormat = NormalizeAgronomyDatasetFormat(runOpts.DatasetFormat)
+	}
+	cleanedCropScope := make([]string, 0, len(runOpts.CropScope))
+	for _, c := range runOpts.CropScope {
+		if trimmed := strings.TrimSpace(c); trimmed != "" {
+			cleanedCropScope = append(cleanedCropScope, trimmed)
+		}
+	}
+
 	detail := &types.EvaluationDetail{
 		Task: &types.EvaluationTask{
 			ID:              taskID,
 			TenantID:        tenantID,
 			DatasetID:       datasetID,
+			DatasetFormat:   canonicalFormat,
 			KnowledgeBaseID: knowledgeBaseID,
+			VersionTag:      strings.TrimSpace(runOpts.VersionTag),
 			Status:          types.EvaluationStatuePending,
 			StartTime:       time.Now().UTC(),
 		},
@@ -586,6 +657,9 @@ func (e *EvaluationService) Evaluation(ctx context.Context,
 				FallbackResponse:    conv.FallbackResponse,
 				RewritePromptSystem: conv.RewritePromptSystem,
 				RewritePromptUser:   conv.RewritePromptUser,
+				DataAnalysisEnabled: canonicalFormat == types.DatasetFormatStats,
+				AuditMode:           runOpts.AuditMode,
+				CropScope:           cleanedCropScope,
 			},
 		},
 		Metric: &types.MetricResult{
@@ -593,21 +667,33 @@ func (e *EvaluationService) Evaluation(ctx context.Context,
 		},
 	}
 
-	if err := e.store.saveRun(ctx, detail); err != nil {
+	initialSnapshot := snapshotEvaluationDetail(detail)
+	if err := e.store.saveRun(ctx, initialSnapshot); err != nil {
 		return nil, fmt.Errorf("failed to persist evaluation run: %w", err)
 	}
 
 	go func() {
 		newCtx := logger.CloneContext(ctx)
+		defer func() {
+			if r := recover(); r != nil {
+				now := time.Now().UTC()
+				detail.Task.Status = types.EvaluationStatueFailed
+				detail.Task.ErrMsg = fmt.Sprintf("evaluation task panicked: %v", r)
+				detail.Task.EndTime = &now
+				_ = e.store.saveRun(newCtx, snapshotEvaluationDetail(detail))
+				logger.Errorf(newCtx, "Evaluation task panicked: %v, task ID: %s", r, taskID)
+			}
+		}()
+
 		detail.Task.Status = types.EvaluationStatueRunning
-		_ = e.store.saveRun(newCtx, detail)
+		_ = e.store.saveRun(newCtx, snapshotEvaluationDetail(detail))
 
 		if err := e.EvalDataset(newCtx, detail, knowledgeBaseID); err != nil {
 			now := time.Now().UTC()
 			detail.Task.Status = types.EvaluationStatueFailed
 			detail.Task.ErrMsg = err.Error()
 			detail.Task.EndTime = &now
-			_ = e.store.saveRun(newCtx, detail)
+			_ = e.store.saveRun(newCtx, snapshotEvaluationDetail(detail))
 			logger.Errorf(newCtx, "Evaluation task failed: %v, task ID: %s", err, taskID)
 			return
 		}
@@ -615,11 +701,11 @@ func (e *EvaluationService) Evaluation(ctx context.Context,
 		now := time.Now().UTC()
 		detail.Task.Status = types.EvaluationStatueSuccess
 		detail.Task.EndTime = &now
-		_ = e.store.saveRun(newCtx, detail)
+		_ = e.store.saveRun(newCtx, snapshotEvaluationDetail(detail))
 		logger.Infof(newCtx, "Evaluation task completed successfully, task ID: %s", taskID)
 	}()
 
-	return detail, nil
+	return initialSnapshot, nil
 }
 
 // EvalDataset performs the actual evaluation of a dataset, persists per-case
@@ -635,28 +721,58 @@ func (e *EvaluationService) EvalDataset(ctx context.Context, detail *types.Evalu
 	}
 
 	detail.Task.Total = len(dataset)
-	if len(dataset) > 0 && detail.Task.DatasetFormat == "" {
+	if len(dataset) > 0 && (detail.Task.DatasetFormat == "" || detail.Task.DatasetFormat == types.DatasetFormatDefault) {
 		detail.Task.DatasetFormat = NormalizeAgronomyDatasetFormat(dataset[0].DatasetFormat)
 	}
-	if err := e.store.saveRun(ctx, detail); err != nil {
-		return err
+	if detail.Task.DatasetFormat == types.DatasetFormatStats && detail.Params != nil {
+		detail.Params.DataAnalysisEnabled = true
 	}
 
 	passages := getPassageList(dataset)
-	if e.knowledgeService != nil && len(passages) > 0 {
-		knowledge, kErr := e.knowledgeService.CreateKnowledgeFromPassageSync(ctx, knowledgeBaseID, passages, "")
+	evalKBID := strings.TrimSpace(knowledgeBaseID)
+
+	if len(passages) > 0 && e.knowledgeService != nil && e.knowledgeBaseService != nil {
+		ephemeralKB, kbErr := e.createEphemeralEvaluationKB(ctx, evalKBID)
+		if kbErr != nil {
+			logger.Errorf(ctx, "Failed to create ephemeral evaluation knowledge base: %v", kbErr)
+			return kbErr
+		}
+		ephemeralKBID := ephemeralKB.ID
+		defer func() {
+			_ = e.knowledgeBaseService.DeleteKnowledgeBase(ctx, ephemeralKBID)
+		}()
+
+		knowledge, kErr := e.knowledgeService.CreateKnowledgeFromPassageSync(ctx, ephemeralKBID, passages, "")
 		if kErr != nil {
 			logger.Errorf(ctx, "Failed to create knowledge from passages: %v", kErr)
 			return kErr
 		}
+		if knowledge != nil {
+			docID := knowledge.ID
+			defer func() {
+				_ = deleteReferencedKnowledge(ctx, e.knowledgeService, ephemeralKBID, []string{docID})
+			}()
+		}
+		evalKBID = ephemeralKBID
+		if detail.Task.KnowledgeBaseID == "" {
+			detail.Task.KnowledgeBaseID = ephemeralKBID
+		}
+	} else if evalKBID == "" && detail.Task.DatasetFormat != types.DatasetFormatStats && e.knowledgeBaseService != nil && e.modelService != nil {
+		ephemeralKB, kbErr := e.createEphemeralEvaluationKB(ctx, "")
+		if kbErr != nil {
+			logger.Errorf(ctx, "Failed to create ephemeral evaluation knowledge base: %v", kbErr)
+			return kbErr
+		}
+		ephemeralKBID := ephemeralKB.ID
 		defer func() {
-			if knowledge != nil {
-				_ = deleteReferencedKnowledge(ctx, e.knowledgeService, knowledgeBaseID, []string{knowledge.ID})
-			}
-			if e.knowledgeBaseService != nil && knowledgeBaseID != "" {
-				_ = e.knowledgeBaseService.DeleteKnowledgeBase(ctx, knowledgeBaseID)
-			}
+			_ = e.knowledgeBaseService.DeleteKnowledgeBase(ctx, ephemeralKBID)
 		}()
+		evalKBID = ephemeralKBID
+		detail.Task.KnowledgeBaseID = ephemeralKBID
+	}
+
+	if err := e.store.saveRun(ctx, snapshotEvaluationDetail(detail)); err != nil {
+		return err
 	}
 
 	var finished int
@@ -675,18 +791,28 @@ func (e *EvaluationService) EvalDataset(ctx context.Context, detail *types.Evalu
 			chatManage := detail.Params.Clone()
 			chatManage.Query = qaPair.Question
 			chatManage.RewriteQuery = qaPair.Question
-			chatManage.KnowledgeBaseIDs = []string{knowledgeBaseID}
 			if qaPair.CropDomain != "" && len(chatManage.CropScope) == 0 {
 				chatManage.CropScope = []string{qaPair.CropDomain}
 			}
-			chatManage.SearchTargets = types.SearchTargets{
-				&types.SearchTarget{
-					Type:            types.SearchTargetTypeKnowledgeBase,
-					KnowledgeBaseID: knowledgeBaseID,
-				},
+			if evalKBID != "" {
+				chatManage.KnowledgeBaseIDs = []string{evalKBID}
+				chatManage.SearchTargets = types.SearchTargets{
+					&types.SearchTarget{
+						Type:            types.SearchTargetTypeKnowledgeBase,
+						KnowledgeBaseID: evalKBID,
+					},
+				}
 			}
 
-			if err := e.sessionService.KnowledgeQAByEvent(ctx, chatManage, types.Pipline["rag"]); err != nil {
+			isStatsCase := detail.Task.DatasetFormat == types.DatasetFormatStats ||
+				NormalizeAgronomyDatasetFormat(qaPair.DatasetFormat) == types.DatasetFormatStats
+			pipelineStages := types.Pipline["rag"]
+			if isStatsCase {
+				chatManage.DataAnalysisEnabled = true
+				pipelineStages = evalStatsPipeline
+			}
+
+			if err := e.sessionService.KnowledgeQAByEvent(ctx, chatManage, pipelineStages); err != nil {
 				logger.Errorf(ctx, "Failed to process question %d: %v", i, err)
 				return err
 			}
@@ -715,9 +841,10 @@ func (e *EvaluationService) EvalDataset(ctx context.Context, detail *types.Evalu
 			metricResult.AgronomyMetrics = computeAgronomyMetrics(caseResults)
 			detail.Metric = metricResult
 			detail.Task.Finished = finished
+			runSnapshot := snapshotEvaluationDetail(detail)
 			mu.Unlock()
 
-			return e.store.saveRun(ctx, detail)
+			return e.store.saveRun(ctx, runSnapshot)
 		})
 	}
 
@@ -731,7 +858,7 @@ func (e *EvaluationService) EvalDataset(ctx context.Context, detail *types.Evalu
 	detail.Metric = finalMetric
 	detail.Task.Finished = finished
 	detail.CaseResults = caseResults
-	return e.store.saveRun(ctx, detail)
+	return e.store.saveRun(ctx, snapshotEvaluationDetail(detail))
 }
 
 var evalNumberTokenRe = regexp.MustCompile(`-?\d[\d,]*(?:\.\d+)?`)
@@ -754,7 +881,10 @@ func buildEvaluationCaseResult(
 		generated = strings.TrimSpace(cm.ChatResponse.Content)
 	}
 
-	retrievalSource := cm.RerankResult
+	retrievalSource := cm.MergeResult
+	if len(retrievalSource) == 0 {
+		retrievalSource = cm.RerankResult
+	}
 	if len(retrievalSource) == 0 {
 		retrievalSource = cm.SearchResult
 	}
@@ -795,6 +925,27 @@ func buildEvaluationCaseResult(
 			Content:           sr.Content,
 			NormalizedContent: verifier.NormalizeVerificationText(sr.Content),
 		})
+	}
+
+	if cm != nil && cm.AgriStatsResult != nil {
+		if agriRes, ok := cm.AgriStatsResult.(*agristats.AgriStatsResult); ok && agriRes != nil && strings.TrimSpace(agriRes.SummaryMarkdown) != "" {
+			alreadyPresent := false
+			for _, ev := range evidenceEntries {
+				if ev.ChunkID == "agristats_deterministic" || ev.Content == agriRes.SummaryMarkdown {
+					alreadyPresent = true
+					break
+				}
+			}
+			if !alreadyPresent {
+				evidenceEntries = append(evidenceEntries, &verifier.EvidenceEntry{
+					CitationID:        fmt.Sprintf("S%d", len(evidenceEntries)+1),
+					ChunkID:           "agristats_deterministic",
+					KnowledgeID:       "agristats:" + strings.Join(agriRes.TablesUsed, ","),
+					Content:           agriRes.SummaryMarkdown,
+					NormalizedContent: verifier.NormalizeVerificationText(agriRes.SummaryMarkdown),
+				})
+			}
+		}
 	}
 
 	if len(evidenceEntries) == 0 {
@@ -1095,24 +1246,63 @@ func percentileFloat64(sorted []float64, p float64) float64 {
 	return sorted[idx]
 }
 
-// getPassageList extracts and organizes passages from QA pairs
+// getPassageList extracts non-empty passages from QA pairs in deterministic PID order
+// without allocating sparse empty slots, and backfills missing PIDs so metric hooks
+// never index out of bounds when custom datasets omit explicit PIDs.
 func getPassageList(dataset []*types.QAPair) []string {
-	pIDMap := make(map[int]string)
-	maxPID := 0
+	maxExplicitPID := 0
 	for _, qaPair := range dataset {
-		for i := 0; i < len(qaPair.PIDs) && i < len(qaPair.Passages); i++ {
-			pIDMap[qaPair.PIDs[i]] = qaPair.Passages[i]
-			maxPID = max(maxPID, qaPair.PIDs[i])
+		if qaPair == nil {
+			continue
+		}
+		for _, pid := range qaPair.PIDs {
+			if pid > maxExplicitPID {
+				maxExplicitPID = pid
+			}
 		}
 	}
-	if len(pIDMap) == 0 {
+
+	nextAutoPID := maxExplicitPID + 1
+	pIDMap := make(map[int]string)
+	orderedPIDs := make([]int, 0)
+
+	for _, qaPair := range dataset {
+		if qaPair == nil || len(qaPair.Passages) == 0 {
+			continue
+		}
+		if len(qaPair.PIDs) < len(qaPair.Passages) {
+			backfilled := make([]int, len(qaPair.Passages))
+			copy(backfilled, qaPair.PIDs)
+			for j := len(qaPair.PIDs); j < len(qaPair.Passages); j++ {
+				backfilled[j] = nextAutoPID
+				nextAutoPID++
+			}
+			qaPair.PIDs = backfilled
+		}
+		for i, rawPassage := range qaPair.Passages {
+			if strings.TrimSpace(rawPassage) == "" {
+				continue
+			}
+			pid := qaPair.PIDs[i]
+			if _, exists := pIDMap[pid]; !exists {
+				pIDMap[pid] = rawPassage
+				orderedPIDs = append(orderedPIDs, pid)
+			}
+		}
+	}
+	if len(orderedPIDs) == 0 {
 		return nil
 	}
-	passages := make([]string, maxPID+1)
-	for i := 0; i <= maxPID; i++ {
-		if _, ok := pIDMap[i]; ok {
-			passages[i] = pIDMap[i]
+	sort.Ints(orderedPIDs)
+	passages := make([]string, 0, len(orderedPIDs))
+	seenText := make(map[string]struct{}, len(orderedPIDs))
+	for _, pid := range orderedPIDs {
+		txt := pIDMap[pid]
+		if _, dup := seenText[txt]; dup {
+			continue
 		}
+		seenText[txt] = struct{}{}
+		passages = append(passages, txt)
 	}
 	return passages
 }

@@ -334,3 +334,118 @@ func TestEvaluationPersistenceAcrossRestartAndCrossVersionComparison(t *testing.
 	_, err = svcReopened.CompareEvaluationRuns(otherTenantCtx, "eval-run-v1", "eval-run-v2")
 	require.ErrorContains(t, err, "tenant ID does not match")
 }
+
+type trackingKBService struct {
+	interfaces.KnowledgeBaseService
+	existingKBs map[string]*types.KnowledgeBase
+	createdKBs  []string
+	deletedKBs  []string
+}
+
+func (k *trackingKBService) GetKnowledgeBaseByID(_ context.Context, id string) (*types.KnowledgeBase, error) {
+	if kb, ok := k.existingKBs[id]; ok {
+		return kb, nil
+	}
+	return nil, gorm.ErrRecordNotFound
+}
+
+func (k *trackingKBService) CreateKnowledgeBase(_ context.Context, kb *types.KnowledgeBase) (*types.KnowledgeBase, error) {
+	cp := *kb
+	cp.ID = "ephemeral-eval-kb"
+	k.createdKBs = append(k.createdKBs, cp.ID)
+	return &cp, nil
+}
+
+func (k *trackingKBService) DeleteKnowledgeBase(_ context.Context, id string) error {
+	k.deletedKBs = append(k.deletedKBs, id)
+	return nil
+}
+
+type trackingStatsSessionService struct {
+	interfaces.SessionService
+	lastKBIDs       []string
+	lastStages      []types.EventType
+	lastDataEnabled bool
+	lastAuditMode   bool
+	lastCropScope   []string
+	panicOnCall     bool
+}
+
+func (s *trackingStatsSessionService) KnowledgeQAByEvent(_ context.Context, cm *types.ChatManage, stages []types.EventType) error {
+	if s.panicOnCall {
+		panic("simulated downstream panic")
+	}
+	s.lastKBIDs = append([]string(nil), cm.KnowledgeBaseIDs...)
+	s.lastStages = append([]types.EventType(nil), stages...)
+	s.lastDataEnabled = cm.DataAnalysisEnabled
+	s.lastAuditMode = cm.AuditMode
+	s.lastCropScope = append([]string(nil), cm.CropScope...)
+	cm.ChatResponse = &types.ChatResponse{Content: "2023年广西甘蔗产量为 6480 万吨 [S1]。"}
+	cm.SearchResult = []*types.SearchResult{
+		{ID: "agristats_deterministic", KnowledgeID: "agristats:china_sugarcane", Content: "2023年广西甘蔗产量为 6480 万吨。"},
+	}
+	return nil
+}
+
+func TestEvaluationExistingKBStatsPipelineAndPassageListResilience(t *testing.T) {
+	// 1. getPassageList handles empty PIDs and sparse large PIDs without sparse padding or index panics
+	sparseDataset := []*types.QAPair{
+		{QID: 1, Question: "Q1", Passages: []string{"Passage A", "Passage B"}},
+		{QID: 2, Question: "Q2", PIDs: []int{100001, 500002}, Passages: []string{"Passage C", "Passage A"}},
+	}
+	extracted := getPassageList(sparseDataset)
+	require.Equal(t, []string{"Passage C", "Passage A", "Passage B"}, extracted)
+	require.Len(t, sparseDataset[0].PIDs, 2)
+
+	// 2. Existing KB with zero inline passages queries caller's KB directly without creating an empty "evaluation" KB,
+	//    and Stats format enables DataAnalysisEnabled + DATA_ANALYSIS stage.
+	dbPath := filepath.Join(t.TempDir(), "stats_eval.db")
+	db := openTestEvaluationDB(t, dbPath)
+	ds := NewDatasetServiceWithDir(filepath.Join(t.TempDir(), "datasets"))
+	ctx := context.WithValue(context.Background(), types.TenantIDContextKey, uint64(42))
+
+	statsNoPassages := []byte(`[{"case_id":"ST-1","question":"2023年广西甘蔗产量是多少万吨？","answer":"6480 万吨","expected_numbers":["6480"]}]`)
+	_, err := ds.ImportDataset(ctx, "stats-no-inline-passages", "Stats", statsNoPassages)
+	require.NoError(t, err)
+
+	kbSvc := &trackingKBService{
+		existingKBs: map[string]*types.KnowledgeBase{
+			"kb-prod-sugarcane": {ID: "kb-prod-sugarcane", EmbeddingModelID: "emb-1", SummaryModelID: "chat-1"},
+		},
+	}
+	sessSvc := &trackingStatsSessionService{}
+	evalSvc := NewEvaluationService(&config.Config{}, ds, kbSvc, nil, sessSvc, nil, db).(*EvaluationService)
+
+	detail := &types.EvaluationDetail{
+		Task: &types.EvaluationTask{
+			ID:              "run-stats-existing-kb",
+			TenantID:        42,
+			DatasetID:       "stats-no-inline-passages",
+			DatasetFormat:   types.DatasetFormatStats,
+			KnowledgeBaseID: "kb-prod-sugarcane",
+			VersionTag:      "v1.2-stats",
+			Status:          types.EvaluationStatueRunning,
+		},
+		Params: &types.ChatManage{
+			PipelineRequest: types.PipelineRequest{
+				ChatModelID: "chat-1",
+				CropScope:   []string{"sugarcane"},
+				AuditMode:   true,
+			},
+		},
+	}
+	require.NoError(t, evalSvc.EvalDataset(ctx, detail, "kb-prod-sugarcane"))
+	require.Empty(t, kbSvc.createdKBs, "evaluating existing KB without inline passages must not create an empty evaluation KB")
+	require.Empty(t, kbSvc.deletedKBs)
+	require.Equal(t, []string{"kb-prod-sugarcane"}, sessSvc.lastKBIDs)
+	require.True(t, sessSvc.lastDataEnabled, "Stats dataset must enable DataAnalysisEnabled")
+	require.True(t, sessSvc.lastAuditMode)
+	require.Equal(t, []string{"sugarcane"}, sessSvc.lastCropScope)
+	require.Contains(t, sessSvc.lastStages, types.DATA_ANALYSIS)
+
+	// 3. DefaultDataset missing parquet files returns error instead of panicking
+	emptyDefaultDS := NewDatasetServiceWithDir(t.TempDir())
+	emptyDefaultDS.defaultDataDir = filepath.Join(t.TempDir(), "missing-samples")
+	_, err = emptyDefaultDS.GetDatasetByID(ctx, "default")
+	require.Error(t, err)
+}

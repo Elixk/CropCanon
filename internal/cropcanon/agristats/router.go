@@ -10,30 +10,31 @@ import (
 // ParsedIntent is the deterministic structured interpretation of a natural-
 // language agricultural statistics query.
 type ParsedIntent struct {
-	RawQuery        string
-	Matched         bool
-	Reason          string // Non-empty diagnostic when Matched == false
-	Crop            string
-	Scope           TableScope
-	Regions         []string
-	Provinces       []string
-	Countries       []string
-	ASEANRequested  bool
-	ProvinceCue     bool
-	GlobalCue       bool
-	Metrics         []MetricKind
-	TargetUnits     map[MetricKind]Unit
-	Operation       QueryOperation
-	AggFunc         string // SUM | AVG (only when Operation == OpAggregate)
-	SortAsc         bool
-	YearStart       int
-	YearEnd         int
-	Years           []int
-	RecentYears     int
-	UseBetween      bool
-	Limit           int
-	ExplicitLimit   bool
-	BenchmarkJoined bool
+	RawQuery            string
+	Matched             bool
+	Reason              string // Non-empty diagnostic when Matched == false
+	Crop                string
+	Scope               TableScope
+	Regions             []string
+	Provinces           []string
+	Countries           []string
+	CrossScopeCountries []string // Non-empty when comparing Chinese province(s) against foreign country(ies)
+	ASEANRequested      bool
+	ProvinceCue         bool
+	GlobalCue           bool
+	Metrics             []MetricKind
+	TargetUnits         map[MetricKind]Unit
+	Operation           QueryOperation
+	AggFunc             string // SUM | AVG (only when Operation == OpAggregate)
+	SortAsc             bool
+	YearStart           int
+	YearEnd             int
+	Years               []int
+	RecentYears         int
+	UseBetween          bool
+	Limit               int
+	ExplicitLimit       bool
+	BenchmarkJoined     bool
 }
 
 type aliasEntry struct {
@@ -181,7 +182,7 @@ var (
 
 	yearBetweenRe = regexp.MustCompile(`(?i)(?:between\s+|from\s+)?((?:19|20)\d{2})\s*(?:年)?\s*(?:[-–—~～]|至|到|and|to)\s*((?:19|20)\d{2})\s*(?:年)?`)
 	recentYearsRe = regexp.MustCompile(`(?i)(?:近|最近|过去)\s*([0-9一二两三四五六七八九十]+)\s*年|(?:last|past|recent)\s+(\d+)\s+years?`)
-	singleYearRe  = regexp.MustCompile(`(?:^|[^0-9])((?:19|20)\d{2})(?:[^0-9]|$)`)
+	digitRunRe    = regexp.MustCompile(`\d+`)
 
 	topNRe = regexp.MustCompile(`(?i)(?:排名前|前|top\s*|倒数第?|倒数|后)\s*([0-9一二两三四五六七八九十百]+)\s*(?:名|个|位|省|省份|国|国家|条|项)?`)
 	// Also support "最高的3个省" / "最低的5个国家"
@@ -363,29 +364,25 @@ func RouteQuery(registry *Registry, rawQuery string) *ParsedIntent {
 	extractYears(lower, intent)
 
 	// 6. Check statistical intent gating so non-statistical agricultural literature
-	// questions (e.g. "甘蔗赤腐病的防治方法") do NOT falsely trigger agristats.
-	hasStatCue := len(intent.Metrics) > 0 ||
-		containsAny(lower, "排名", "排行", "对比", "比较", "趋势", "变化", "最高", "最低", "最大", "最小", "统计", "数据", "rank", "compare", "trend", "highest", "lowest")
+	// questions (e.g. "甘蔗赤腐病的防治方法", "对比广西ROC22和桂糖42号的赤腐病抗性差异",
+	// "甘蔗每公顷施氮多少kg？") do NOT falsely trigger agristats.
 	hasDomainAnchor := intent.Crop != "" || len(intent.Provinces) > 0 || len(intent.Countries) > 0 ||
 		intent.ProvinceCue || intent.ASEANRequested || intent.GlobalCue
-	if !hasStatCue || !hasDomainAnchor {
+	if len(intent.Metrics) == 0 || !hasDomainAnchor {
 		intent.Reason = "query lacks canonical agricultural statistics metric or domain anchor"
 		return intent
 	}
-	if len(intent.Metrics) == 0 {
-		// Ranking/comparison/trend with crop + region defaults to production.
-		intent.Metrics = []MetricKind{MetricProduction}
-	}
 
 	// 7. Resolve geographic scope with explicit precedence rules:
-	//    Rule 1: China province OVERRIDES country alias ("中国"/"全国"/"我国").
+	//    Rule 1: China province OVERRIDES country alias ("中国"/"全国"/"我国"),
+	//            while mixed province + foreign country queries retain both sides.
 	//    Rule 2: ASEAN priority routing when ASEAN cue is present OR all
 	//            mentioned countries are ASEAN members and an ASEAN table exists.
 	//    Rule 3: Trade scope when trade metrics requested and trade table exists.
 	//    Rule 4: Global country scope otherwise.
-	intent.Scope, intent.Regions = resolveScopeAndRegions(registry, intent)
+	intent.Scope, intent.Regions = resolveScopeAndRegions(registry, intent, lower)
 
-	// 8. Verify at least one registered table can serve this crop & scope.
+	// 8. Verify registered tables can serve this crop & scope (including cross-scope legs).
 	if !registrySupportsIntent(registry, intent) {
 		intent.Reason = "no registered table matches requested crop and scope"
 		return intent
@@ -398,26 +395,42 @@ func RouteQuery(registry *Registry, rawQuery string) *ParsedIntent {
 	return intent
 }
 
-func resolveScopeAndRegions(registry *Registry, intent *ParsedIntent) (TableScope, []string) {
+func resolveScopeAndRegions(registry *Registry, intent *ParsedIntent, lower string) (TableScope, []string) {
 	// Trade scope takes precedence if trade metrics are explicitly requested and a trade table exists.
 	if hasTradeMetric(intent.Metrics) && hasScopeTable(registry, ScopeCropTrade, intent.Crop) {
+		if len(intent.Countries) > 0 && len(intent.Provinces) > 0 {
+			combined := append([]string(nil), intent.Provinces...)
+			combined = append(combined, intent.Countries...)
+			return ScopeCropTrade, combined
+		}
 		regions := nonEmptyOrFallback(intent.Countries, intent.Provinces)
 		return ScopeCropTrade, regions
 	}
 
 	// Rule 1: China province OVERRIDES country alias ("中国"/"全国"/"我国").
 	if len(intent.Provinces) > 0 || intent.ProvinceCue {
-		// Only yield to global scope if non-China foreign countries are explicitly compared AND no provinces were named.
-		hasForeign := false
+		var foreignCountries []string
+		hasExplicitChinaComparison := containsAny(lower, "中泰", "中印巴", "中巴印", "印中巴", "巴印中", "中国和", "中国与", "中国、")
+		for _, c := range intent.Countries {
+			if c != "中国" || hasExplicitChinaComparison {
+				foreignCountries = append(foreignCountries, c)
+			}
+		}
+		hasNonChina := false
 		for _, c := range intent.Countries {
 			if c != "中国" {
-				hasForeign = true
+				hasNonChina = true
 				break
 			}
 		}
-		if len(intent.Provinces) > 0 || !hasForeign {
+		if !hasNonChina {
 			return ScopeChinaProvince, append([]string(nil), intent.Provinces...)
 		}
+		// Mixed Chinese province(s) + foreign country(ies): preserve BOTH sides via cross-scope UNION ALL.
+		intent.CrossScopeCountries = foreignCountries
+		combined := append([]string(nil), intent.Provinces...)
+		combined = append(combined, foreignCountries...)
+		return ScopeGlobalCountry, combined
 	}
 
 	// Rule 2: ASEAN priority routing.
@@ -479,6 +492,15 @@ func hasScopeTable(registry *Registry, scope TableScope, crop string) bool {
 }
 
 func registrySupportsIntent(registry *Registry, intent *ParsedIntent) bool {
+	if len(intent.CrossScopeCountries) > 0 {
+		if !hasScopeTable(registry, ScopeChinaProvince, intent.Crop) {
+			return false
+		}
+		if allASEAN(intent.CrossScopeCountries) && hasScopeTable(registry, ScopeASEANCountry, intent.Crop) {
+			return true
+		}
+		return hasScopeTable(registry, ScopeGlobalCountry, intent.Crop)
+	}
 	if hasScopeTable(registry, intent.Scope, intent.Crop) {
 		return true
 	}
@@ -487,6 +509,39 @@ func registrySupportsIntent(registry *Registry, intent *ParsedIntent) bool {
 		return true
 	}
 	return false
+}
+
+func matchAndMaskPattern(scratch, pattern string) (bool, string) {
+	if isASCIIWord(pattern) {
+		if !containsASCIIWord(scratch, pattern) {
+			return false, scratch
+		}
+		return true, maskASCIIWord(scratch, pattern)
+	}
+	if !strings.Contains(scratch, pattern) {
+		return false, scratch
+	}
+	return true, strings.ReplaceAll(scratch, pattern, " ")
+}
+
+func maskASCIIWord(s, word string) string {
+	buf := []byte(s)
+	start := 0
+	for {
+		idx := strings.Index(string(buf[start:]), word)
+		if idx < 0 {
+			break
+		}
+		pos := start + idx
+		end := pos + len(word)
+		if hasASCIIWordBoundary(string(buf), pos, end) {
+			for i := pos; i < end; i++ {
+				buf[i] = ' '
+			}
+		}
+		start = end
+	}
+	return string(buf)
 }
 
 func extractTargetUnits(lower string, target map[MetricKind]Unit) {
@@ -517,11 +572,11 @@ func extractTargetUnits(lower string, target map[MetricKind]Unit) {
 		{"t/mu", UnitTonPerMu},
 	}
 	for _, yp := range yieldPatterns {
-		if strings.Contains(scratch, yp.pattern) {
+		if matched, next := matchAndMaskPattern(scratch, yp.pattern); matched {
 			if _, exists := target[MetricYield]; !exists {
 				target[MetricYield] = yp.unit
 			}
-			scratch = strings.ReplaceAll(scratch, yp.pattern, " ")
+			scratch = next
 		}
 	}
 
@@ -541,11 +596,11 @@ func extractTargetUnits(lower string, target map[MetricKind]Unit) {
 		{"10k_mu", Unit10kMu},
 	}
 	for _, ap := range areaPatterns {
-		if strings.Contains(scratch, ap.pattern) {
+		if matched, next := matchAndMaskPattern(scratch, ap.pattern); matched {
 			if _, exists := target[MetricArea]; !exists {
 				target[MetricArea] = ap.unit
 			}
-			scratch = strings.ReplaceAll(scratch, ap.pattern, " ")
+			scratch = next
 		}
 	}
 	// Check bare "ha" / "mu" / "亩" carefully (avoid matching "亩产" as area unit "亩").
@@ -577,17 +632,11 @@ func extractTargetUnits(lower string, target map[MetricKind]Unit) {
 		{"吨", UnitTon},
 	}
 	for _, mp := range massPatterns {
-		matched := false
-		if isASCIIWord(mp.pattern) {
-			matched = containsASCIIWord(scratch, mp.pattern)
-		} else {
-			matched = strings.Contains(scratch, mp.pattern)
-		}
-		if matched {
+		if matched, next := matchAndMaskPattern(scratch, mp.pattern); matched {
 			if _, exists := target[MetricProduction]; !exists {
 				target[MetricProduction] = mp.unit
 			}
-			scratch = strings.ReplaceAll(scratch, mp.pattern, " ")
+			scratch = next
 		}
 	}
 }
@@ -608,6 +657,36 @@ func containsASCIIWord(s, word string) bool {
 	}
 }
 
+func containsTerm(s string, terms ...string) bool {
+	for _, term := range terms {
+		if isASCIIWord(term) {
+			if containsASCIIWord(s, term) {
+				return true
+			}
+		} else if strings.Contains(s, term) {
+			return true
+		}
+	}
+	return false
+}
+
+func isMacroStatisticalAreaUnit(u Unit) bool {
+	return u == Unit10kMu || u == Unit10kHa || u == UnitKHa
+}
+
+func isMacroStatisticalMassUnit(u Unit) bool {
+	return u == Unit10kTon || u == UnitMT || u == UnitKT
+}
+
+func hasNonStatisticalAgronomyCue(lower string) bool {
+	return containsTerm(lower,
+		"施氮", "施磷", "施钾", "施肥", "追肥", "基肥", "氮肥", "磷肥", "钾肥", "化肥",
+		"农药", "药剂", "除草剂", "杀虫剂", "杀菌剂", "喷施", "播种量", "用种量", "灌水", "灌溉量",
+		"赤腐病", "黑穗病", "宿根矮化", "花叶病", "抗性", "抗病", "感病", "病原", "防治",
+		"基因", "转录组", "启动子", "克隆", "测序",
+	)
+}
+
 func extractMetrics(lower string, targetUnits map[MetricKind]Unit) ([]MetricKind, bool) {
 	var metrics []MetricKind
 	add := func(m MetricKind) {
@@ -619,23 +698,25 @@ func extractMetrics(lower string, targetUnits map[MetricKind]Unit) ([]MetricKind
 		metrics = append(metrics, m)
 	}
 
-	if containsAny(lower, "产量", "总产", "总产量", "产糖量", "食糖产量", "production", "output") {
+	if containsTerm(lower, "产量", "总产", "总产量", "产糖量", "食糖产量", "年产量", "production", "output", "outputs") {
 		add(MetricProduction)
 	}
-	if containsAny(lower, "面积", "种植面积", "播种面积", "收获面积", "植蔗面积", "area", "hectare") {
+	if containsTerm(lower, "面积", "种植面积", "播种面积", "收获面积", "植蔗面积", "耕地面积", "area", "areas") {
 		add(MetricArea)
 	}
-	if containsAny(lower, "单产", "亩产", "单位面积产量", "公顷单产", "yield") {
+	if containsTerm(lower, "单产", "亩产", "单位面积产量", "公顷单产", "平均亩产", "公顷产量", "yield", "yields") {
 		add(MetricYield)
 	}
-	if containsAny(lower, "出口量", "出口", "export") {
+	if containsTerm(lower, "出口量", "出口额", "出口", "export", "exports") {
 		add(MetricExport)
 	}
-	if containsAny(lower, "进口量", "进口", "import") {
+	if containsTerm(lower, "进口量", "进口额", "进口", "import", "imports") {
 		add(MetricImport)
 	}
 
-	benchmark := containsAny(lower, "目标单产", "基准单产", "基准值", "达标", "benchmark", "target yield")
+	explicitBenchmark := containsTerm(lower, "目标单产", "基准单产", "单产基准", "target yield", "yield benchmark")
+	contextualBenchmark := len(metrics) > 0 && containsTerm(lower, "基准值", "达标", "benchmark")
+	benchmark := explicitBenchmark || contextualBenchmark
 	if benchmark {
 		add(MetricTargetYield)
 		if len(metrics) == 1 {
@@ -643,15 +724,16 @@ func extractMetrics(lower string, targetUnits map[MetricKind]Unit) ([]MetricKind
 		}
 	}
 
-	// If explicit target units imply a metric that wasn't named directly.
-	if _, ok := targetUnits[MetricYield]; ok {
-		add(MetricYield)
-	}
-	if _, ok := targetUnits[MetricArea]; ok {
-		add(MetricArea)
-	}
-	if _, ok := targetUnits[MetricProduction]; ok && len(metrics) == 0 {
-		add(MetricProduction)
+	// Only infer a metric from macro statistical yearbook units (万吨/万亩/千公顷/etc.)
+	// when no explicit metric was named and no agronomic cultivation/pathology cue is present.
+	// Micro units (kg, 公顷, 亩, kg/ha) never synthesize statistical metrics on their own.
+	if len(metrics) == 0 && !hasNonStatisticalAgronomyCue(lower) {
+		if u, ok := targetUnits[MetricArea]; ok && isMacroStatisticalAreaUnit(u) {
+			add(MetricArea)
+		}
+		if u, ok := targetUnits[MetricProduction]; ok && isMacroStatisticalMassUnit(u) && len(metrics) == 0 {
+			add(MetricProduction)
+		}
 	}
 
 	return metrics, benchmark
@@ -684,12 +766,15 @@ func extractYears(lower string, intent *ParsedIntent) {
 		return
 	}
 
-	matches := singleYearRe.FindAllStringSubmatch(scratch, -1)
+	runs := digitRunRe.FindAllString(scratch, -1)
 	seen := map[int]bool{}
 	var years []int
-	for _, m := range matches {
-		y, err := strconv.Atoi(m[1])
-		if err != nil || y < 1900 || y > 2100 {
+	for _, run := range runs {
+		if len(run) != 4 {
+			continue
+		}
+		y, err := strconv.Atoi(run)
+		if err != nil || y < 1900 || y > 2099 {
 			continue
 		}
 		if !seen[y] {

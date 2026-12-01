@@ -1233,17 +1233,10 @@ func (b *graphBuilder) QueryPassagePPR(query string, topK int) graphinsights.PPR
 	return b.pprIndex.QueryPPR(query, topK)
 }
 
-// isKnownNonAgronomicTag identifies common general-domain NER labels when
-// emitted as bare attributes without a "type:" prefix so they are rejected
-// rather than misclassified via surrounding agronomic description keywords.
+// isKnownNonAgronomicTag delegates to graphinsights.IsKnownNonAgronomicTag so
+// write-time sanitization and read-time graph insights share identical tag exclusion.
 func isKnownNonAgronomicTag(raw string) bool {
-	switch strings.ToLower(strings.TrimSpace(raw)) {
-	case "person", "author", "researcher", "organization", "company", "institution",
-		"university", "journal", "publisher", "email", "funding", "grant", "website":
-		return true
-	default:
-		return false
-	}
+	return graphinsights.IsKnownNonAgronomicTag(raw)
 }
 
 // SanitizeAgronomicGraphData validates and filters a GraphData payload against

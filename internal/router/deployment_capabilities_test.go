@@ -5,11 +5,13 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/Tencent/WeKnora/internal/application/service"
 	"github.com/Tencent/WeKnora/internal/config"
 	"github.com/Tencent/WeKnora/internal/handler"
+	"github.com/Tencent/WeKnora/internal/handler/session"
 	"github.com/Tencent/WeKnora/internal/sandbox"
 	"github.com/gin-gonic/gin"
 )
@@ -203,5 +205,90 @@ func TestDeploymentCapabilitiesFromRouterCropCanon(t *testing.T) {
 	}
 	if body.Data.Capabilities["settings.sandbox.docker"].Reason != handler.CropCanonDisabledReason {
 		t.Fatalf("docker reason = %q, want %q", body.Data.Capabilities["settings.sandbox.docker"].Reason, handler.CropCanonDisabledReason)
+	}
+}
+
+func TestNewRouterSkipsGatedRoutesInCropCanonEdition(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	t.Setenv("CROPCANON_EDITION", "")
+	t.Setenv("WEKNORA_EDITION", "")
+
+	makeParams := func(edition string) RouterParams {
+		return RouterParams{
+			Config:                       &config.Config{Edition: edition},
+			KBHandler:                    &handler.KnowledgeBaseHandler{},
+			KnowledgeHandler:             &handler.KnowledgeHandler{},
+			TenantHandler:                &handler.TenantHandler{},
+			TenantMemberHandler:          &handler.TenantMemberHandler{},
+			ChunkHandler:                 &handler.ChunkHandler{},
+			SessionHandler:               &session.Handler{},
+			MessageHandler:               &handler.MessageHandler{},
+			ModelHandler:                 &handler.ModelHandler{},
+			ModelCredentialsHandler:      &handler.ModelCredentialsHandler{},
+			SandboxConfigHandler:         &handler.SandboxConfigHandler{},
+			SandboxSkillHandler:          &handler.SandboxSkillHandler{},
+			SystemHandler:                &handler.SystemHandler{},
+			MCPServiceHandler:            &handler.MCPServiceHandler{},
+			MCPCredentialsHandler:        &handler.MCPCredentialsHandler{},
+			MCPOAuthHandler:              &handler.MCPOAuthHandler{},
+			CustomAgentHandler:           &handler.CustomAgentHandler{},
+			SkillHandler:                 &handler.SkillHandler{},
+			OrganizationHandler:          &handler.OrganizationHandler{},
+			IMHandler:                    &handler.IMHandler{},
+			EmbedChannelHandler:          &handler.EmbedChannelHandler{},
+			WikiPageHandler:              &handler.WikiPageHandler{},
+			DataSourceHandler:            &handler.DataSourceHandler{},
+			DataSourceCredentialsHandler: &handler.DataSourceCredentialsHandler{},
+			EvaluationHandler:            &handler.EvaluationHandler{},
+			GraphSearchHandler:           &handler.GraphSearchHandler{},
+			TagHandler:                   &handler.TagHandler{},
+			FAQHandler:                   &handler.FAQHandler{},
+			WebSearchProviderHandler:     &handler.WebSearchProviderHandler{},
+			WebSearchCredentialsHandler:  &handler.WebSearchProviderCredentialsHandler{},
+			AutomationHandler:            &handler.AutomationHandler{},
+		}
+	}
+
+	cropEngine := NewRouter(makeParams("cropcanon"))
+	forbiddenPrefixes := []string{
+		"/api/v1/organizations",
+		"/api/v1/im-channels",
+		"/api/v1/im",
+		"/api/v1/embed-channels",
+		"/api/v1/embed",
+		"/embed",
+		"/api/v1/sandbox-configs",
+	}
+	for _, ri := range cropEngine.Routes() {
+		for _, prefix := range forbiddenPrefixes {
+			if ri.Path == prefix || strings.HasPrefix(ri.Path, prefix+"/") {
+				t.Fatalf("cropcanon edition must not mount gated route %s %s", ri.Method, ri.Path)
+			}
+		}
+		if strings.Contains(ri.Path, "/sandbox") {
+			t.Fatalf("cropcanon edition must not mount sandbox route %s %s", ri.Method, ri.Path)
+		}
+	}
+
+	// Standard edition with identical handlers still mounts those routes.
+	stdEngine := NewRouter(makeParams("standard"))
+	var foundOrg, foundSandbox, foundIM, foundEmbed bool
+	for _, ri := range stdEngine.Routes() {
+		if strings.HasPrefix(ri.Path, "/api/v1/organizations") {
+			foundOrg = true
+		}
+		if strings.HasPrefix(ri.Path, "/api/v1/sandbox-configs") {
+			foundSandbox = true
+		}
+		if strings.HasPrefix(ri.Path, "/api/v1/im-channels") {
+			foundIM = true
+		}
+		if strings.HasPrefix(ri.Path, "/api/v1/embed-channels") {
+			foundEmbed = true
+		}
+	}
+	if !foundOrg || !foundSandbox || !foundIM || !foundEmbed {
+		t.Fatalf("standard edition missing expected routes: org=%t sandbox=%t im=%t embed=%t",
+			foundOrg, foundSandbox, foundIM, foundEmbed)
 	}
 }

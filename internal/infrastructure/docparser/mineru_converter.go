@@ -11,6 +11,7 @@ import (
 	"mime/multipart"
 	"net/http"
 	"net/url"
+	"os"
 	"path"
 	"path/filepath"
 	"regexp"
@@ -58,8 +59,17 @@ func NewMinerUReader(overrides map[string]string) *MinerUReader {
 		legacyOCREnabled = &value
 	}
 
+	endpoint := strings.TrimRight(strings.TrimSpace(overrides["mineru_endpoint"]), "/")
+	if endpoint == "" {
+		endpoint = strings.TrimRight(firstNonEmpty(
+			strings.TrimSpace(os.Getenv("CROPCANON_MINERU_ENDPOINT")),
+			strings.TrimSpace(os.Getenv("MINERU_ENDPOINT")),
+			strings.TrimSpace(os.Getenv("CROPCANON_MINERU_URL")),
+		), "/")
+	}
+
 	c := &MinerUReader{
-		endpoint:      strings.TrimRight(overrides["mineru_endpoint"], "/"),
+		endpoint:      endpoint,
 		timeout:       requestTimeoutFromEnv("WEKNORA_MINERU_TIMEOUT", defaultMinerUTimeout),
 		apiKey:        strings.TrimSpace(overrides["mineru_server_api_key"]),
 		tier:          resolveMinerUTier(overrides["mineru_tier"]),

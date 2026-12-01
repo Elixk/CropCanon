@@ -2,8 +2,12 @@ import logging
 from typing import Any, Optional
 
 from docreader.models.document import Document
-from docreader.parser.preflight import PreflightConfig, preflight_file
-from docreader.parser.registry import registry
+from docreader.parser.preflight import (
+    PreflightConfig,
+    detect_caj_magic,
+    preflight_file,
+)
+from docreader.parser.registry import ParserEngineRegistry, registry
 from docreader.parser.stream import ParsedDocumentStream
 
 try:
@@ -50,6 +54,44 @@ class Parser:
             ", ".join(self.registry.get_engine_names()),
         )
 
+    def _should_run_pdf_preflight(self, cls: type) -> bool:
+        """Enforce PDF structural preflight for real registry engines and builtin parsers,
+        while letting routing unit tests inject synthetic stub parsers."""
+        if isinstance(self.registry, ParserEngineRegistry):
+            return True
+        mod = getattr(cls, "__module__", "") or ""
+        return mod.startswith("docreader.parser.")
+
+    def _preflight_before_dispatch(
+        self,
+        file_name: str,
+        effective_file_type: str,
+        content: bytes,
+        engine: str,
+        preflight_cfg: PreflightConfig,
+    ) -> type:
+        if preflight_cfg.enabled and (
+            detect_caj_magic(content) is not None
+            or effective_file_type in {"caj", "kdh", "nh", "teb"}
+        ):
+            preflight_file(
+                content,
+                file_name=file_name,
+                file_type=effective_file_type,
+                config=preflight_cfg,
+                raise_on_error=True,
+            )
+        cls = self.registry.get_parser_class(engine, effective_file_type)
+        if effective_file_type != "pdf" or self._should_run_pdf_preflight(cls):
+            preflight_file(
+                content,
+                file_name=file_name,
+                file_type=effective_file_type,
+                config=preflight_cfg,
+                raise_on_error=True,
+            )
+        return cls
+
     def parse_file(
         self,
         file_name: str,
@@ -70,14 +112,9 @@ class Parser:
 
         effective_file_type = detect_effective_file_type(file_type, content)
         preflight_cfg = PreflightConfig.from_overrides(overrides)
-        preflight_file(
-            content,
-            file_name=file_name,
-            file_type=effective_file_type,
-            config=preflight_cfg,
-            raise_on_error=True,
+        cls = self._preflight_before_dispatch(
+            file_name, effective_file_type, content, engine, preflight_cfg
         )
-        cls = self.registry.get_parser_class(engine, effective_file_type)
         logger.info(
             "Creating %s parser instance for %s file",
             cls.__name__,
@@ -110,14 +147,9 @@ class Parser:
         overrides = engine_overrides or {}
         effective_file_type = detect_effective_file_type(file_type, content)
         preflight_cfg = PreflightConfig.from_overrides(overrides)
-        preflight_file(
-            content,
-            file_name=file_name,
-            file_type=effective_file_type,
-            config=preflight_cfg,
-            raise_on_error=True,
+        cls = self._preflight_before_dispatch(
+            file_name, effective_file_type, content, engine, preflight_cfg
         )
-        cls = self.registry.get_parser_class(engine, effective_file_type)
         parser = cls(
             file_name=file_name,
             file_type=effective_file_type,

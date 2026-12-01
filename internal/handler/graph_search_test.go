@@ -250,3 +250,104 @@ func TestGraphSearchHandler_AnalyzeAgronomicInsightsAndPPR(t *testing.T) {
 	require.Contains(t, w.Body.String(), `"research_gaps"`)
 	require.Contains(t, w.Body.String(), `"passage_id":"p2"`)
 }
+
+type graphInsightsRepoStub struct {
+	candidates *types.GraphSearchCandidates
+}
+
+func (g *graphInsightsRepoStub) SearchGraph(context.Context, types.NameSpace, string) (*types.GraphSearchCandidates, error) {
+	return g.candidates, nil
+}
+
+type graphInsightsEvidenceStub struct {
+	chunks []types.GraphSearchSourceChunk
+}
+
+func (e *graphInsightsEvidenceStub) GetGraphSourceChunks(context.Context, uint64, string, []string) ([]types.GraphSearchSourceChunk, error) {
+	return e.chunks, nil
+}
+
+func TestGraphSearchHandler_KBGraphPrunesDisabledChunksExposesTruncationAndDropsPersonTag(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	r := gin.New()
+	r.Use(middleware.ErrorHandler(), func(c *gin.Context) {
+		c.Set(types.TenantIDContextKey.String(), uint64(1))
+		c.Set(types.UserIDContextKey.String(), "reader")
+		c.Next()
+	})
+	kbSvc := &stubKBOnlyService{getByID: func(_ context.Context, id string) (*types.KnowledgeBase, error) {
+		return &types.KnowledgeBase{
+			ID:           id,
+			TenantID:     1,
+			ExtractConfig: &types.ExtractConfig{Enabled: true},
+		}, nil
+	}}
+	graphRepo := &graphInsightsRepoStub{
+		candidates: &types.GraphSearchCandidates{
+			TruncationReasons: []string{"max_seed_nodes"},
+			Graph: &types.GraphData{
+				Node: []*types.GraphNode{
+					{
+						ID:          "n-live",
+						Name:        "ROC22",
+						KnowledgeID: "doc-live",
+						Chunks:      []string{"chk-live"},
+						Attributes:  []string{"type:Cultivar", "高糖品种"},
+					},
+					{
+						ID:          "n-disabled",
+						Name:        "SecretDisabledTrait",
+						KnowledgeID: "doc-disabled",
+						Chunks:      []string{"chk-disabled"},
+						Attributes:  []string{"type:Trait"},
+					},
+					{
+						ID:          "n-person",
+						Name:        "Wei Chen",
+						KnowledgeID: "doc-live",
+						Chunks:      []string{"chk-live"},
+						// Bare Person tag without "type:" prefix must NOT be misclassified via ROC22 keyword!
+						Attributes: []string{"Person", "选育了甘蔗品种ROC22"},
+					},
+				},
+				Relation: []*types.GraphRelation{
+					{
+						ID:       "r-disabled",
+						SourceID: "n-live",
+						TargetID: "n-disabled",
+						Node1:    "ROC22",
+						Node2:    "SecretDisabledTrait",
+						Type:     "HAS_TRAIT",
+					},
+				},
+			},
+		},
+	}
+	evRepo := &graphInsightsEvidenceStub{
+		chunks: []types.GraphSearchSourceChunk{
+			{
+				ID:              "chk-live",
+				TenantID:        1,
+				KnowledgeBaseID: "kb-1",
+				KnowledgeID:     "doc-live",
+				Content:         "ROC22 is a leading sugarcane cultivar.",
+			},
+		},
+	}
+	h := NewGraphSearchHandlerWithRepo(&KnowledgeBaseHandler{service: kbSvc}, nil, graphRepo, evRepo)
+	r.POST("/knowledge-bases/:id/graph-insights", h.AnalyzeAgronomicInsights)
+
+	w := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "/knowledge-bases/kb-1/graph-insights", strings.NewReader(`{}`))
+	req.Header.Set("Content-Type", "application/json")
+	r.ServeHTTP(w, req)
+
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	body := w.Body.String()
+	require.Contains(t, body, `"truncated":true`)
+	require.Contains(t, body, `"max_seed_nodes"`)
+	require.Contains(t, body, `"ROC22"`)
+	require.NotContains(t, body, `"SecretDisabledTrait"`)
+	require.NotContains(t, body, `"Wei Chen"`)
+	require.Contains(t, body, `"dropped_nodes":1`) // Wei Chen dropped as Person
+}

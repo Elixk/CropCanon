@@ -849,3 +849,214 @@ func TestEdgeCases_ASEANFallback_EnglishCSV_RecentYears_Aggregate_TwoHopJoin(t *
 		t.Fatalf("2-hop join path mismatch: ok=%v path=%+v", ok, path)
 	}
 }
+
+func TestTradeExportAndImportQueriesAndExportDatabaseRejection(t *testing.T) {
+	reg := NewRegistry()
+	tradeCSV := strings.Join([]string{
+		"crop,country,year,export_kt,import_kt",
+		"sugarcane,巴西,2023,28500.0,12.0",
+		"sugarcane,泰国,2023,7600.0,45.0",
+		"sugarcane,中国,2023,180.0,4950.0",
+	}, "\n") + "\n"
+	if err := reg.RegisterTable(TableSpec{
+		Name:         "sugarcane_trade_stats",
+		DisplayName:  "全球食糖与甘蔗贸易统计表",
+		Scope:        ScopeCropTrade,
+		SourceName:   "UN Comtrade & FAOSTAT Trade (2023)",
+		SourceFormat: SourceFormatInlineCSV,
+		InlineCSV:    tradeCSV,
+		YearMin:      2023,
+		YearMax:      2023,
+		DefaultCrops: []string{"sugarcane"},
+		Dimensions:   DimensionColumns{Crop: "crop", Country: "country", Year: "year"},
+		Metrics: map[MetricKind]MetricColumn{
+			MetricExport: {Column: "export_kt", Unit: UnitKT, Label: "出口量"},
+			MetricImport: {Column: "import_kt", Unit: UnitKT, Label: "进口量"},
+		},
+		Priority: 25,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	eng, err := NewEngine(reg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = eng.Close() }()
+	ctx := context.Background()
+
+	res, err := eng.Query(ctx, "2023年巴西、泰国、中国甘蔗出口量和进口量对比")
+	if err != nil {
+		t.Fatalf("trade query error: %v", err)
+	}
+	if !res.Matched || res.Scope != ScopeCropTrade || res.RowCount != 3 {
+		t.Fatalf("expected 3 matched crop_trade rows, got matched=%v scope=%s count=%d sql=%s",
+			res.Matched, res.Scope, res.RowCount, res.SQL)
+	}
+	if !strings.Contains(res.SQL, `AS "export"`) || !strings.Contains(res.SQL, `AS "import"`) {
+		t.Fatalf("expected quoted export/import aliases in SQL: %s", res.SQL)
+	}
+	if !almostEqual(asFloat(t, res.Rows[0], "export"), 28500.0, 1e-6) ||
+		!almostEqual(asFloat(t, res.Rows[2], "import"), 4950.0, 1e-6) {
+		t.Fatalf("unexpected trade row values: %+v", res.Rows)
+	}
+
+	// Double-quoted identifier escaping ("" inside quotes) passes when safe, while
+	// raw EXPORT DATABASE / IMPORT DATABASE / DROP / ATTACH are strictly rejected.
+	malicious := []string{
+		`EXPORT DATABASE '/tmp/pwn'`,
+		`IMPORT DATABASE '/tmp/pwn'`,
+		`SELECT * FROM "sugarcane_trade_stats"; EXPORT DATABASE '/tmp/pwn'`,
+		`SELECT * FROM "sugarcane_trade_stats"; IMPORT DATABASE '/tmp/pwn'`,
+		`SELECT * FROM "sugarcane_trade_stats" EXPORT`,
+		`SELECT * FROM "sugarcane_trade_stats" IMPORT`,
+		`ATTACH '/tmp/evil.db' AS evil`,
+		`DROP TABLE "sugarcane_trade_stats"`,
+	}
+	for _, bad := range malicious {
+		if err := ValidateReadOnlySQL(bad, []string{"sugarcane_trade_stats"}); err == nil {
+			t.Fatalf("expected malicious SQL %q to be rejected", bad)
+		}
+	}
+}
+
+func TestRoutingPrecisionMultiYearCrossScopeAndCSVResilience(t *testing.T) {
+	reg := buildStandardStatsRegistry(t)
+	eng, err := NewEngine(reg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = eng.Close() }()
+	ctx := context.Background()
+
+	// 1. Non-statistical literature & agronomic fertilization queries MUST NOT match.
+	nonStatsQueries := []string{
+		"对比广西ROC22和桂糖42号的赤腐病抗性差异",
+		"对比广西甘蔗ROC22和桂糖42号的赤腐病抗性差异",
+		"甘蔗每公顷施氮多少kg？",
+		"甘蔗每亩施钾肥多少公斤？",
+		"广西甘蔗宿根矮化病变化趋势与防治数据",
+		"Sugarcane cultivars in Jharkhand and Khartoum drought tolerance",
+	}
+	for _, q := range nonStatsQueries {
+		res, err := eng.Query(ctx, q)
+		if err != nil {
+			t.Fatalf("query %q error: %v", q, err)
+		}
+		if res.Matched {
+			t.Fatalf("literature/cultivation query %q hijacked by agristats: scope=%s sql=%s", q, res.Scope, res.SQL)
+		}
+	}
+
+	// Verify "kha" word-boundary guard directly on unit extraction.
+	units := map[MetricKind]Unit{}
+	extractTargetUnits("sugarcane in jharkhand and khartoum", units)
+	if _, hasArea := units[MetricArea]; hasArea {
+		t.Fatalf("Jharkhand/Khartoum must not trigger UnitKHa: %+v", units)
+	}
+	extractTargetUnits("sugarcane area in kha", units)
+	if units[MetricArea] != UnitKHa {
+		t.Fatalf("standalone kha must trigger UnitKHa, got %+v", units)
+	}
+
+	// 2. Multi-year enumeration ("2020、2022、2023年") captures all 3 years without skipping 2022.
+	multiYr, err := eng.Query(ctx, "2020、2022、2023年巴西甘蔗产量对比")
+	if err != nil {
+		t.Fatalf("multi-year query error: %v", err)
+	}
+	if !multiYr.Matched || multiYr.RowCount != 3 {
+		t.Fatalf("expected 3 rows for 2020/2022/2023, got matched=%v count=%d sql=%s",
+			multiYr.Matched, multiYr.RowCount, multiYr.SQL)
+	}
+	gotYears := map[int64]bool{}
+	for _, r := range multiYr.Rows {
+		gotYears[asInt64(t, r, "year")] = true
+	}
+	for _, wy := range []int64{2020, 2022, 2023} {
+		if !gotYears[wy] {
+			t.Fatalf("missing year %d in multi-year rows: %+v", wy, multiYr.Rows)
+		}
+	}
+
+	// 3. Mixed Chinese province + foreign country comparison ("广西和泰国甘蔗产量对比")
+	// preserves BOTH 广西 and 泰国 instead of silently dropping 泰国.
+	mixed, err := eng.Query(ctx, "广西和泰国甘蔗产量对比")
+	if err != nil {
+		t.Fatalf("mixed province+country query error: %v", err)
+	}
+	if !mixed.Matched || mixed.RowCount != 2 {
+		t.Fatalf("expected 2 rows (广西 + 泰国), got matched=%v count=%d sql=%s",
+			mixed.Matched, mixed.RowCount, mixed.SQL)
+	}
+	seenRegions := map[string]float64{}
+	for _, r := range mixed.Rows {
+		regName, _ := r["region"].(string)
+		seenRegions[regName] = asFloat(t, r, "production")
+	}
+	if !almostEqual(seenRegions["泰国"], 9207.0, 1e-6) || !almostEqual(seenRegions["广西"], 7050.0, 1e-6) {
+		t.Fatalf("expected both 泰国(9207.0) and 广西(7050.0), got %+v", seenRegions)
+	}
+
+	// When only a provincial table exists (no country table), mixed comparison refuses truncation cleanly.
+	provOnlyReg := NewRegistry()
+	provTbl, _ := reg.Table("china_province_sugarcane_stats")
+	if err := provOnlyReg.RegisterTable(*provTbl); err != nil {
+		t.Fatal(err)
+	}
+	provOnlyEng, err := NewEngine(provOnlyReg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = provOnlyEng.Close() }()
+	unmatchedMixed, err := provOnlyEng.Query(ctx, "广西和泰国甘蔗产量对比")
+	if err != nil || unmatchedMixed.Matched {
+		t.Fatalf("provincial-only registry must not silently drop 泰国: res=%+v err=%v", unmatchedMixed, err)
+	}
+
+	// 4. CSV resilience with "N/A" and "-" yearbook cells under all_varchar=true + TRY_CAST.
+	dirtyReg := NewRegistry()
+	dirtyCSV := strings.Join([]string{
+		"crop,province,year,production_10k_ton,area_10k_mu",
+		"sugarcane,广西,2023,7200.0,1125.0",
+		"sugarcane,云南,2023,N/A,-",
+		"sugarcane,广东,2023,1200.0,0",
+	}, "\n") + "\n"
+	if err := dirtyReg.RegisterTable(TableSpec{
+		Name:         "dirty_yearbook_stats",
+		DisplayName:  "含缺失符统计年鉴表",
+		Scope:        ScopeChinaProvince,
+		SourceName:   "年鉴缺失值测试",
+		SourceFormat: SourceFormatInlineCSV,
+		InlineCSV:    dirtyCSV,
+		YearMin:      2023,
+		YearMax:      2023,
+		DefaultCrops: []string{"sugarcane"},
+		Dimensions:   DimensionColumns{Crop: "crop", Province: "province", Year: "year"},
+		Metrics: map[MetricKind]MetricColumn{
+			MetricProduction: {Column: "production_10k_ton", Unit: Unit10kTon, Label: "产量"},
+			MetricArea:       {Column: "area_10k_mu", Unit: Unit10kMu, Label: "面积"},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	dirtyEng, err := NewEngine(dirtyReg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = dirtyEng.Close() }()
+
+	dirtyRes, err := dirtyEng.Query(ctx, "2023年中国各省甘蔗产量（千吨）和单产（吨/公顷）排名")
+	if err != nil {
+		t.Fatalf("dirty yearbook CSV query crashed: %v", err)
+	}
+	if !dirtyRes.Matched || dirtyRes.RowCount != 3 {
+		t.Fatalf("expected 3 rows from dirty CSV, got matched=%v count=%d", dirtyRes.Matched, dirtyRes.RowCount)
+	}
+	if !almostEqual(asFloat(t, dirtyRes.Rows[0], "production"), 72000.0, 1e-6) ||
+		!almostEqual(asFloat(t, dirtyRes.Rows[0], "yield"), 96.0, 1e-6) {
+		t.Fatalf("unexpected converted/derived values on valid row: %+v", dirtyRes.Rows[0])
+	}
+	if dirtyRes.Rows[2]["production"] != nil || dirtyRes.Rows[2]["yield"] != nil {
+		t.Fatalf("expected nil for N/A and '-' cells, got %+v", dirtyRes.Rows[2])
+	}
+}

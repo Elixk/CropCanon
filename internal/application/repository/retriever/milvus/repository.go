@@ -695,6 +695,13 @@ func (m *milvusRepository) getBaseFilterForQuery(params types.RetrieveParams) (s
 			Value:    params.ExcludeKnowledgeIDs,
 		})
 	}
+	if len(params.ExcludeTagIDs) > 0 {
+		filters = append(filters, &universalFilterCondition{
+			Field:    fieldTagID,
+			Operator: operatorNotIn,
+			Value:    params.ExcludeTagIDs,
+		})
+	}
 	if len(params.ExcludeChunkIDs) > 0 {
 		filters = append(filters, &universalFilterCondition{
 			Field:    fieldChunkID,

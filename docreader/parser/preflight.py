@@ -18,8 +18,12 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 import os
 import re
+import threading
 import unicodedata
 from typing import Any, Optional, Sequence
+
+# Shared process-global re-entrant lock for pypdfium2 (pdfium C library is not thread-safe).
+PDFIUM_LOCK = threading.RLock()
 
 # Structured preflight error codes
 ERR_CNKI_CAJ_UNSUPPORTED = "ERR_CNKI_CAJ_UNSUPPORTED"
@@ -298,13 +302,14 @@ def count_pdf_pages_fast(data: bytes) -> Optional[int]:
     try:
         import pypdfium2 as pdfium  # type: ignore
 
-        doc = pdfium.PdfDocument(data)
-        try:
-            return len(doc)
-        finally:
-            close = getattr(doc, "close", None)
-            if close:
-                close()
+        with PDFIUM_LOCK:
+            doc = pdfium.PdfDocument(data)
+            try:
+                return len(doc)
+            finally:
+                close = getattr(doc, "close", None)
+                if close:
+                    close()
     except Exception:
         pass
 

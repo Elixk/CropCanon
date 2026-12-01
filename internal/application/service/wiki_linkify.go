@@ -204,24 +204,33 @@ func sortSpans(spans []span) {
 //
 // Covered forbidden regions:
 //   - fenced code blocks delimited by ``` or ~~~
+//   - CommonMark 4-space / tab indented code blocks
+//   - Markdown ATX headings (# ... ###### ...)
 //   - inline code delimited by matching ` runs
 //   - existing [[slug|...]] / [[slug]] wiki links
 //   - inline markdown links [text](url) and images ![alt](url)
 //   - full reference-style links [text][label]
 //   - reference link definitions: lines of the form [label]: url ...
-//   - autolinks <url>
+//   - autolinks <url> and HTML tags / comments / inline anchor-code elements
 func computeForbiddenSpans(s string) ([]span, map[string]struct{}) {
-	spans := make([]span, 0, 8)
+	spans := make([]span, 0, 12)
 	used := make(map[string]struct{})
 	i := 0
 	n := len(s)
 
-	// Pass 1: reference link definitions. These live on their own line and the
-	// main structural pass below would otherwise treat `[label]` as a dangling
-	// open bracket. Recording them up-front keeps both branches simple.
+	// Pass 1: line-structural regions (reference definitions and ATX headings).
+	// Recording ATX headings here keeps headings protected from link injection
+	// while allowing the main loop below to still collect any pre-existing [[slug]]
+	// inside a heading into `used`.
 	for _, sp := range scanReferenceDefinitions(s) {
 		spans = append(spans, sp)
 	}
+	for _, sp := range scanATXHeadings(s) {
+		spans = append(spans, sp)
+	}
+
+	prevLineBlank := true
+	inIndentedCode := false
 
 	for i < n {
 		// Fenced code block: line starts with ``` or ~~~
@@ -230,7 +239,30 @@ func computeForbiddenSpans(s string) ([]span, map[string]struct{}) {
 			end := findFenceEnd(s, i+fenceLen, fenceCh, fenceLen)
 			spans = append(spans, span{start: i, end: end})
 			i = end
+			prevLineBlank = false
+			inIndentedCode = false
 			continue
+		}
+
+		// Indented code block: at start of line, 4+ spaces or leading tab
+		// following a blank line (or continuing an indented code block).
+		if i == 0 || s[i-1] == '\n' {
+			lineEnd := lineEndOffset(s, i)
+			line := s[i:lineEnd]
+			if isBlankMarkdownLine(line) {
+				prevLineBlank = true
+				i = lineEnd
+				continue
+			}
+			if (prevLineBlank || inIndentedCode) && hasIndentedCodePrefix(line) {
+				spans = append(spans, span{start: i, end: lineEnd})
+				inIndentedCode = true
+				prevLineBlank = false
+				i = lineEnd
+				continue
+			}
+			inIndentedCode = false
+			prevLineBlank = false
 		}
 
 		c := s[i]
@@ -296,6 +328,11 @@ func computeForbiddenSpans(s string) ([]span, map[string]struct{}) {
 				i = end
 				continue
 			}
+			if end, ok := matchHTMLSpan(s, i); ok {
+				spans = append(spans, span{start: i, end: end})
+				i = end
+				continue
+			}
 			i++
 		default:
 			i++
@@ -304,6 +341,116 @@ func computeForbiddenSpans(s string) ([]span, map[string]struct{}) {
 
 	sortSpans(spans)
 	return spans, used
+}
+
+func lineEndOffset(s string, lineStart int) int {
+	nl := strings.IndexByte(s[lineStart:], '\n')
+	if nl < 0 {
+		return len(s)
+	}
+	return lineStart + nl + 1
+}
+
+func isBlankMarkdownLine(line string) bool {
+	return strings.Trim(line, " \t\r\n") == ""
+}
+
+func hasIndentedCodePrefix(line string) bool {
+	if len(line) == 0 {
+		return false
+	}
+	if line[0] == '\t' {
+		return true
+	}
+	return len(line) >= 4 && line[0] == ' ' && line[1] == ' ' && line[2] == ' ' && line[3] == ' '
+}
+
+func scanATXHeadings(s string) []span {
+	var out []span
+	lineStart := 0
+	for lineStart < len(s) {
+		lineEnd := lineEndOffset(s, lineStart)
+		// Skip fenced code blocks so `# comment` inside ```python is handled by fence logic.
+		if isFenceStart(s, lineStart) {
+			fenceLen, fenceCh := fenceRun(s, lineStart)
+			lineStart = findFenceEnd(s, lineStart+fenceLen, fenceCh, fenceLen)
+			continue
+		}
+		indent := 0
+		for indent < 3 && lineStart+indent < lineEnd && s[lineStart+indent] == ' ' {
+			indent++
+		}
+		pos := lineStart + indent
+		hashes := 0
+		for pos+hashes < lineEnd && s[pos+hashes] == '#' {
+			hashes++
+		}
+		if hashes >= 1 && hashes <= 6 {
+			after := pos + hashes
+			if after == lineEnd || s[after] == ' ' || s[after] == '\t' || s[after] == '\r' || s[after] == '\n' {
+				out = append(out, span{start: lineStart, end: lineEnd})
+			}
+		}
+		lineStart = lineEnd
+	}
+	return out
+}
+
+func matchHTMLSpan(s string, i int) (int, bool) {
+	if i+2 >= len(s) || s[i] != '<' {
+		return 0, false
+	}
+	// HTML comment <!-- ... -->
+	if strings.HasPrefix(s[i:], "<!--") {
+		if closeIdx := strings.Index(s[i+4:], "-->"); closeIdx >= 0 {
+			return i + 4 + closeIdx + 3, true
+		}
+		return 0, false
+	}
+	pos := i + 1
+	closing := false
+	if s[pos] == '/' {
+		closing = true
+		pos++
+	}
+	if pos >= len(s) || !isASCIIHTMLTagStart(s[pos]) {
+		return 0, false
+	}
+	nameStart := pos
+	for pos < len(s) && isASCIIHTMLTagChar(s[pos]) {
+		pos++
+	}
+	tagName := strings.ToLower(s[nameStart:pos])
+	if pos < len(s) && s[pos] != '>' && s[pos] != '/' && s[pos] != ' ' && s[pos] != '\t' && s[pos] != '\r' && s[pos] != '\n' {
+		return 0, false
+	}
+	tagCloseRel := strings.IndexByte(s[pos:], '>')
+	if tagCloseRel < 0 {
+		return 0, false
+	}
+	if strings.ContainsRune(s[pos:pos+tagCloseRel], '\n') {
+		return 0, false
+	}
+	tagEnd := pos + tagCloseRel + 1
+	// For inline anchor/code/pre/script/style elements, protect the full element up to </tag> on the same block.
+	if !closing && !strings.HasSuffix(strings.TrimSpace(s[pos:pos+tagCloseRel]), "/") {
+		switch tagName {
+		case "a", "code", "pre", "script", "style":
+			closeNeedle := "</" + tagName + ">"
+			if endRel := strings.Index(strings.ToLower(s[tagEnd:]), closeNeedle); endRel >= 0 {
+				return tagEnd + endRel + len(closeNeedle), true
+			}
+		}
+	}
+	return tagEnd, true
+}
+
+func isASCIIHTMLTagStart(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+
+func isASCIIHTMLTagChar(b byte) bool {
+	return isASCIIHTMLTagStart(b) || (b >= '0' && b <= '9') || b == '-'
 }
 
 // extractWikiSlug parses the inner text of [[...]] and returns the slug part.
@@ -957,11 +1104,14 @@ func PromoteQAToWikiPage(
 		return nil, errors.New("answer is required")
 	}
 	status := strings.ToLower(strings.TrimSpace(req.VerificationStatus))
-	if req.Abstained || status == "abstained" || status == "rejected" || status == "failed" {
-		return nil, errors.New("cannot promote an abstained or failed verification QA response to Wiki")
+	if req.Abstained || status == "abstained" || status == "unsupported" || status == "rejected" || status == "failed" {
+		return nil, errors.New("cannot promote an abstained, unsupported, or failed verification QA response to Wiki")
 	}
-	if !req.Verified && status != "" && status != "passed" && status != "verified" {
-		return nil, fmt.Errorf("cannot promote unverified QA response (verification_status=%q)", req.VerificationStatus)
+	if !req.Verified {
+		return nil, fmt.Errorf("cannot promote unverified QA response (verified=false, verification_status=%q)", req.VerificationStatus)
+	}
+	if status != "supported" && status != "verified" && status != "passed" {
+		return nil, fmt.Errorf("cannot promote QA response with non-canonical verification_status=%q (expected \"supported\")", req.VerificationStatus)
 	}
 
 	title := strings.TrimSpace(req.Title)

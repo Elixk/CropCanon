@@ -116,6 +116,7 @@ func resolveGrobidEndpoint(overrides map[string]string) string {
 	return firstNonEmpty(
 		strings.TrimSpace(os.Getenv("CROPCANON_GROBID_ENDPOINT")),
 		strings.TrimSpace(os.Getenv("GROBID_ENDPOINT")),
+		strings.TrimSpace(os.Getenv("CROPCANON_GROBID_URL")),
 	)
 }
 

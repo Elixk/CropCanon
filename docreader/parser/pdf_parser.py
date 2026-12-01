@@ -33,6 +33,7 @@ from docreader.models.document import Document
 from docreader.parser.base_parser import BaseParser
 from docreader.parser.concurrency import parser_worker_limit
 from docreader.parser.preflight import (
+    PDFIUM_LOCK,
     PreflightConfig,
     PreflightError,
     analyze_pua_spans,
@@ -54,11 +55,11 @@ logger = logging.getLogger(__name__)
 # its shared state and can deadlock the whole process indefinitely (observed
 # as requests stuck in "Parsing document with PDFParser" forever, taking down
 # all subsequent uploads too). Every pdfium touch — text extraction, page
-# rendering, image extraction — must be serialized behind this single global
-# lock. Concurrent PDF uploads are then processed one at a time instead of
-# hanging. Non-PDF parsers (docx, xlsx, ...) are unaffected and still run
-# concurrently across the gRPC thread pool.
-_PDFIUM_LOCK = threading.Lock()
+# rendering, image extraction, and fast page counting in preflight — must be
+# serialized behind this single shared lock. Concurrent PDF uploads are then
+# processed one at a time instead of hanging. Non-PDF parsers (docx, xlsx, ...)
+# are unaffected and still run concurrently across the gRPC thread pool.
+_PDFIUM_LOCK = PDFIUM_LOCK
 
 
 def _env_float(name: str, default: float) -> float:
@@ -285,11 +286,19 @@ def _detect_garbled_page_text(
 
         if non_ws >= 80 and (cjk_count / non_ws) < 0.05:
             en_tokens = re.findall(r"[a-zA-Z]{2,}", text.lower())
-            if len(en_tokens) >= 25:
+            lower_words = re.findall(r"[a-z]{3,}", text)
+            if len(en_tokens) >= 25 and len(lower_words) >= 20:
                 hits = len(set(en_tokens) & _COMMON_EN_WORDS)
-                if hits < 3:
+                corrupted_words = sum(
+                    1
+                    for w in lower_words
+                    if (not re.search(r"[aeiouy]", w))
+                    or bool(re.search(r"[bcdfghjklmnpqrstvwxz]{6,}", w))
+                )
+                corrupted_ratio = corrupted_words / len(lower_words)
+                if hits == 0 and corrupted_ratio >= 0.35:
                     reasons.append(
-                        f"english_gibberish:words={len(en_tokens)},common_hits={hits}"
+                        f"english_gibberish:words={len(en_tokens)},common_hits={hits},corrupted_ratio={corrupted_ratio:.2f}"
                     )
 
     return bool(reasons), reasons

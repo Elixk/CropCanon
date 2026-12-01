@@ -128,7 +128,7 @@ func (s *knowledgeBaseService) HybridSearchWithRerank(ctx context.Context,
 		return out, nil
 	}
 	pool := chunks[:min(len(chunks), max(topK, types.DefaultRetrievalTopK))]
-	candidates, err := s.processSearchResults(ctx, pool, true)
+	candidates, err := s.processSearchResults(ctx, pool, true, params.AuditMode)
 	if err != nil {
 		return nil, err
 	}
@@ -144,7 +144,7 @@ func (s *knowledgeBaseService) HybridSearchWithRerank(ctx context.Context,
 		out.Results = final
 		return out, nil
 	}
-	out.Results, err = s.enrichRerankedResults(ctx, pool, final)
+	out.Results, err = s.enrichRerankedResults(ctx, pool, final, params.AuditMode)
 	if err != nil {
 		return nil, err
 	}
@@ -205,6 +205,7 @@ func (s *knowledgeBaseService) enrichRerankedResults(
 	ctx context.Context,
 	pool []*types.IndexWithScore,
 	reranked []*types.SearchResult,
+	auditMode ...bool,
 ) ([]*types.SearchResult, error) {
 	byChunkID := make(map[string]*types.IndexWithScore, len(pool))
 	for _, c := range pool {
@@ -223,7 +224,7 @@ func (s *knowledgeBaseService) enrichRerankedResults(
 		rerankedByID[r.ID] = r
 	}
 
-	enriched, err := s.processSearchResults(ctx, primary, false)
+	enriched, err := s.processSearchResults(ctx, primary, false, auditMode...)
 	if err != nil {
 		return nil, err
 	}

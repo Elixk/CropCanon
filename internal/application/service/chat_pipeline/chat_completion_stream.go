@@ -32,6 +32,7 @@ func IsLengthFinishReason(reason string) bool {
 // PluginChatCompletionStream implements streaming chat completion functionality
 // as a plugin that can be registered to EventManager
 type PluginChatCompletionStream struct {
+	eventManager *EventManager
 	modelService interfaces.ModelService // Interface for model operations
 }
 
@@ -41,9 +42,12 @@ func NewPluginChatCompletionStream(eventManager *EventManager,
 	modelService interfaces.ModelService,
 ) *PluginChatCompletionStream {
 	res := &PluginChatCompletionStream{
+		eventManager: eventManager,
 		modelService: modelService,
 	}
-	eventManager.Register(res)
+	if eventManager != nil {
+		eventManager.Register(res)
+	}
 	return res
 }
 
@@ -62,6 +66,10 @@ func (p *PluginChatCompletionStream) OnEvent(ctx context.Context,
 	// without invoking the LLM to estimate or re-synthesize numbers.
 	if agriRes, ok := chatManage.AgriStatsResult.(*agristats.AgriStatsResult); ok &&
 		agriRes != nil && agriRes.Matched && strings.TrimSpace(agriRes.SummaryMarkdown) != "" {
+		chatManage.ChatResponse = &types.ChatResponse{
+			Content:      agriRes.SummaryMarkdown,
+			FinishReason: "stop",
+		}
 		if chatManage.EventBus == nil {
 			return ErrModelCall.WithError(errors.New("EventBus is required for streaming"))
 		}
@@ -195,6 +203,7 @@ func (p *PluginChatCompletionStream) OnEvent(ctx context.Context,
 		thinkingOpen := false
 		answerCompleted := false
 		answerProduced := false
+		streamErrored := false
 
 		closeThinking := func() {
 			if !thinkingOpen {
@@ -252,12 +261,24 @@ func (p *PluginChatCompletionStream) OnEvent(ctx context.Context,
 				if !ok {
 					flushDecoders()
 					closeThinking()
-					if !answerCompleted && fullAnswer.Len() > 0 && chatManage.ChatResponse == nil {
-						chatManage.ChatResponse = &types.ChatResponse{
-							Content:      fullAnswer.String(),
-							FinishReason: "stop",
+					if !answerCompleted && !streamErrored && fullAnswer.Len() > 0 {
+						answerCompleted = true
+						if chatManage.ChatResponse == nil {
+							chatManage.ChatResponse = &types.ChatResponse{
+								Content:      fullAnswer.String(),
+								FinishReason: "stop",
+							}
 						}
-						runStreamAnswerVerification(ctx, chatManage, fullAnswer.String())
+						runStreamAnswerVerification(ctx, chatManage, fullAnswer.String(), p.eventManager)
+						eventBus.Emit(ctx, types.Event{
+							ID:        answerID,
+							Type:      types.EventType(event.EventAgentFinalAnswer),
+							SessionID: chatManage.SessionID,
+							Data: event.AgentFinalAnswerData{
+								Content: "",
+								Done:    true,
+							},
+						})
 					}
 					pipelineInfo(ctx, "Stream", "channel_close", map[string]interface{}{
 						"session_id": chatManage.SessionID,
@@ -274,6 +295,7 @@ func (p *PluginChatCompletionStream) OnEvent(ctx context.Context,
 					response.Content = types.StreamEndedEarlyError
 				}
 				if response.ResponseType == types.ResponseTypeError {
+					streamErrored = true
 					pipelineError(ctx, "Stream", "stream_error", map[string]interface{}{
 						"session_id": chatManage.SessionID,
 						"error":      response.Content,
@@ -342,7 +364,7 @@ func (p *PluginChatCompletionStream) OnEvent(ctx context.Context,
 							Content:      fullAnswer.String(),
 							FinishReason: response.FinishReason,
 						}
-						runStreamAnswerVerification(ctx, chatManage, fullAnswer.String())
+						runStreamAnswerVerification(ctx, chatManage, fullAnswer.String(), p.eventManager)
 					}
 					eventBus.Emit(ctx, types.Event{
 						ID:        answerID,

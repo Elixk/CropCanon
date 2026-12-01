@@ -55,6 +55,14 @@ type EvaluationTask struct {
 	Finished int `json:"finished,omitempty"` // Completed items count
 }
 
+// EvaluationRunOptions carries optional CropCanon evaluation metadata and retrieval flags.
+type EvaluationRunOptions struct {
+	VersionTag    string   `json:"version_tag,omitempty"`
+	DatasetFormat string   `json:"dataset_format,omitempty"`
+	CropScope     []string `json:"crop_scope,omitempty"`
+	AuditMode     bool     `json:"audit_mode,omitempty"`
+}
+
 // EvaluationDetail contains detailed evaluation information
 type EvaluationDetail struct {
 	Task        *EvaluationTask         `json:"task"`                   // Evaluation task info

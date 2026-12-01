@@ -1131,8 +1131,12 @@ func (s *wikiPageService) RebuildLinks(ctx context.Context, kbID string) error {
 		contentPatched[p.Slug] = true
 	}
 
-	// Clear all inbound links first
+	// Snapshot pre-rebuild links so unchanged pages do not receive spurious UpdateMeta writes.
+	origOutLinks := make(map[string][]string, len(pages))
+	origInLinks := make(map[string][]string, len(pages))
 	for _, p := range pages {
+		origOutLinks[p.Slug] = append([]string(nil), p.OutLinks...)
+		origInLinks[p.Slug] = append([]string(nil), p.InLinks...)
 		p.InLinks = types.StringArray{}
 	}
 
@@ -1146,13 +1150,18 @@ func (s *wikiPageService) RebuildLinks(ctx context.Context, kbID string) error {
 		}
 	}
 
-	// Save all pages (link rebuild is metadata-only, no version bump).
+	// Save only pages whose content or links actually changed (metadata-only, no version bump).
 	// The rebuild stays best-effort — one unwritable page must not discard the
 	// pages that can be written — but the failures are accumulated and
 	// reported, so callers never see a successful rebuild for a half-written
 	// link graph.
 	var failures []error
 	for _, p := range pages {
+		linksChanged := !slices.Equal([]string(p.OutLinks), origOutLinks[p.Slug]) ||
+			!slices.Equal([]string(p.InLinks), origInLinks[p.Slug])
+		if !contentPatched[p.Slug] && !linksChanged {
+			continue
+		}
 		p.UpdatedAt = time.Now()
 		if contentPatched[p.Slug] {
 			if err := s.repo.UpdateAutoLinkedContent(ctx, p); err != nil {
@@ -1161,9 +1170,11 @@ func (s *wikiPageService) RebuildLinks(ctx context.Context, kbID string) error {
 				continue
 			}
 		}
-		if err := s.repo.UpdateMeta(ctx, p); err != nil {
-			logger.Warnf(ctx, "wiki: failed to update links for page %s: %v", p.Slug, err)
-			failures = append(failures, fmt.Errorf("%s: %w", p.Slug, err))
+		if linksChanged {
+			if err := s.repo.UpdateMeta(ctx, p); err != nil {
+				logger.Warnf(ctx, "wiki: failed to update links for page %s: %v", p.Slug, err)
+				failures = append(failures, fmt.Errorf("%s: %w", p.Slug, err))
+			}
 		}
 	}
 	if len(failures) > 0 {

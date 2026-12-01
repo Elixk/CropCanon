@@ -22,6 +22,7 @@ import (
 type fakeEvaluationService struct {
 	runs     map[string]*types.EvaluationDetail
 	datasets map[string][]*types.QAPair
+	lastOpts types.EvaluationRunOptions
 }
 
 func newFakeEvaluationService() *fakeEvaluationService {
@@ -31,15 +32,30 @@ func newFakeEvaluationService() *fakeEvaluationService {
 	}
 }
 
-func (f *fakeEvaluationService) Evaluation(ctx context.Context, datasetID, kbID, chatID, rerankID string) (*types.EvaluationDetail, error) {
+func (f *fakeEvaluationService) Evaluation(ctx context.Context, datasetID, kbID, chatID, rerankID string, opts ...types.EvaluationRunOptions) (*types.EvaluationDetail, error) {
 	tid := types.MustTenantIDFromContext(ctx)
+	var runOpts types.EvaluationRunOptions
+	if len(opts) > 0 {
+		runOpts = opts[0]
+	}
+	f.lastOpts = runOpts
 	d := &types.EvaluationDetail{
 		Task: &types.EvaluationTask{
 			ID:              "eval-task-1",
 			TenantID:        tid,
 			DatasetID:       datasetID,
+			DatasetFormat:   runOpts.DatasetFormat,
 			KnowledgeBaseID: kbID,
+			VersionTag:      runOpts.VersionTag,
 			Status:          types.EvaluationStatuePending,
+		},
+		Params: &types.ChatManage{
+			PipelineRequest: types.PipelineRequest{
+				ChatModelID:   chatID,
+				RerankModelID: rerankID,
+				CropScope:     runOpts.CropScope,
+				AuditMode:     runOpts.AuditMode,
+			},
 		},
 	}
 	f.runs[d.Task.ID] = d
@@ -298,4 +314,88 @@ func TestEvaluationHandlerBookDistillSecurityAndTenantIsolation(t *testing.T) {
 	require.ErrorIs(t, outsideErr, os.ErrNotExist)
 	_, insideErr := os.Stat(filepath.Join(cpBase, "tenant_10", "escape.checkpoint.json"))
 	require.NoError(t, insideErr)
+}
+
+type failingDistillBackend struct {
+	err error
+}
+
+func (b *failingDistillBackend) ExtractPage(_ context.Context, _ int, _ int, _ string, _ bookdistill.RollingMemoryWindow, _ string) (bookdistill.PageExtraction, error) {
+	return bookdistill.PageExtraction{}, b.err
+}
+
+func (b *failingDistillBackend) CompressUnderstanding(_ context.Context, _ int, _ int, _ bookdistill.RunningUnderstanding, _ []bookdistill.AgronomicNote, _ string) (string, error) {
+	return "", b.err
+}
+
+func TestEvaluationHandlerOptionsStatusCodesAndBodyCap(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	svc := newFakeEvaluationService()
+	cpDir := t.TempDir()
+	h := NewEvaluationHandlerWithDistiller(svc, bookdistill.NewDistiller(&failingDistillBackend{err: os.ErrPermission}, cpDir))
+
+	r := gin.New()
+	r.Use(middleware.ErrorHandler())
+	r.Use(func(c *gin.Context) {
+		tid := uint64(7)
+		if hdr := c.GetHeader("X-Test-Tenant-ID"); hdr != "" {
+			if parsed, err := strconv.ParseUint(hdr, 10, 64); err == nil && parsed > 0 {
+				tid = parsed
+			}
+		}
+		c.Set(string(types.TenantIDContextKey), tid)
+		c.Next()
+	})
+	r.POST("/api/v1/evaluation", h.Evaluation)
+	r.GET("/api/v1/evaluation", h.GetEvaluationResult)
+	r.GET("/api/v1/evaluation/compare", h.CompareEvaluationRuns)
+	r.POST("/api/v1/cropcanon/book-distill", h.RunBookDistill)
+
+	// 1. VersionTag, DatasetFormat, CropScope, and AuditMode propagate into EvaluationService
+	wCreate := httptest.NewRecorder()
+	reqCreate := httptest.NewRequest(http.MethodPost, "/api/v1/evaluation",
+		bytes.NewBufferString(`{"dataset_id":"stats-8","knowledge_base_id":"kb-1","version_tag":"v1.2-rc1","dataset_format":"Stats","crop_scope":["sugarcane"],"audit_mode":true}`))
+	reqCreate.Header.Set("Content-Type", "application/json")
+	r.ServeHTTP(wCreate, reqCreate)
+	require.Equal(t, http.StatusOK, wCreate.Code)
+	require.Equal(t, "v1.2-rc1", svc.lastOpts.VersionTag)
+	require.Equal(t, "Stats", svc.lastOpts.DatasetFormat)
+	require.Equal(t, []string{"sugarcane"}, svc.lastOpts.CropScope)
+	require.True(t, svc.lastOpts.AuditMode)
+
+	// 2. Missing task returns 404 Not Found, cross-tenant task returns 403 Forbidden
+	wNotFound := httptest.NewRecorder()
+	reqNotFound := httptest.NewRequest(http.MethodGet, "/api/v1/evaluation?task_id=missing-task", nil)
+	r.ServeHTTP(wNotFound, reqNotFound)
+	require.Equal(t, http.StatusNotFound, wNotFound.Code)
+
+	wForbidden := httptest.NewRecorder()
+	reqForbidden := httptest.NewRequest(http.MethodGet, "/api/v1/evaluation?task_id=eval-task-1", nil)
+	reqForbidden.Header.Set("X-Test-Tenant-ID", "99")
+	r.ServeHTTP(wForbidden, reqForbidden)
+	require.Equal(t, http.StatusForbidden, wForbidden.Code)
+
+	wCompareMissing := httptest.NewRecorder()
+	reqCompareMissing := httptest.NewRequest(http.MethodGet, "/api/v1/evaluation/compare?base_run_id=eval-task-1&target_run_id=missing-run", nil)
+	r.ServeHTTP(wCompareMissing, reqCompareMissing)
+	require.Equal(t, http.StatusNotFound, wCompareMissing.Code)
+
+	// 3. Internal backend failure in RunBookDistill maps to 500 instead of 400
+	wDistill500 := httptest.NewRecorder()
+	reqDistill500 := httptest.NewRequest(http.MethodPost, "/api/v1/cropcanon/book-distill",
+		bytes.NewBufferString(`{"book_id":"b-err","pages":["page 1"]}`))
+	reqDistill500.Header.Set("Content-Type", "application/json")
+	r.ServeHTTP(wDistill500, reqDistill500)
+	require.Equal(t, http.StatusInternalServerError, wDistill500.Code)
+
+	// 4. Oversized (>32 MiB) RunBookDistill payload is rejected with 413 Request Entity Too Large
+	oversized := make([]byte, maxEvaluationBodyBytes+1024)
+	for i := range oversized {
+		oversized[i] = 'a'
+	}
+	wTooLarge := httptest.NewRecorder()
+	reqTooLarge := httptest.NewRequest(http.MethodPost, "/api/v1/cropcanon/book-distill", bytes.NewReader(oversized))
+	reqTooLarge.Header.Set("Content-Type", "application/json")
+	r.ServeHTTP(wTooLarge, reqTooLarge)
+	require.Equal(t, http.StatusRequestEntityTooLarge, wTooLarge.Code)
 }

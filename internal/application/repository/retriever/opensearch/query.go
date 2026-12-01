@@ -25,6 +25,7 @@ type retrieveFilters struct {
 	KBIDs               []string
 	KnowledgeIDs        []string
 	TagIDs              []string
+	ExcludeTagIDs       []string
 	ExcludeChunkIDs     []string
 	ExcludeKnowledgeIDs []string
 	IncludeDisabled     bool
@@ -39,6 +40,7 @@ func fromParams(p types.RetrieveParams) *retrieveFilters {
 		KBIDs:               p.KnowledgeBaseIDs,
 		KnowledgeIDs:        p.KnowledgeIDs,
 		TagIDs:              p.TagIDs,
+		ExcludeTagIDs:       p.ExcludeTagIDs,
 		ExcludeChunkIDs:     p.ExcludeChunkIDs,
 		ExcludeKnowledgeIDs: p.ExcludeKnowledgeIDs,
 		// IncludeDisabled stays false — set explicitly by admin callers
@@ -66,6 +68,15 @@ func (f *retrieveFilters) toBoolMust() []map[string]any {
 	if len(f.TagIDs) > 0 {
 		must = append(must, map[string]any{
 			"terms": map[string]any{"tag_id": f.TagIDs},
+		})
+	}
+	if len(f.ExcludeTagIDs) > 0 {
+		must = append(must, map[string]any{
+			"bool": map[string]any{
+				"must_not": map[string]any{
+					"terms": map[string]any{"tag_id": f.ExcludeTagIDs},
+				},
+			},
 		})
 	}
 	if len(f.ExcludeChunkIDs) > 0 {

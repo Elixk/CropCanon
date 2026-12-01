@@ -6,16 +6,19 @@ package academic
 
 import (
 	"bytes"
+	"compress/zlib"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"net/url"
 	"regexp"
 	"sort"
 	"strings"
 	"time"
 	"unicode"
+	"unicode/utf16"
 )
 
 const (
@@ -447,8 +450,9 @@ func unionStrings(a, b []string) []string {
 //  1. Checks the %PDF-1.x / %PDF-2.x magic header and rejects HTML block pages
 //     or non-PDF payloads masquerading as PDFs;
 //  2. Computes the SHA-256 hex digest of the PDF payload;
-//  3. Verifies first-page/text title or DOI consistency when readable text
-//     exists in the PDF stream so mismatched/interception PDFs are rejected.
+//  3. Verifies first-page/text title or DOI consistency (decoding UTF-16BE/LE
+//     PDF /Title strings and compressed FlateDecode streams) so mismatched or
+//     interception PDFs are rejected without falsely rejecting valid PDFs.
 func VerifyOAPDF(data []byte, expectedTitle, expectedDOI string) (string, string, error) {
 	if len(data) < 16 {
 		return "", PDFVerifyStatusRejectedNotPDF, fmt.Errorf("%w: payload too short (%d bytes)", ErrFakeOrInvalidPDF, len(data))
@@ -466,21 +470,23 @@ func VerifyOAPDF(data []byte, expectedTitle, expectedDOI string) (string, string
 	sum := sha256.Sum256(data)
 	digest := hex.EncodeToString(sum[:])
 
-	// Extract readable ASCII/UTF-8 text from the first ~16KB (first page header/stream)
-	// to verify title or DOI consistency when uncompressed text is present.
 	headWindow := data
-	if len(headWindow) > 16384 {
-		headWindow = headWindow[:16384]
+	if len(headWindow) > 65536 {
+		headWindow = headWindow[:65536]
 	}
-	lowerHead := strings.ToLower(string(headWindow))
+	nonStreamHead := stripPDFBinaryStreams(headWindow)
+	lowerNonStream := strings.ToLower(string(nonStreamHead))
 
-	// Reject explicit HTML error/challenge embedded inside a spoofed header.
-	if strings.Contains(lowerHead, "<!doctype html") || strings.Contains(lowerHead, "<html") {
+	// Reject explicit HTML error/challenge embedded outside binary PDF streams.
+	if strings.Contains(lowerNonStream, "<!doctype html") || strings.Contains(lowerNonStream, "<html") {
 		return digest, PDFVerifyStatusRejectedNotPDF, fmt.Errorf("%w: embedded HTML block page detected", ErrFakeOrInvalidPDF)
 	}
 
+	explicitTitles := extractPDFTitleStrings(nonStreamHead)
+	searchableLower := buildSearchablePDFText(lowerNonStream, explicitTitles, headWindow)
+
 	normDOI := NormalizeDOI(expectedDOI)
-	if normDOI != "" && strings.Contains(lowerHead, strings.ToLower(normDOI)) {
+	if normDOI != "" && strings.Contains(searchableLower, strings.ToLower(normDOI)) {
 		return digest, PDFVerifyStatusVerified, nil
 	}
 
@@ -488,24 +494,303 @@ func VerifyOAPDF(data []byte, expectedTitle, expectedDOI string) (string, string
 	if len(titleTokens) > 0 {
 		matched := 0
 		for _, tok := range titleTokens {
-			if strings.Contains(lowerHead, tok) {
+			if strings.Contains(searchableLower, tok) {
 				matched++
 			}
 		}
 		if matched > 0 && float64(matched)/float64(len(titleTokens)) >= 0.40 {
 			return digest, PDFVerifyStatusVerified, nil
 		}
-		// If the PDF contains an explicit "/Title (...)" metadata string or text literal
-		// that contradicts the expected title with 0 matching tokens, reject it.
-		if hasExplicitContradictingPDFTitle(lowerHead, titleTokens) {
+		// Only reject on title mismatch when an explicit decoded /Title dictionary
+		// entry contains substantive human title words with zero overlap.
+		if hasExplicitContradictingDecodedTitles(explicitTitles, titleTokens) {
 			return digest, PDFVerifyStatusRejectedTitle, fmt.Errorf(
-				"%w: PDF first-page/title metadata does not match expected paper title %q",
+				"%w: PDF /Title metadata does not match expected paper title %q",
 				ErrFakeOrInvalidPDF, expectedTitle,
 			)
 		}
 	}
 
 	return digest, PDFVerifyStatusVerified, nil
+}
+
+func stripPDFBinaryStreams(data []byte) []byte {
+	var out bytes.Buffer
+	rest := data
+	for len(rest) > 0 {
+		idx := bytes.Index(rest, []byte("stream"))
+		if idx < 0 {
+			out.Write(rest)
+			break
+		}
+		// Ensure "stream" is not the tail of "endstream".
+		if idx >= 3 && bytes.Equal(rest[idx-3:idx], []byte("end")) {
+			out.Write(rest[:idx+6])
+			rest = rest[idx+6:]
+			continue
+		}
+		after := idx + 6
+		if after < len(rest) && (rest[after] == '\r' || rest[after] == '\n') {
+			out.Write(rest[:idx])
+			out.WriteByte(' ')
+			endIdx := bytes.Index(rest[after:], []byte("endstream"))
+			if endIdx < 0 {
+				break
+			}
+			rest = rest[after+endIdx+len("endstream"):]
+			continue
+		}
+		out.Write(rest[:after])
+		rest = rest[after:]
+	}
+	return out.Bytes()
+}
+
+func buildSearchablePDFText(lowerNonStream string, explicitTitles []string, headWindow []byte) string {
+	var sb strings.Builder
+	sb.WriteString(lowerNonStream)
+	for _, t := range explicitTitles {
+		sb.WriteByte(' ')
+		sb.WriteString(strings.ToLower(t))
+	}
+	// Best-effort decompress up to 3 early FlateDecode streams (capped at 64 KiB total).
+	rest := headWindow
+	decompressedCount := 0
+	const maxDecompressedBytes = 65536
+	totalDecomp := 0
+	for len(rest) > 0 && decompressedCount < 3 && totalDecomp < maxDecompressedBytes {
+		idx := bytes.Index(rest, []byte("stream"))
+		if idx < 0 {
+			break
+		}
+		if idx >= 3 && bytes.Equal(rest[idx-3:idx], []byte("end")) {
+			rest = rest[idx+6:]
+			continue
+		}
+		dictStart := idx - 256
+		if dictStart < 0 {
+			dictStart = 0
+		}
+		dictChunk := rest[dictStart:idx]
+		after := idx + 6
+		if after < len(rest) && rest[after] == '\r' {
+			after++
+		}
+		if after < len(rest) && rest[after] == '\n' {
+			after++
+		} else {
+			rest = rest[idx+6:]
+			continue
+		}
+		endIdx := bytes.Index(rest[after:], []byte("endstream"))
+		if endIdx < 0 {
+			break
+		}
+		streamBytes := bytes.TrimRight(rest[after:after+endIdx], "\r\n ")
+		rest = rest[after+endIdx+len("endstream"):]
+		if !bytes.Contains(bytes.ToLower(dictChunk), []byte("flatedecode")) || len(streamBytes) == 0 {
+			continue
+		}
+		zr, err := zlib.NewReader(bytes.NewReader(streamBytes))
+		if err != nil {
+			continue
+		}
+		plain, _ := io.ReadAll(io.LimitReader(zr, int64(maxDecompressedBytes-totalDecomp)))
+		_ = zr.Close()
+		if len(plain) > 0 {
+			decompressedCount++
+			totalDecomp += len(plain)
+			sb.WriteByte(' ')
+			sb.WriteString(strings.ToLower(string(plain)))
+		}
+	}
+	return sb.String()
+}
+
+var pdfTitleKeyRe = regexp.MustCompile(`(?i)/Title\s*`)
+
+func extractPDFTitleStrings(nonStream []byte) []string {
+	matches := pdfTitleKeyRe.FindAllIndex(nonStream, -1)
+	var titles []string
+	for _, m := range matches {
+		pos := m[1]
+		if pos >= len(nonStream) {
+			continue
+		}
+		switch nonStream[pos] {
+		case '(':
+			if raw, ok := readPDFLiteralString(nonStream[pos:]); ok {
+				if decoded := decodePDFBytesToUTF8(raw); strings.TrimSpace(decoded) != "" {
+					titles = append(titles, strings.TrimSpace(decoded))
+				}
+			}
+		case '<':
+			if pos+1 < len(nonStream) && nonStream[pos+1] != '<' {
+				if raw, ok := readPDFHexString(nonStream[pos:]); ok {
+					if decoded := decodePDFBytesToUTF8(raw); strings.TrimSpace(decoded) != "" {
+						titles = append(titles, strings.TrimSpace(decoded))
+					}
+				}
+			}
+		}
+	}
+	return titles
+}
+
+func readPDFLiteralString(s []byte) ([]byte, bool) {
+	if len(s) == 0 || s[0] != '(' {
+		return nil, false
+	}
+	var out []byte
+	depth := 1
+	for i := 1; i < len(s); i++ {
+		b := s[i]
+		if b == '\\' {
+			if i+1 >= len(s) {
+				break
+			}
+			next := s[i+1]
+			switch next {
+			case 'n':
+				out = append(out, '\n')
+				i++
+			case 'r':
+				out = append(out, '\r')
+				i++
+			case 't':
+				out = append(out, '\t')
+				i++
+			case 'b':
+				out = append(out, '\b')
+				i++
+			case 'f':
+				out = append(out, '\f')
+				i++
+			case '(', ')', '\\':
+				out = append(out, next)
+				i++
+			case '\r':
+				i++
+				if i+1 < len(s) && s[i+1] == '\n' {
+					i++
+				}
+			case '\n':
+				i++
+			default:
+				if next >= '0' && next <= '7' {
+					oct := int(next - '0')
+					consumed := 1
+					for consumed < 3 && i+1+consumed < len(s) {
+						d := s[i+1+consumed]
+						if d < '0' || d > '7' {
+							break
+						}
+						oct = oct*8 + int(d-'0')
+						consumed++
+					}
+					out = append(out, byte(oct))
+					i += consumed
+				} else {
+					out = append(out, next)
+					i++
+				}
+			}
+			continue
+		}
+		if b == '(' {
+			depth++
+			out = append(out, b)
+			continue
+		}
+		if b == ')' {
+			depth--
+			if depth == 0 {
+				return out, true
+			}
+			out = append(out, b)
+			continue
+		}
+		out = append(out, b)
+	}
+	return nil, false
+}
+
+func readPDFHexString(s []byte) ([]byte, bool) {
+	if len(s) == 0 || s[0] != '<' {
+		return nil, false
+	}
+	end := bytes.IndexByte(s[1:], '>')
+	if end < 0 {
+		return nil, false
+	}
+	var hexChars []byte
+	for _, b := range s[1 : 1+end] {
+		if b == ' ' || b == '\t' || b == '\r' || b == '\n' {
+			continue
+		}
+		hexChars = append(hexChars, b)
+	}
+	if len(hexChars)%2 == 1 {
+		hexChars = append(hexChars, '0')
+	}
+	raw, err := hex.DecodeString(string(hexChars))
+	if err != nil {
+		return nil, false
+	}
+	return raw, true
+}
+
+func decodePDFBytesToUTF8(raw []byte) string {
+	if len(raw) >= 2 && raw[0] == 0xFE && raw[1] == 0xFF {
+		payload := raw[2:]
+		u16 := make([]uint16, 0, len(payload)/2)
+		for i := 0; i+1 < len(payload); i += 2 {
+			u16 = append(u16, uint16(payload[i])<<8|uint16(payload[i+1]))
+		}
+		return string(utf16.Decode(u16))
+	}
+	if len(raw) >= 2 && raw[0] == 0xFF && raw[1] == 0xFE {
+		payload := raw[2:]
+		u16 := make([]uint16, 0, len(payload)/2)
+		for i := 0; i+1 < len(payload); i += 2 {
+			u16 = append(u16, uint16(payload[i])|uint16(payload[i+1])<<8)
+		}
+		return string(utf16.Decode(u16))
+	}
+	return string(raw)
+}
+
+var genericPDFTitleStopwords = map[string]bool{
+	"untitled": true, "document": true, "microsoft": true, "word": true,
+	"latex": true, "hyperref": true, "acrobat": true, "article": true,
+	"manuscript": true, "preprint": true, "fulltext": true, "default": true,
+}
+
+func hasExplicitContradictingDecodedTitles(explicitTitles []string, expectedTokens []string) bool {
+	for _, title := range explicitTitles {
+		lowerTitle := strings.ToLower(title)
+		candTokens := significantTitleTokens(title)
+		var substantive []string
+		for _, ct := range candTokens {
+			if !genericPDFTitleStopwords[ct] {
+				substantive = append(substantive, ct)
+			}
+		}
+		if len(substantive) < 2 {
+			continue
+		}
+		matched := false
+		for _, exp := range expectedTokens {
+			if strings.Contains(lowerTitle, exp) {
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			return true
+		}
+	}
+	return false
 }
 
 func significantTitleTokens(title string) []string {
@@ -540,32 +825,6 @@ func hasCJK(s string) bool {
 		}
 	}
 	return false
-}
-
-func hasExplicitContradictingPDFTitle(lowerHead string, expectedTokens []string) bool {
-	idx := strings.Index(lowerHead, "/title")
-	if idx < 0 {
-		idx = strings.Index(lowerHead, "bt")
-	}
-	if idx < 0 {
-		return false
-	}
-	sub := lowerHead[idx:]
-	openParen := strings.IndexByte(sub, '(')
-	closeParen := strings.IndexByte(sub, ')')
-	if openParen < 0 || closeParen <= openParen+4 {
-		return false
-	}
-	extracted := strings.TrimSpace(sub[openParen+1 : closeParen])
-	if len(extracted) < 6 {
-		return false
-	}
-	for _, tok := range expectedTokens {
-		if strings.Contains(extracted, tok) {
-			return false
-		}
-	}
-	return true
 }
 
 func minInt(a, b int) int {

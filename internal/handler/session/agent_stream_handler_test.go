@@ -284,9 +284,11 @@ func TestAgentStreamHandlerEmitsVerificationEventAndClearsReferencesOnAbstention
 			CitationsCleared: true,
 		},
 	}))
-	require.Len(t, streams.events, 2)
-	require.Equal(t, types.ResponseTypeVerification, streams.events[1].Type)
-	require.Equal(t, abstainedPayload, streams.events[1].Data["verification"])
+	require.Len(t, streams.events, 3)
+	require.Equal(t, types.ResponseTypeReferences, streams.events[1].Type)
+	require.Empty(t, streams.events[1].Data["references"])
+	require.Equal(t, types.ResponseTypeVerification, streams.events[2].Type)
+	require.Equal(t, abstainedPayload, streams.events[2].Data["verification"])
 	require.Empty(t, h.knowledgeRefs)
 	require.Empty(t, assistantMsg.KnowledgeReferences)
 }

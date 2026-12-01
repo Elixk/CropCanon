@@ -229,3 +229,47 @@ func TestLettuceDetectClientSpanDetectionAndFailOpen(t *testing.T) {
 		require.Contains(t, res.Warnings[0], "lettucedetect_fail_open")
 	})
 }
+
+func TestModelContextExpandedKBCitationProtocolCompatibility(t *testing.T) {
+	ctx := context.Background()
+	chunkUUID1 := "9f8e7d6c-5b4a-4321-8edc-ba9876543210"
+	chunkUUID2 := "12345678-90ab-4cde-8f01-234567890abc"
+	kbUUID := "aaaaaaaa-1999-4444-8888-209900112233"
+
+	reg := NewEvidenceRegistry()
+	entries := reg.RegisterSearchResults([]*types.SearchResult{
+		{
+			ID:              chunkUUID1,
+			KnowledgeID:     "doc-uuid-2024",
+			KnowledgeBaseID: kbUUID,
+			KnowledgeTitle:  "Smith et al. (2024) Sugarcane Trial Bulletin.pdf",
+			Content:         "2024 年广西甘蔗区试结果显示，桂糖42号平均蔗糖分为 14.9%，公顷单产达 108.4 t/ha，冻害率为 0%。",
+		},
+		{
+			ID:              chunkUUID2,
+			KnowledgeID:     "doc-uuid-other",
+			KnowledgeBaseID: kbUUID,
+			KnowledgeTitle:  "Unrelated Appendix 2019",
+			Content:         "2019 年副产物调查数据暂缺（N/A），折算系数为 3.2。",
+		},
+	})
+	require.Len(t, entries, 2)
+
+	t.Run("Expanded <kb doc=... chunk_id=<uuid> kb_id=<uuid> /> populates VerifiedCitations without UUID digit conflicts", func(t *testing.T) {
+		expandedAnswer := `2024 年广西甘蔗区试中，桂糖42号平均蔗糖分为 14.9%，公顷单产达 108.4 t/ha，冻害率为 0% <kb doc="Smith et al. (2024) Sugarcane Trial Bulletin.pdf" chunk_id="` + chunkUUID1 + `" kb_id="` + kbUUID + `" /> <web url="https://example.org/2099/report?id=999999" title="Agronomy Portal. 2099" />。`
+		res := VerifyAnswer(ctx, "2024 年桂糖42号蔗糖分与单产是多少？", expandedAnswer, entries, VerifyOptions{})
+		require.Equal(t, StatusSupported, res.Status, "unexpected conflicts: %+v", res.Conflicts)
+		require.Empty(t, res.Conflicts)
+		require.Equal(t, []string{"S1"}, res.VerifiedCitations)
+		require.Len(t, res.SentenceChecks, 1)
+		require.Equal(t, []string{"S1"}, res.SentenceChecks[0].CitedIDs)
+	})
+
+	t.Run("Expanded <kb chunk_id=<unknown-uuid> /> fails closed with ConflictMissingEvidence", func(t *testing.T) {
+		badCitationAnswer := `桂糖42号平均蔗糖分为 14.9% <kb doc="Ghost.pdf" chunk_id="ffffffff-ffff-4fff-8fff-ffffffffffff" kb_id="` + kbUUID + `" />。`
+		res := VerifyAnswer(ctx, "桂糖42号蔗糖分是多少？", badCitationAnswer, entries, VerifyOptions{})
+		require.Equal(t, StatusUnsupported, res.Status)
+		require.NotEmpty(t, res.Conflicts)
+		require.Equal(t, ConflictMissingEvidence, res.Conflicts[0].Type)
+	})
+}

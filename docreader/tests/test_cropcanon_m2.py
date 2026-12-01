@@ -3,10 +3,15 @@
 from __future__ import annotations
 
 import io
+import unittest
+from unittest.mock import patch
 import zipfile
 
-import fitz
-import pytest
+try:
+    import fitz  # type: ignore
+except ImportError:  # pragma: no cover - stock docreader container uses pypdfium2 + Pillow
+    fitz = None
+
 from docx import Document as PythonDocxDocument
 from docx.oxml import parse_xml
 from PIL import Image
@@ -14,6 +19,7 @@ from PIL import Image
 from docreader.parser.docx2_parser import Docx2Parser
 from docreader.parser.omml_converter import convert_omml_xml
 from docreader.parser.parser import Parser
+import docreader.parser.pdf_parser as pdf_parser_mod
 from docreader.parser.pdf_parser import (
     PAGE_CLASS_GARBLED,
     PAGE_CLASS_GRAPHIC,
@@ -30,13 +36,90 @@ from docreader.parser.preflight import (
     ERR_PDF_INVALID_MAGIC,
     ERR_PDF_SUSPECT_COVER_OR_EMPTY,
     ERR_PDF_TRUNCATED_EOF,
-    PreflightConfig,
+    PDFIUM_LOCK,
     PreflightError,
-    analyze_pua_text,
     preflight_file,
     scan_text_quality,
 )
 from docreader.parser.symbol_fonts import normalize_symbol_pua_text
+
+
+def _escape_pdf_literal(text: str) -> str:
+    return text.replace("\\", "\\\\").replace("(", "\\(").replace(")", "\\)")
+
+
+def _build_pdf_without_fitz(pages: list[dict]) -> bytes:
+    """Pure-Python PDF 1.7 builder supporting text lines and DCTDecode JPEG boxes."""
+    objects: list[bytes] = [
+        b"<< /Type /Catalog /Pages 2 0 R >>",
+        b"",  # placeholder for /Pages
+        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+    ]
+    page_obj_nums: list[int] = []
+
+    for spec in pages:
+        img_obj_num = None
+        if spec.get("image_box"):
+            img = Image.new("RGB", (320, 320), color=spec.get("image_color", (210, 225, 210)))
+            buf = io.BytesIO()
+            img.save(buf, format="JPEG", quality=85)
+            jpeg_bytes = buf.getvalue()
+            img_obj = (
+                f"<< /Type /XObject /Subtype /Image /Width 320 /Height 320 "
+                f"/ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode "
+                f"/Length {len(jpeg_bytes)} >>\nstream\n"
+            ).encode("ascii") + jpeg_bytes + b"\nendstream"
+            objects.append(img_obj)
+            img_obj_num = len(objects)
+
+        ops: list[str] = []
+        if spec.get("image_box") and img_obj_num is not None:
+            x0, y0, x1, y1 = spec["image_box"]
+            w_pt = x1 - x0
+            h_pt = y1 - y0
+            y_pdf = 842 - y1
+            ops.append(f"q {w_pt} 0 0 {h_pt} {x0} {y_pdf} cm /Im0 Do Q")
+
+        for line_idx, text in enumerate(spec.get("lines", [])):
+            y = 762 - line_idx * 24
+            ops.append(f"BT /F1 11 Tf 60 {y} Td ({_escape_pdf_literal(text)}) Tj ET")
+
+        stream_bytes = "\n".join(ops).encode("latin-1", errors="replace")
+        content_obj = (
+            f"<< /Length {len(stream_bytes)} >>\nstream\n".encode("ascii")
+            + stream_bytes
+            + b"\nendstream"
+        )
+        objects.append(content_obj)
+        content_obj_num = len(objects)
+
+        xobj_part = f"/XObject << /Im0 {img_obj_num} 0 R >> " if img_obj_num is not None else ""
+        page_obj = (
+            f"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] "
+            f"/Resources << /Font << /F1 3 0 R >> {xobj_part}>> "
+            f"/Contents {content_obj_num} 0 R >>"
+        ).encode("ascii")
+        objects.append(page_obj)
+        page_obj_nums.append(len(objects))
+
+    kids = " ".join(f"{n} 0 R" for n in page_obj_nums)
+    objects[1] = f"<< /Type /Pages /Count {len(page_obj_nums)} /Kids [{kids}] >>".encode("ascii")
+
+    out = bytearray(b"%PDF-1.7\n")
+    offsets: list[int] = []
+    for idx, body in enumerate(objects, start=1):
+        offsets.append(len(out))
+        out += f"{idx} 0 obj\n".encode("ascii") + body + b"\nendobj\n"
+    xref_pos = len(out)
+    out += f"xref\n0 {len(objects) + 1}\n".encode("ascii")
+    out += b"0000000000 65535 f \n"
+    for off in offsets:
+        out += f"{off:010d} 00000 n \n".encode("ascii")
+    out += (
+        f"trailer\n<< /Size {len(objects) + 1} /Root 1 0 R >>\n"
+        f"startxref\n{xref_pos}\n%%EOF\n"
+    ).encode("ascii")
+    return bytes(out)
 
 
 def _make_pdf_bytes(
@@ -44,23 +127,26 @@ def _make_pdf_bytes(
     *,
     pad_bytes: int = 0,
 ) -> bytes:
-    """Create a real multi-page PDF using PyMuPDF with text and/or full-page images."""
-    doc = fitz.open()
-    for spec in pages:
-        page = doc.new_page(width=595, height=842)
-        if spec.get("image_box"):
-            img = Image.new("RGB", (320, 320), color=spec.get("image_color", (210, 225, 210)))
-            buf = io.BytesIO()
-            img.save(buf, format="PNG")
-            rect = fitz.Rect(*spec["image_box"])
-            page.insert_image(rect, stream=buf.getvalue())
-        for line_idx, text in enumerate(spec.get("lines", [])):
-            y = 80 + line_idx * 24
-            page.insert_text((60, y), text, fontsize=11, fontname="helv")
-    raw = doc.tobytes()
-    doc.close()
+    """Create a real multi-page PDF with text and/or full-page images."""
+    if fitz is not None:
+        doc = fitz.open()
+        for spec in pages:
+            page = doc.new_page(width=595, height=842)
+            if spec.get("image_box"):
+                img = Image.new("RGB", (320, 320), color=spec.get("image_color", (210, 225, 210)))
+                buf = io.BytesIO()
+                img.save(buf, format="PNG")
+                rect = fitz.Rect(*spec["image_box"])
+                page.insert_image(rect, stream=buf.getvalue())
+            for line_idx, text in enumerate(spec.get("lines", [])):
+                y = 80 + line_idx * 24
+                page.insert_text((60, y), text, fontsize=11, fontname="helv")
+        raw = doc.tobytes()
+        doc.close()
+    else:
+        raw = _build_pdf_without_fitz(pages)
+
     if pad_bytes > len(raw):
-        # Insert harmless PDF comment padding before the final %%EOF trailer.
         eof_pos = raw.rfind(b"%%EOF")
         pad = b"\n%" + (b"0" * (pad_bytes - len(raw) + 64)) + b"\n"
         raw = raw[:eof_pos] + pad + raw[eof_pos:]
@@ -72,7 +158,6 @@ def _make_docx_with_omml_and_symbol() -> bytes:
     doc = PythonDocxDocument()
     doc.add_paragraph("Sugarcane Brix and Yield Analysis")
 
-    # Paragraph containing inline OMML formula: Y = (S_b * W) / A^2
     p_formula = doc.add_paragraph("Sucrose yield model: ")
     omml_xml = (
         '<m:oMath xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math">'
@@ -90,7 +175,6 @@ def _make_docx_with_omml_and_symbol() -> bytes:
     )
     p_formula._p.append(parse_xml(omml_xml))
 
-    # Paragraph with Word Symbol PUA codepoints: U+F061 (alpha), U+F0B1 (+/-), U+F0B0 (degree), U+F0B3 (>=), U+F0AE (->)
     p_sym = doc.add_paragraph("Agronomy thresholds: ")
     run_xml = (
         '<w:r xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
@@ -100,7 +184,6 @@ def _make_docx_with_omml_and_symbol() -> bytes:
     )
     p_sym._p.append(parse_xml(run_xml))
 
-    # Word <w:sym> element encoding mu (0xF06D) and multiplication sign (0xF0B4)
     p_wsym = doc.add_paragraph("Concentration: 50 ")
     wsym_xml = (
         '<w:r xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
@@ -147,18 +230,69 @@ def _make_docx_with_afchunk_mht() -> bytes:
     return out.getvalue()
 
 
-class TestPreflightValidation:
+class TestPreflightValidation(unittest.TestCase):
+    def test_shared_pdfium_lock_between_preflight_and_pdf_parser(self):
+        self.assertIs(pdf_parser_mod._PDFIUM_LOCK, PDFIUM_LOCK)
+
+    def test_streaming_parser_stub_forwarded_while_real_registry_enforces_preflight(self):
+        from docreader.models.document import Document
+        from docreader.parser.base_parser import BaseParser
+        from docreader.parser.stream import ParsedDocumentStream, StreamedImage
+
+        class _StubStreamingParser(BaseParser):
+            def parse_into_text(self, content: bytes) -> Document:
+                return Document(content="parsed")
+
+            def parse_stream(self, content: bytes) -> ParsedDocumentStream:
+                return ParsedDocumentStream(
+                    document=Document(content="streamed"),
+                    image_count=1,
+                    images=iter([StreamedImage("images/page.jpg", b"jpeg")]),
+                )
+
+        class _StubRegistry:
+            def get_parser_class(self, engine: str, file_type: str):
+                return _StubStreamingParser
+
+        stub_facade = Parser()
+        stub_facade.registry = _StubRegistry()
+        stream = stub_facade.parse_file_stream("scan.pdf", "pdf", b"%PDF-data")
+        self.assertEqual(stream.document.content, "streamed")
+        self.assertEqual(stream.image_count, 1)
+
+        with self.assertRaises(PreflightError) as exc_info:
+            Parser().parse_file_stream("scan.pdf", "pdf", b"%PDF-data")
+        self.assertEqual(exc_info.exception.code, ERR_PDF_TRUNCATED_EOF)
+
+    def test_fitz_free_pdf_builder_produces_parseable_hybrid_pdf(self):
+        raw = _build_pdf_without_fitz(
+            [
+                {
+                    "lines": [
+                        "1. Introduction",
+                        "Sugarcane cultivar ROC22 demonstrated high sucrose accumulation in Guangxi.",
+                        "References",
+                        "Smith et al. (2024) Agronomy Journal 116: 120-134.",
+                    ]
+                },
+                {"image_box": (20, 20, 575, 820), "lines": []},
+            ]
+        )
+        doc = PDFParser(file_name="nofitz.pdf", file_type="pdf").parse_into_text(raw)
+        self.assertEqual(doc.metadata["page_classes"]["1"], PAGE_CLASS_TEXT)
+        self.assertEqual(doc.metadata["page_classes"]["2"], PAGE_CLASS_SCAN)
+        self.assertIs(doc.metadata["parse_risk"], True)
+
     def test_rejects_html_masquerading_as_pdf(self):
         html_bytes = b"<!DOCTYPE html><html><body>Access Denied - Please log in</body></html>"
-        with pytest.raises(PreflightError) as exc_info:
+        with self.assertRaises(PreflightError) as exc_info:
             preflight_file(html_bytes, file_name="paper.pdf", file_type="pdf")
-        assert exc_info.value.code == ERR_PDF_INVALID_MAGIC
-        assert exc_info.value.details["looks_like_html"] is True
+        self.assertEqual(exc_info.exception.code, ERR_PDF_INVALID_MAGIC)
+        self.assertIs(exc_info.exception.details["looks_like_html"], True)
 
-        # Also rejected through Parser facade before any chunking occurs
-        with pytest.raises(PreflightError) as facade_exc:
+        with self.assertRaises(PreflightError) as facade_exc:
             Parser().parse_file("paper.pdf", "pdf", html_bytes)
-        assert facade_exc.value.code == ERR_PDF_INVALID_MAGIC
+        self.assertEqual(facade_exc.exception.code, ERR_PDF_INVALID_MAGIC)
 
     def test_rejects_truncated_pdf_missing_eof(self):
         pdf_bytes = _make_pdf_bytes(
@@ -169,30 +303,29 @@ class TestPreflightValidation:
             pad_bytes=60_000,
         )
         truncated = pdf_bytes[: pdf_bytes.rfind(b"%%EOF")]
-        with pytest.raises(PreflightError) as exc_info:
+        with self.assertRaises(PreflightError) as exc_info:
             preflight_file(truncated, file_name="truncated.pdf", file_type="pdf")
-        assert exc_info.value.code == ERR_PDF_TRUNCATED_EOF
+        self.assertEqual(exc_info.exception.code, ERR_PDF_TRUNCATED_EOF)
 
     def test_rejects_tiny_and_single_page_suspect_cover_pdfs(self):
         tiny_two_page = _make_pdf_bytes(
             [{"lines": ["Page 1"]}, {"lines": ["Page 2"]}],
             pad_bytes=0,
         )
-        assert len(tiny_two_page) < 50_000
-        with pytest.raises(PreflightError) as exc_small:
+        self.assertLess(len(tiny_two_page), 50_000)
+        with self.assertRaises(PreflightError) as exc_small:
             preflight_file(tiny_two_page, file_name="tiny.pdf", file_type="pdf")
-        assert exc_small.value.code == ERR_PDF_SUSPECT_COVER_OR_EMPTY
+        self.assertEqual(exc_small.exception.code, ERR_PDF_SUSPECT_COVER_OR_EMPTY)
 
         large_single_page = _make_pdf_bytes(
             [{"lines": ["Publisher single-page cover preview only."]}],
             pad_bytes=65_000,
         )
-        with pytest.raises(PreflightError) as exc_single:
+        with self.assertRaises(PreflightError) as exc_single:
             preflight_file(large_single_page, file_name="cover.pdf", file_type="pdf")
-        assert exc_single.value.code == ERR_PDF_SUSPECT_COVER_OR_EMPTY
-        assert exc_single.value.details["page_count"] == 1
+        self.assertEqual(exc_single.exception.code, ERR_PDF_SUSPECT_COVER_OR_EMPTY)
+        self.assertEqual(exc_single.exception.details["page_count"], 1)
 
-        # Valid 2-page >=50KB PDF passes preflight cleanly
         valid_pdf = _make_pdf_bytes(
             [
                 {"lines": ["Page 1: Field trial setup for sugarcane cultivar ROC22."]},
@@ -201,68 +334,71 @@ class TestPreflightValidation:
             pad_bytes=55_000,
         )
         report = preflight_file(valid_pdf, file_name="valid_paper.pdf", file_type="pdf")
-        assert report.ok is True
-        assert report.page_count == 2
+        self.assertIs(report.ok, True)
+        self.assertEqual(report.page_count, 2)
 
-    @pytest.mark.parametrize("magic", [b"CAJ", b"KDH", b"NH", b"TEB"])
-    def test_intercepts_cnki_caj_family_headers(self, magic: bytes):
-        payload = magic + b"\x00\x01\x02CNKI proprietary stream" + (b"\x00" * 60_000)
-        with pytest.raises(PreflightError) as exc_info:
-            Parser().parse_file("thesis.pdf", "pdf", payload)
-        assert exc_info.value.code == ERR_CNKI_CAJ_UNSUPPORTED
-        assert "CAJViewer" in exc_info.value.message or "caj2pdf" in exc_info.value.message
-        assert exc_info.value.details["detected_format"] == magic.decode("ascii")
+    def test_intercepts_cnki_caj_family_headers(self):
+        for magic in (b"CAJ", b"KDH", b"NH", b"TEB"):
+            with self.subTest(magic=magic):
+                payload = magic + b"\x00\x01\x02CNKI proprietary stream" + (b"\x00" * 60_000)
+                with self.assertRaises(PreflightError) as exc_info:
+                    Parser().parse_file("thesis.pdf", "pdf", payload)
+                self.assertEqual(exc_info.exception.code, ERR_CNKI_CAJ_UNSUPPORTED)
+                self.assertTrue(
+                    "CAJViewer" in exc_info.exception.message
+                    or "caj2pdf" in exc_info.exception.message
+                )
+                self.assertEqual(
+                    exc_info.exception.details["detected_format"],
+                    magic.decode("ascii"),
+                )
 
     def test_post_parse_text_quality_scanner(self):
         clean = scan_text_quality("Sugarcane cultivar ROC22 yielded 102.5 t/ha in Guangxi trials.")
-        assert clean.parse_risk is False
-        assert clean.quality_score > 0.95
+        self.assertIs(clean.parse_risk, False)
+        self.assertGreater(clean.quality_score, 0.95)
 
-        # PUA threshold: pua_count >= 2 and consecutive >= 2
         pua_bad = scan_text_quality("Normal text with \ue001\ue002 broken glyph run in body.")
-        assert pua_bad.pua_garbled is True
-        assert pua_bad.parse_risk is True
-        assert any("pua_garbled" in r for r in pua_bad.risk_reasons)
+        self.assertIs(pua_bad.pua_garbled, True)
+        self.assertIs(pua_bad.parse_risk, True)
+        self.assertTrue(any("pua_garbled" in r for r in pua_bad.risk_reasons))
 
-        # U+FFFD + control characters
         noisy = scan_text_quality("Yield \ufffd\ufffd\ufffd\ufffd\ufffd\x01\x02\x03\x04\x05 data")
-        assert noisy.parse_risk is True
-        assert noisy.replacement_char_count == 5
-        assert noisy.control_char_count == 5
+        self.assertIs(noisy.parse_risk, True)
+        self.assertEqual(noisy.replacement_char_count, 5)
+        self.assertEqual(noisy.control_char_count, 5)
 
 
-class TestDocxOmmlSymbolAndMht:
+class TestDocxOmmlSymbolAndMht(unittest.TestCase):
     def test_omml_symbol_pua_restoration(self):
         docx_bytes = _make_docx_with_omml_and_symbol()
         doc = Docx2Parser(file_name="agronomy_formula.docx", file_type="docx").parse_into_text(
             docx_bytes
         )
-        assert r"\frac{" in doc.content
-        assert "S_{b}" in doc.content
-        assert "A^{2}" in doc.content
-        assert "$" in doc.content
-        # Symbol PUA glyphs mapped to proper agronomy Unicode symbols
-        assert "\u03b1" in doc.content  # alpha
-        assert "\u00b0" in doc.content  # degree
-        assert "\u00b1" in doc.content  # plus-minus
-        assert "\u2265" in doc.content  # >=
-        assert "\u2192" in doc.content  # arrow
-        assert "\u03bc" in doc.content  # mu from <w:sym>
-        assert "\u00d7" in doc.content  # multiplication sign from <w:sym>
-        # No raw Symbol PUA codepoints left behind
-        assert not any(0xF000 <= ord(c) <= 0xF0FF for c in doc.content)
-        assert doc.metadata["has_omml"] is True
-        assert doc.metadata["has_symbol_or_pua"] is True
+        self.assertIn(r"\frac{", doc.content)
+        self.assertIn("S_{b}", doc.content)
+        self.assertIn("A^{2}", doc.content)
+        self.assertIn("$", doc.content)
+        self.assertIn("\u03b1", doc.content)
+        self.assertIn("\u00b0", doc.content)
+        self.assertIn("\u00b1", doc.content)
+        self.assertIn("\u2265", doc.content)
+        self.assertIn("\u2192", doc.content)
+        self.assertIn("\u03bc", doc.content)
+        self.assertIn("\u00d7", doc.content)
+        self.assertFalse(any(0xF000 <= ord(c) <= 0xF0FF for c in doc.content))
+        self.assertIs(doc.metadata["has_omml"], True)
+        self.assertIs(doc.metadata["has_symbol_or_pua"], True)
 
     def test_afchunk_mht_fallback_avoids_zero_chunks(self):
         docx_bytes = _make_docx_with_afchunk_mht()
         doc = Docx2Parser(file_name="cnki_bulletin.docx", file_type="docx").parse_into_text(
             docx_bytes
         )
-        assert len(doc.content.strip()) > 40
-        assert "Guitang 42" in doc.content
-        assert "108.4 t/ha" in doc.content
-        assert doc.metadata.get("docx_fallback") == "afchunk_mht"
+        self.assertGreater(len(doc.content.strip()), 40)
+        self.assertIn("Guitang 42", doc.content)
+        self.assertIn("108.4 t/ha", doc.content)
+        self.assertEqual(doc.metadata.get("docx_fallback"), "afchunk_mht")
 
     def test_standalone_omml_and_symbol_helpers(self):
         xml = (
@@ -271,28 +407,63 @@ class TestDocxOmmlSymbolAndMht:
             "</m:oMath>"
         )
         formulas = convert_omml_xml(xml)
-        assert formulas == [r"\sqrt{x+1}"]
-        assert normalize_symbol_pua_text("\uf0b1\uf0b4\uf0b3\uf0a3") == "\u00b1\u00d7\u2265\u2264"
+        self.assertEqual(formulas, [r"\sqrt{x+1}"])
+        self.assertEqual(normalize_symbol_pua_text("\uf0b1\uf0b4\uf0b3\uf0a3"), "\u00b1\u00d7\u2265\u2264")
+
+    def test_omml_unknown_attributes_with_literal_percent_do_not_crash(self):
+        xml = (
+            '<m:oMath xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math">'
+            '  <m:acc><m:accPr><m:chr m:val="%s%d%q"/></m:accPr><m:e><m:r><m:t>x</m:t></m:r></m:e></m:acc>'
+            '  <m:bar><m:barPr><m:pos m:val="50%s%z"/></m:barPr><m:e><m:r><m:t>y</m:t></m:r></m:e></m:bar>'
+            '  <m:f><m:fPr><m:type m:val="100%bad"/></m:fPr><m:num><m:r><m:t>a</m:t></m:r></m:num><m:den><m:r><m:t>b</m:t></m:r></m:den></m:f>'
+            '  <m:groupChr><m:groupChrPr><m:chr m:val="%s%x"/></m:groupChrPr><m:e><m:r><m:t>z</m:t></m:r></m:e></m:groupChr>'
+            "</m:oMath>"
+        )
+        formulas = convert_omml_xml(xml)
+        self.assertEqual(len(formulas), 1)
+        self.assertIn(r"\hat{x}", formulas[0])
+        self.assertIn(r"\overline{y}", formulas[0])
+        self.assertIn(r"\frac{a}{b}", formulas[0])
+        self.assertIn(r"\underbrace{z}", formulas[0])
 
 
-class TestPdfFiveWayRouterAndVlmHalfSplit:
+class TestPdfFiveWayRouterAndVlmHalfSplit(unittest.TestCase):
     def test_five_way_classification(self):
-        # TEXT
-        assert _classify_page(0.02, 500, text="Sugarcane sucrose content reached 14.8% in Guangxi.") == PAGE_CLASS_TEXT
-        # TABLE
+        self.assertEqual(
+            _classify_page(0.02, 500, text="Sugarcane sucrose content reached 14.8% in Guangxi."),
+            PAGE_CLASS_TEXT,
+        )
+        # Clean plain-English text with low stopword overlap (CropBox regression) stays TEXT
+        cropbox_text = (
+            " ".join(["Visible source evidence remains inside crop boundary"] * 5)
+            + " Outside-note"
+        )
+        self.assertEqual(_classify_page(0.0, len(cropbox_text), text=cropbox_text), PAGE_CLASS_TEXT)
+
+        # Corrupted Caesar-shifted / vowel-less ASCII gibberish triggers GARBLED
+        corrupted_en = " ".join(["xkqz", "pltr", "vwxz", "bcdfgh", "mnpqr"] * 6)
+        route_corrupt, corrupt_reasons = classify_page_5way(
+            0.0, len(corrupted_en), text=corrupted_en
+        )
+        self.assertEqual(route_corrupt, PAGE_CLASS_GARBLED)
+        self.assertTrue(any("english_gibberish" in r for r in corrupt_reasons))
+
         table_text = "| Cultivar | Yield (t/ha) | Sucrose (%) |\n|---|---|---|\n| ROC22 | 98.5 | 14.6 |"
-        assert _classify_page(0.0, len(table_text), text=table_text) == PAGE_CLASS_TABLE
-        # GARBLED (span-level PUA: count >= 2 and consecutive >= 2)
-        assert _classify_page(0.0, 200, text="Clean prefix \ue010\ue011 broken glyphs") == PAGE_CLASS_GARBLED
-        # GARBLED (span-level PUA: count >= 2 and ratio >= 5% non-consecutive)
-        pua_ratio_span = "a\ue010b\ue011cdefghij"  # 2/12 = 16.7% >= 5%
-        route, reasons = classify_page_5way(0.0, 200, text="Normal header " * 10, spans=["Normal header", pua_ratio_span])
-        assert route == PAGE_CLASS_GARBLED
-        assert any("pua_span_garbled" in r for r in reasons)
-        # SCAN
-        assert _classify_page(0.95, 100, text="noisy ocr") == PAGE_CLASS_SCAN
-        # GRAPHIC (low text + moderate image coverage)
-        assert _classify_page(0.32, 20, text="Fig 1. Field map") == PAGE_CLASS_GRAPHIC
+        self.assertEqual(_classify_page(0.0, len(table_text), text=table_text), PAGE_CLASS_TABLE)
+
+        self.assertEqual(
+            _classify_page(0.0, 200, text="Clean prefix \ue010\ue011 broken glyphs"),
+            PAGE_CLASS_GARBLED,
+        )
+        pua_ratio_span = "a\ue010b\ue011cdefghij"
+        route, reasons = classify_page_5way(
+            0.0, 200, text="Normal header " * 10, spans=["Normal header", pua_ratio_span]
+        )
+        self.assertEqual(route, PAGE_CLASS_GARBLED)
+        self.assertTrue(any("pua_span_garbled" in r for r in reasons))
+
+        self.assertEqual(_classify_page(0.95, 100, text="noisy ocr"), PAGE_CLASS_SCAN)
+        self.assertEqual(_classify_page(0.32, 20, text="Fig 1. Field map"), PAGE_CLASS_GRAPHIC)
 
     def test_vlm_half_split_batch_retry_4_to_2_to_1(self):
         items = [
@@ -305,7 +476,6 @@ class TestPdfFiveWayRouterAndVlmHalfSplit:
 
         def flaky_vlm(batch):
             seen_batch_sizes.append(len(batch))
-            # Fail any batch of size > 1, AND fail single page 3 permanently.
             if len(batch) > 1:
                 raise RuntimeError("context_length_exceeded")
             pno = batch[0][0]
@@ -314,16 +484,18 @@ class TestPdfFiveWayRouterAndVlmHalfSplit:
             return {pno: f"Recovered clean text for page {pno}"}
 
         outcome = transcribe_blind_pages_with_half_split(items, flaky_vlm, batch_size=4)
-        # Verify 4 -> 2+2 -> 1+1+1+1 half-splitting occurred
-        assert [4, 2, 2] in outcome["split_events"]
-        assert outcome["split_events"].count([2, 1, 1]) == 2
-        assert outcome["recovered"] == {
-            1: "Recovered clean text for page 1",
-            2: "Recovered clean text for page 2",
-            4: "Recovered clean text for page 4",
-        }
-        assert 3 in outcome["failed"]
-        assert "unreadable_scan_page" in outcome["failed"][3]
+        self.assertIn([4, 2, 2], outcome["split_events"])
+        self.assertEqual(outcome["split_events"].count([2, 1, 1]), 2)
+        self.assertEqual(
+            outcome["recovered"],
+            {
+                1: "Recovered clean text for page 1",
+                2: "Recovered clean text for page 2",
+                4: "Recovered clean text for page 4",
+            },
+        )
+        self.assertIn(3, outcome["failed"])
+        self.assertIn("unreadable_scan_page", outcome["failed"][3])
 
     def test_hybrid_pdf_preserves_bbox_tags_references_and_marks_parse_risk(self):
         pdf_bytes = _make_pdf_bytes(
@@ -337,7 +509,6 @@ class TestPdfFiveWayRouterAndVlmHalfSplit:
                     ]
                 },
                 {
-                    # Scanned page (full-page image covering > 80% of page area)
                     "image_box": (20, 20, 575, 820),
                     "lines": [],
                 },
@@ -345,43 +516,39 @@ class TestPdfFiveWayRouterAndVlmHalfSplit:
             pad_bytes=55_000,
         )
 
-        # Case A: VLM unavailable -> page 1 keeps [0,1] BBox + References tag;
-        # page 2 is NOT silently dropped and sets parse_risk=True + risk_reasons.
         doc_no_vlm = PDFParser(
             file_name="hybrid_sugarcane.pdf",
             file_type="pdf",
             preflight_strict_cover=True,
         ).parse_into_text(pdf_bytes)
 
-        assert doc_no_vlm.metadata["parse_risk"] is True
-        assert 0.0 <= doc_no_vlm.metadata["parse_quality_score"] < 1.0
-        assert any("page_2:SCAN" in r for r in doc_no_vlm.metadata["risk_reasons"])
-        assert doc_no_vlm.metadata["page_classes"]["1"] == PAGE_CLASS_TEXT
-        assert doc_no_vlm.metadata["page_classes"]["2"] == PAGE_CLASS_SCAN
-        # Page 2 must not be silently dropped
-        assert "hybrid_sugarcane_page_2.jpg" in doc_no_vlm.content
-        assert "images/hybrid_sugarcane_page_2.jpg" in doc_no_vlm.images
+        self.assertIs(doc_no_vlm.metadata["parse_risk"], True)
+        self.assertGreaterEqual(doc_no_vlm.metadata["parse_quality_score"], 0.0)
+        self.assertLess(doc_no_vlm.metadata["parse_quality_score"], 1.0)
+        self.assertTrue(any("page_2:SCAN" in r for r in doc_no_vlm.metadata["risk_reasons"]))
+        self.assertEqual(doc_no_vlm.metadata["page_classes"]["1"], PAGE_CLASS_TEXT)
+        self.assertEqual(doc_no_vlm.metadata["page_classes"]["2"], PAGE_CLASS_SCAN)
+        self.assertIn("hybrid_sugarcane_page_2.jpg", doc_no_vlm.content)
+        self.assertIn("images/hybrid_sugarcane_page_2.jpg", doc_no_vlm.images)
 
-        # Verify [0,1] normalized BBox on page 1 and References section annotation
         p1_boxed = [
             b
             for b in doc_no_vlm.source_blocks
             if b["locator"].get("page") == 1 and b["locator"].get("bbox")
         ]
-        assert len(p1_boxed) >= 1
+        self.assertGreaterEqual(len(p1_boxed), 1)
         for b in p1_boxed:
             x0, y0, x1, y1 = b["locator"]["bbox"]
-            assert 0.0 <= x0 < x1 <= 1.0
-            assert 0.0 <= y0 < y1 <= 1.0
+            self.assertTrue(0.0 <= x0 < x1 <= 1.0)
+            self.assertTrue(0.0 <= y0 < y1 <= 1.0)
         ref_blocks = [
             b
             for b in doc_no_vlm.source_blocks
             if b["locator"].get("section_type") == "references"
         ]
-        assert len(ref_blocks) >= 1
-        assert doc_no_vlm.metadata["section_stats"].get("references", 0) >= 1
+        self.assertGreaterEqual(len(ref_blocks), 1)
+        self.assertGreaterEqual(doc_no_vlm.metadata["section_stats"].get("references", 0), 1)
 
-        # Case B: VLM recovers page 2 -> clean parse_risk=False
         def mock_vlm(batch):
             return {
                 pno: "Transcribed Table 1: Sucrose content of ROC22 reached 14.9% in Baise."
@@ -394,11 +561,11 @@ class TestPdfFiveWayRouterAndVlmHalfSplit:
             preflight_strict_cover=True,
             vlm_transcribe_fn=mock_vlm,
         ).parse_into_text(pdf_bytes)
-        assert doc_with_vlm.metadata["parse_risk"] is False
-        assert doc_with_vlm.metadata["vlm_recovered_pages"] == [2]
-        assert "14.9% in Baise" in doc_with_vlm.content
+        self.assertIs(doc_with_vlm.metadata["parse_risk"], False)
+        self.assertEqual(doc_with_vlm.metadata["vlm_recovered_pages"], [2])
+        self.assertIn("14.9% in Baise", doc_with_vlm.content)
 
-    def test_parse_stream_unexpected_exception_fallback_marks_parse_risk(self, monkeypatch):
+    def test_parse_stream_unexpected_exception_fallback_marks_parse_risk(self):
         pdf_bytes = _make_pdf_bytes(
             [
                 {"lines": ["Page 1 sugarcane agronomic trial summary."]},
@@ -415,9 +582,16 @@ class TestPdfFiveWayRouterAndVlmHalfSplit:
             file_type="pdf",
             preflight_strict_cover=True,
         )
-        monkeypatch.setattr(parser, "_route_locked", boom)
+        with patch.object(parser, "_route_locked", side_effect=boom):
+            stream = parser.parse_stream(pdf_bytes)
 
-        stream = parser.parse_stream(pdf_bytes)
-        assert stream.document.metadata["parse_risk"] is True
-        assert stream.document.metadata["parse_quality_score"] == pytest.approx(0.3)
-        assert "pdf_router_exception_fallback_to_scanned" in stream.document.metadata["risk_reasons"]
+        self.assertIs(stream.document.metadata["parse_risk"], True)
+        self.assertAlmostEqual(stream.document.metadata["parse_quality_score"], 0.3)
+        self.assertIn(
+            "pdf_router_exception_fallback_to_scanned",
+            stream.document.metadata["risk_reasons"],
+        )
+
+
+if __name__ == "__main__":
+    unittest.main()

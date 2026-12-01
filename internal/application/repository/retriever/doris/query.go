@@ -103,6 +103,23 @@ func (w *whereBuilder) addNotIn(field string, values []string) {
 	})
 }
 
+// addNullableNotIn 追加一个 (field IS NULL OR field NOT IN (?, ?, ...)) 条件，避免 SQL 三值逻辑误过滤 NULL 行。
+func (w *whereBuilder) addNullableNotIn(field string, values []string) {
+	if len(values) == 0 {
+		return
+	}
+	placeholders := make([]string, len(values))
+	args := make([]any, len(values))
+	for i, v := range values {
+		placeholders[i] = "?"
+		args[i] = v
+	}
+	w.conds = append(w.conds, whereCond{
+		clause: "(" + field + " IS NULL OR " + field + " NOT IN (" + strings.Join(placeholders, ", ") + "))",
+		args:   args,
+	})
+}
+
 // build 返回 WHERE 子句（不含 "WHERE " 前缀）和参数数组。
 // 没有任何条件时返回 ("1 = 1", nil)，方便调用方无脑拼接。
 func (w *whereBuilder) build() (string, []any) {
@@ -136,6 +153,9 @@ func buildBaseFilter(params types.RetrieveParams) *whereBuilder {
 	}
 	if len(params.ExcludeKnowledgeIDs) > 0 {
 		w.addNotIn(fieldKnowledgeID, params.ExcludeKnowledgeIDs)
+	}
+	if len(params.ExcludeTagIDs) > 0 {
+		w.addNullableNotIn(fieldTagID, params.ExcludeTagIDs)
 	}
 	if len(params.ExcludeChunkIDs) > 0 {
 		w.addNotIn(fieldChunkID, params.ExcludeChunkIDs)

@@ -526,9 +526,15 @@ class oMath2Latex(Tag2Method):
     def latex(self) -> str:
         return self._latex
 
+    @staticmethod
+    def _get_template(key: str | None, default: str, store: dict[str, str]) -> str:
+        if key is not None:
+            return store.get(key, default)
+        return default
+
     def do_acc(self, elm: _Element) -> str:
         c_dict = self.process_children_dict(elm)
-        latex_s = get_val(
+        latex_s = self._get_template(
             self._get_properties(c_dict, "accPr").chr,
             default=CHR_DEFAULT["ACC_VAL"],
             store=CHR,
@@ -540,7 +546,7 @@ class oMath2Latex(Tag2Method):
     def do_bar(self, elm: _Element) -> str:
         c_dict = self.process_children_dict(elm)
         pr = self._get_properties(c_dict, "barPr")
-        latex_s = get_val(pr.pos, default=POS_DEFAULT["BAR_VAL"], store=POS)
+        latex_s = self._get_template(pr.pos, default=POS_DEFAULT["BAR_VAL"], store=POS)
         if "%s" in latex_s:
             return pr.text + (latex_s % (c_dict.get("e", ""),))
         return pr.text + latex_s
@@ -616,7 +622,7 @@ class oMath2Latex(Tag2Method):
                 "num": c_dict.get("num", ""),
                 "den": c_dict.get("den", ""),
             }
-        latex_s = get_val(pr.type, default=F_DEFAULT, store=F)
+        latex_s = self._get_template(pr.type, default=F_DEFAULT, store=F)
         return pr.text + (
             latex_s % {"num": c_dict.get("num", ""), "den": c_dict.get("den", "")}
         )
@@ -642,7 +648,9 @@ class oMath2Latex(Tag2Method):
     def do_groupchr(self, elm: _Element) -> str:
         c_dict = self.process_children_dict(elm)
         pr = self._get_properties(c_dict, "groupChrPr")
-        latex_s = get_val(pr.chr, default=CHR_DEFAULT["GROUPCHR_VAL"], store=CHR)
+        latex_s = self._get_template(
+            pr.chr, default=CHR_DEFAULT["GROUPCHR_VAL"], store=CHR
+        )
         if "%s" in latex_s:
             return pr.text + (latex_s % (c_dict.get("e", ""),))
         return pr.text + latex_s

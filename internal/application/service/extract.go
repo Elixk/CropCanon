@@ -16,6 +16,7 @@ import (
 	chatpipeline "github.com/Tencent/WeKnora/internal/application/service/chat_pipeline"
 	"github.com/Tencent/WeKnora/internal/application/service/retriever"
 	"github.com/Tencent/WeKnora/internal/config"
+	"github.com/Tencent/WeKnora/internal/cropcanon/quarantine"
 	"github.com/Tencent/WeKnora/internal/logger"
 	"github.com/Tencent/WeKnora/internal/models/chat"
 	"github.com/Tencent/WeKnora/internal/models/embedding"
@@ -530,7 +531,7 @@ func (s *DataTableSummaryService) Handle(ctx context.Context, t *asynq.Task) err
 	}
 
 	// 4. 索引到向量数据库
-	if err := s.indexToVectorDB(ctx, chunks, resources.retrieveEngine, resources.embeddingModel); err != nil {
+	if err := s.indexToVectorDB(ctx, resources.knowledge, chunks, resources.retrieveEngine, resources.embeddingModel); err != nil {
 		s.cleanupOnFailure(ctx, resources, chunks, err)
 		return err
 	}
@@ -731,6 +732,7 @@ func (s *DataTableSummaryService) processTableData(ctx context.Context, resource
 // tableDescription和columnDescriptions分别生成一个chunk
 func (s *DataTableSummaryService) buildChunks(resources *extractionResources, tableDescription string, columnDescription string) []*types.Chunk {
 	chunks := make([]*types.Chunk, 0, 2)
+	effectiveTagID := quarantine.ResolveChunkTagID(resources.knowledge, "")
 
 	// 表格摘要chunk
 	summaryChunk := &types.Chunk{
@@ -738,6 +740,7 @@ func (s *DataTableSummaryService) buildChunks(resources *extractionResources, ta
 		TenantID:        resources.knowledge.TenantID,
 		KnowledgeID:     resources.knowledge.ID,
 		KnowledgeBaseID: resources.knowledge.KnowledgeBaseID,
+		TagID:           effectiveTagID,
 		Content:         tableDescription,
 		ChunkIndex:      0,
 		IsEnabled:       true,
@@ -752,6 +755,7 @@ func (s *DataTableSummaryService) buildChunks(resources *extractionResources, ta
 		TenantID:        resources.knowledge.TenantID,
 		KnowledgeID:     resources.knowledge.ID,
 		KnowledgeBaseID: resources.knowledge.KnowledgeBaseID,
+		TagID:           effectiveTagID,
 		Content:         columnDescription,
 		ChunkIndex:      1,
 		IsEnabled:       true,
@@ -771,6 +775,7 @@ func (s *DataTableSummaryService) buildChunks(resources *extractionResources, ta
 // 思路：批量构建索引信息，统一索引，更新状态
 func (s *DataTableSummaryService) indexToVectorDB(
 	ctx context.Context,
+	knowledge *types.Knowledge,
 	chunks []*types.Chunk,
 	engine *retriever.CompositeRetrieveEngine,
 	embedder embedding.Embedder,
@@ -778,6 +783,8 @@ func (s *DataTableSummaryService) indexToVectorDB(
 	// 构建索引信息列表
 	indexInfoList := make([]*types.IndexInfo, 0, len(chunks))
 	for _, chunk := range chunks {
+		resolvedTagID := quarantine.ResolveChunkTagID(knowledge, chunk.TagID)
+		chunk.TagID = resolvedTagID
 		indexInfoList = append(indexInfoList, &types.IndexInfo{
 			Content:         chunk.Content,
 			SourceID:        chunk.ID,
@@ -785,7 +792,7 @@ func (s *DataTableSummaryService) indexToVectorDB(
 			ChunkID:         chunk.ID,
 			KnowledgeID:     chunk.KnowledgeID,
 			KnowledgeBaseID: chunk.KnowledgeBaseID,
-			TagID:           chunk.TagID,
+			TagID:           resolvedTagID,
 			IsEnabled:       true,
 		})
 	}

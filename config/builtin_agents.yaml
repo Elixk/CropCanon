@@ -347,7 +347,7 @@ builtin_agents:
         name: "农学科研问答"
         description: "面向作物科学文献与育种试验数据的循证检索问答，严格绑定来源引用"
     config:
-      agent_mode: "smart-reasoning"
+      agent_mode: "quick-answer"
       agent_type: "rag-qa"
       system_prompt: "你是 CropCanon 农学科研问答专家。所有农艺性状、品种参数、病虫害机理与试验结论均须基于知识库检索到的文献证据作答，并保留准确出处引用；证据不足时明确声明缺口，禁止编造数据或跨作物混用结论。"
       temperature: 0.2

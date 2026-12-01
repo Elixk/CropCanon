@@ -294,3 +294,43 @@ func TestWikiIngest_FoldDocumentForIngestUsesSHA256CacheAndCompressesLongDocs(t 
 		t.Fatalf("expected multi-level folding to preserve both chapter headings within budget, got:\n%s", compressed)
 	}
 }
+
+func TestPromoteQAVerificationGateAndPatchLinkifyHeadingHTMLIndentedCodeMasking(t *testing.T) {
+	// 1. PromoteQAToWikiPage must reject unverified, unsupported, abstained, and empty status turns.
+	rejectedCases := []WikiPromoteQARequest{
+		{KnowledgeBaseID: "kb1", Title: "T", Answer: "A", Verified: false, VerificationStatus: ""},
+		{KnowledgeBaseID: "kb1", Title: "T", Answer: "A", Verified: false, VerificationStatus: "supported"},
+		{KnowledgeBaseID: "kb1", Title: "T", Answer: "A", Verified: true, VerificationStatus: "unsupported"},
+		{KnowledgeBaseID: "kb1", Title: "T", Answer: "A", Verified: true, VerificationStatus: ""},
+		{KnowledgeBaseID: "kb1", Title: "T", Answer: "A", Verified: true, Abstained: true, VerificationStatus: "supported"},
+	}
+	for i, tc := range rejectedCases {
+		cp := tc
+		if _, err := PromoteQAToWikiPage(context.Background(), nil, 1, &cp); err == nil {
+			t.Fatalf("expected PromoteQAToWikiPage case #%d (%+v) to be rejected", i, tc)
+		}
+	}
+
+	// 2. PatchLinkify must mask ATX headings (# ...), HTML tags/anchors, and 4-space indented code blocks.
+	md := "# 新台糖22号高糖栽培总览\n\n" +
+		"    code_var = \"新台糖22号\"\n\n" +
+		"<img src=\"/fig.png\" alt=\"新台糖22号\"/> 与 <a href=\"/x\">新台糖22号</a> 保持不变。\n\n" +
+		"正文中首次出现的新台糖22号应被安全注入链接。\n"
+	specs := []WikiLinkPatchSpec{{Term: "新台糖22号", TargetSlug: "entity/roc22"}}
+	patched, edits := PatchLinkify(md, specs, "concept/overview")
+	if len(edits) != 1 {
+		t.Fatalf("expected exactly 1 prose edit (skipping heading, indented code, HTML), got %d: %+v\npatched:\n%s", len(edits), edits, patched)
+	}
+	if !strings.HasPrefix(patched, "# 新台糖22号高糖栽培总览\n") {
+		t.Fatalf("ATX heading was corrupted by PatchLinkify:\n%s", patched)
+	}
+	if !strings.Contains(patched, "    code_var = \"新台糖22号\"") {
+		t.Fatalf("indented code block was corrupted by PatchLinkify:\n%s", patched)
+	}
+	if !strings.Contains(patched, `alt="新台糖22号"`) || !strings.Contains(patched, `<a href="/x">新台糖22号</a>`) {
+		t.Fatalf("HTML attribute/anchor was corrupted by PatchLinkify:\n%s", patched)
+	}
+	if !strings.Contains(patched, "正文中首次出现的[[entity/roc22|新台糖22号]]应被安全注入链接。") {
+		t.Fatalf("expected prose occurrence to be linkified:\n%s", patched)
+	}
+}

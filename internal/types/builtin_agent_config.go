@@ -73,7 +73,7 @@ func CropCanonBuiltinAgentEntries() map[string]*BuiltinAgentEntry {
 				},
 			},
 			Config: CustomAgentConfig{
-				AgentMode:            AgentModeSmartReasoning,
+				AgentMode:            AgentModeQuickAnswer,
 				AgentType:            "rag-qa",
 				SystemPrompt:         "你是 CropCanon 农学科研问答专家。所有农艺性状、品种参数、病虫害机理与试验结论均须基于知识库检索到的文献证据作答，并保留准确出处引用；证据不足时明确声明缺口，禁止编造数据或跨作物混用结论。",
 				Temperature:          0.2,

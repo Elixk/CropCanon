@@ -239,6 +239,7 @@ type PipelineState struct {
 	// CropCanon M3 retrieval & verification runtime state
 	DomainRouteDecision   any                                      `json:"-"`
 	EvidenceRegistry      any                                      `json:"-"`
+	AnswerVerifier        any                                      `json:"-"`
 	VerificationResult    any                                      `json:"-"`
 	VerificationAbstained bool                                     `json:"-"`
 	VerificationEmitted   bool                                     `json:"-"`
@@ -502,3 +503,49 @@ var Pipeline = map[string][]EventType{
 
 // Pipline is a deprecated alias for Pipeline (kept for backward compatibility).
 var Pipline = Pipeline
+
+type qaRuntimeOptionsContextKey struct{}
+
+// QARuntimeOptions carries per-request CropCanon M3 retrieval & verification
+// overrides from HTTP QA handlers into KnowledgeQA and AgentQA tool calls.
+type QARuntimeOptions struct {
+	AuditMode          bool
+	CropScope          []string
+	EnableMultiHop     *bool
+	EnableVerification *bool
+}
+
+// WithQARuntimeOptions attaches per-request CropCanon M3 runtime options to ctx.
+func WithQARuntimeOptions(ctx context.Context, opts QARuntimeOptions) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	cloned := QARuntimeOptions{
+		AuditMode: opts.AuditMode,
+		CropScope: append([]string(nil), opts.CropScope...),
+	}
+	if opts.EnableMultiHop != nil {
+		v := *opts.EnableMultiHop
+		cloned.EnableMultiHop = &v
+	}
+	if opts.EnableVerification != nil {
+		v := *opts.EnableVerification
+		cloned.EnableVerification = &v
+	}
+	return context.WithValue(ctx, qaRuntimeOptionsContextKey{}, cloned)
+}
+
+// QARuntimeOptionsFromContext extracts CropCanon M3 runtime options when set on ctx.
+func QARuntimeOptionsFromContext(ctx context.Context) (QARuntimeOptions, bool) {
+	if ctx == nil {
+		return QARuntimeOptions{}, false
+	}
+	opts, ok := ctx.Value(qaRuntimeOptionsContextKey{}).(QARuntimeOptions)
+	return opts, ok
+}
+
+// AuditModeFromContext reports whether ParseRisk audit recall is enabled for this turn.
+func AuditModeFromContext(ctx context.Context) bool {
+	opts, ok := QARuntimeOptionsFromContext(ctx)
+	return ok && opts.AuditMode
+}

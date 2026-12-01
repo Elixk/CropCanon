@@ -95,6 +95,12 @@ type CreateKnowledgeQARequest struct {
 
 	// ReasoningEffort overrides thinking for this request; empty inherits the agent configuration.
 	ReasoningEffort string `json:"reasoning_effort,omitempty"`
+
+	// CropCanon M3 retrieval & verification options
+	AuditMode          bool     `json:"audit_mode,omitempty"`
+	CropScope          []string `json:"crop_scope,omitempty"`
+	EnableMultiHop     *bool    `json:"enable_multi_hop,omitempty"`
+	EnableVerification *bool    `json:"enable_verification,omitempty"`
 }
 
 // AttachmentUpload represents a file attachment upload from the client

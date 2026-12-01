@@ -370,13 +370,40 @@ type ImageAttrSchemaData struct {
 // @x-agent-hint "Runs the raw vector and keyword recall of one knowledge base, without rerank, and returns the chunks it finds in rank order, so you can see why something is or is not found. match_type 0 is a vector hit, 1 a keyword hit; score ranks the merged results and is not a similarity. Each threshold filters its own retriever before merging: leave them out to see every candidate, or set them to an agent's vector_threshold and keyword_threshold to see what passes. For answering a question, use search_knowledge instead."
 // @Router       /knowledge-bases/{id}/hybrid-search [post]
 // @Router       /knowledge-bases/{id}/hybrid-search [get]
+func canAuditParseRisk(c *gin.Context, kb *types.KnowledgeBase, permission types.OrgMemberRole) bool {
+	if permission != types.OrgRoleAdmin && permission != types.OrgRoleEditor {
+		return false
+	}
+	ctx := c.Request.Context()
+	if scope, ok := types.TenantAPIKeyScopeFromContext(ctx); ok {
+		return scope.FullAccess || scope.HasCapability(types.APIKeyCapabilityIngest)
+	}
+	caller := middleware.KBAccessRequest(c).Caller
+	if roleVal, hasRole := c.Get(types.TenantRoleContextKey.String()); hasRole && !caller.Role.IsValid() {
+		if r, ok := roleVal.(types.TenantRole); ok {
+			caller.Role = r
+		} else if s, ok := roleVal.(string); ok {
+			caller.Role = types.TenantRole(s)
+		}
+	}
+	caller = caller.Normalize()
+	if caller.Role.HasPermission(types.TenantRoleAdmin) {
+		return true
+	}
+	if kb != nil && kb.TenantID == caller.TenantID && kb.CreatorID != "" &&
+		kb.CreatorID == caller.UserID && caller.Role.HasPermission(types.TenantRoleContributor) {
+		return true
+	}
+	return false
+}
+
 func (h *KnowledgeBaseHandler) HybridSearch(c *gin.Context) {
 	ctx := c.Request.Context()
 
 	logger.Info(ctx, "Start hybrid search")
 
 	// Validate and check permission for knowledge base access
-	_, id, effectiveTenantID, _, err := h.validateAndGetKnowledgeBase(c)
+	kb, id, effectiveTenantID, permission, err := h.validateAndGetKnowledgeBase(c)
 	if err != nil {
 		c.Error(err)
 		return
@@ -392,6 +419,10 @@ func (h *KnowledgeBaseHandler) HybridSearch(c *gin.Context) {
 		}
 		logger.Error(ctx, "Failed to parse request parameters", err)
 		c.Error(apperrors.NewBadRequestError("Invalid request parameters").WithDetails(err.Error()))
+		return
+	}
+	if req.AuditMode && !canAuditParseRisk(c, kb, permission) {
+		_ = c.Error(apperrors.NewForbiddenError("audit_mode requires knowledge base admin or editor privilege"))
 		return
 	}
 	precomputedVectorOnly := len(req.QueryEmbedding) > 0 && req.DisableKeywordsMatch && !req.DisableVectorMatch

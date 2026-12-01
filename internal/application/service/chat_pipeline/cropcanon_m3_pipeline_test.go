@@ -142,9 +142,10 @@ func (s *m3StubModelService) GetChatModel(context.Context, string) (chat.Chat, e
 }
 
 type m3CountingChatModel struct {
-	chatCalls   int
-	streamCalls int
-	reply       string
+	chatCalls        int
+	streamCalls      int
+	reply            string
+	omitDoneSentinel bool
 }
 
 func (m *m3CountingChatModel) Chat(context.Context, []chat.Message, *chat.ChatOptions) (*types.ChatResponse, error) {
@@ -156,7 +157,9 @@ func (m *m3CountingChatModel) ChatStream(context.Context, []chat.Message, *chat.
 	m.streamCalls++
 	ch := make(chan types.StreamResponse, 2)
 	ch <- types.StreamResponse{ResponseType: types.ResponseTypeAnswer, Content: m.reply, Done: false}
-	ch <- types.StreamResponse{ResponseType: types.ResponseTypeAnswer, Content: "", Done: true, FinishReason: "stop"}
+	if !m.omitDoneSentinel {
+		ch <- types.StreamResponse{ResponseType: types.ResponseTypeAnswer, Content: "", Done: true, FinishReason: "stop"}
+	}
 	close(ch)
 	return ch, nil
 }
@@ -644,5 +647,109 @@ func TestEvidenceGateAndAnswerVerifyEndToEndPipelineAndSSE(t *testing.T) {
 		require.NotNil(t, cmAgri.ChatResponse)
 		require.True(t, strings.Contains(cmAgri.ChatResponse.Content, "7200 万吨"))
 		require.Nil(t, cmAgri.VerificationResult, "AgriStats deterministic short-circuit must not be overwritten by unstructured AnswerVerify")
+	})
+
+	t.Run("Streaming modelcontext <ref id=chunk://1/> expands to <kb/>, runs LettuceDetect BEFORE Done:true, handles EOF close, and populates AgriStats ChatResponse", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"spans":[]}`))
+		}))
+		defer srv.Close()
+
+		// Isolated second EventManager with no LettuceClient must NOT clobber the first EventManager's verifier!
+		emOther := NewEventManager()
+		NewPluginAnswerVerify(emOther)
+
+		em := NewEventManager()
+		chunkUUID := "9f8e7d6c-5b4a-4321-8edc-ba9876543210"
+		kbUUID := "aaaaaaaa-1999-4444-8888-209900112233"
+		chatModel := &m3CountingChatModel{
+			reply:            `2024 年广西甘蔗区试中，桂糖42号平均蔗糖分为 14.9% <ref id="chunk://1"/>。`,
+			omitDoneSentinel: true,
+		}
+		modelSvc := &m3StubModelService{chatModel: chatModel}
+
+		NewPluginEvidenceGate(em)
+		NewPluginChatCompletionStream(em, modelSvc)
+		NewPluginAnswerVerify(em).WithLettuceClient(verifier.NewLettuceDetectClient(verifier.LettuceDetectConfig{
+			Endpoint: srv.URL,
+		}))
+		// Registering another verifier afterwards must not overwrite em's verifier.
+		NewPluginAnswerVerify(emOther)
+
+		bus := &syncEventBus{}
+		cm := &types.ChatManage{
+			PipelineRequest: types.PipelineRequest{
+				SessionID: "sess-stream-ref-eof",
+				Query:     "2024 年广西甘蔗区试桂糖42号平均蔗糖分是多少？",
+			},
+			PipelineState: types.PipelineState{
+				MergeResult: []*types.SearchResult{
+					{
+						ID:              chunkUUID,
+						KnowledgeID:     "doc-gt42",
+						KnowledgeBaseID: kbUUID,
+						KnowledgeTitle:  "Smith et al. (2024) Sugarcane Trial Bulletin.pdf",
+						Content:         "2024 年广西甘蔗区试中，桂糖42号平均蔗糖分为 14.9%，公顷单产达 108.4 t/ha。",
+					},
+				},
+			},
+			PipelineContext: types.PipelineContext{
+				EventBus: bus,
+			},
+		}
+
+		for _, stage := range []types.EventType{types.EVIDENCE_GATE, types.CHAT_COMPLETION_STREAM, types.ANSWER_VERIFY} {
+			require.Nil(t, em.Trigger(ctx, stage, cm))
+		}
+
+		require.NotNil(t, cm.ChatResponse)
+		require.Contains(t, cm.ChatResponse.Content, `<kb `)
+		require.Contains(t, cm.ChatResponse.Content, chunkUUID)
+
+		vr, ok := cm.VerificationResult.(*verifier.VerificationResult)
+		require.True(t, ok)
+		require.Equal(t, verifier.StatusSupported, vr.Status, "unexpected conflicts: %+v", vr.Conflicts)
+		require.True(t, vr.LettuceDetectUsed, "LettuceDetect must run on stream verifier bound via EventManager")
+		require.Equal(t, []string{"S1"}, vr.VerifiedCitations)
+
+		// Verify EventVerification arrived strictly BEFORE EventAgentFinalAnswer{Done: true} on EOF close
+		bus.mu.Lock()
+		verifyIdx, doneIdx := -1, -1
+		for i, evt := range bus.events {
+			if evt.Type == types.EventType(event.EventVerification) && verifyIdx == -1 {
+				verifyIdx = i
+			}
+			if evt.Type == types.EventType(event.EventAgentFinalAnswer) {
+				if d, ok := evt.Data.(event.AgentFinalAnswerData); ok && d.Done {
+					doneIdx = i
+				}
+			}
+		}
+		bus.mu.Unlock()
+		require.GreaterOrEqual(t, verifyIdx, 0, "EventVerification must be emitted")
+		require.GreaterOrEqual(t, doneIdx, 0, "EventAgentFinalAnswer{Done: true} must be emitted on EOF close")
+		require.Less(t, verifyIdx, doneIdx, "EventVerification (including LettuceDetect) must precede Done:true")
+
+		// Verify streaming AgriStatsResult short-circuit populates ChatResponse
+		busAgri := &syncEventBus{}
+		cmStreamAgri := &types.ChatManage{
+			PipelineRequest: types.PipelineRequest{
+				SessionID: "sess-stream-agri",
+				Query:     "2023 年广西甘蔗产量",
+			},
+			PipelineState: types.PipelineState{
+				AgriStatsResult: &agristats.AgriStatsResult{
+					Matched:         true,
+					SummaryMarkdown: "2023 年广西甘蔗产量为 7200 万吨。",
+				},
+			},
+			PipelineContext: types.PipelineContext{
+				EventBus: busAgri,
+			},
+		}
+		require.Nil(t, em.Trigger(ctx, types.CHAT_COMPLETION_STREAM, cmStreamAgri))
+		require.NotNil(t, cmStreamAgri.ChatResponse)
+		require.Equal(t, "2023 年广西甘蔗产量为 7200 万吨。", cmStreamAgri.ChatResponse.Content)
 	})
 }

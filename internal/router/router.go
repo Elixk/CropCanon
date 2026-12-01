@@ -161,12 +161,14 @@ func NewRouter(params RouterParams) *gin.Engine {
 		))
 	}
 
+	isCropCanon := isCropCanonRouterEdition(params)
+
 	// Embed page framing policy: emit a per-channel `frame-ancestors` CSP so the
 	// embed SPA page (/embed/:channelId) can only be iframed by the channel's
 	// allowed origins. This is the page-level counterpart to the API Origin
 	// allowlist enforced in EmbedAuth. Registered before the static handler so
 	// it runs for the embed HTML response.
-	if params.EmbedChannelService != nil {
+	if !isCropCanon && params.EmbedChannelService != nil {
 		r.Use(embedFrameAncestorsMiddleware(params.EmbedChannelService))
 	}
 
@@ -175,20 +177,22 @@ func NewRouter(params RouterParams) *gin.Engine {
 		serveFrontendStatic(r)
 	}
 
-	// IM 回调路由（在认证中间件之前注册，使用各平台自身的签名验证）
-	RegisterIMRoutes(r, params.IMHandler)
+	if !isCropCanon {
+		// IM 回调路由（在认证中间件之前注册，使用各平台自身的签名验证）
+		RegisterIMRoutes(r, params.IMHandler)
 
-	// Web embed 公开路由（使用 publish token 鉴权，不走全局 Auth）
-	RegisterEmbedPublicRoutes(
-		r,
-		params.EmbedChannelHandler,
-		params.EmbedChannelService,
-		params.TenantService,
-		params.RedisClient,
-		params.FileService,
-		params.StorageBackendResolver,
-		params.ResourceCatalog,
-	)
+		// Web embed 公开路由（使用 publish token 鉴权，不走全局 Auth）
+		RegisterEmbedPublicRoutes(
+			r,
+			params.EmbedChannelHandler,
+			params.EmbedChannelService,
+			params.TenantService,
+			params.RedisClient,
+			params.FileService,
+			params.StorageBackendResolver,
+			params.ResourceCatalog,
+		)
+	}
 
 	// Workspace MCP server surface (/mcp/:endpoint_id): bearer-token auth per
 	// endpoint, so it must precede the global Auth middleware.
@@ -202,11 +206,15 @@ func NewRouter(params RouterParams) *gin.Engine {
 	// query ticket — see RegisterSandboxTerminalRoutes; browsers cannot set
 	// auth headers on the WS handshake, so this must precede the global Auth
 	// middleware). The ticket is minted by an authenticated POST.
-	RegisterSandboxTerminalRoutes(r, params.SessionHandler)
-	RegisterSandboxDesktopRoutes(r, params.SessionHandler)
-	r.GET("/api/v1/local-browser/extension", params.SessionHandler.BrowserSkillExtension)
-	r.POST("/api/v1/local-browser/extension/authorize", params.SessionHandler.BrowserSkillAuthorize)
-	r.POST("/api/v1/local-browser/internal", params.SessionHandler.BrowserSkillInternal)
+	if !isCropCanon {
+		RegisterSandboxTerminalRoutes(r, params.SessionHandler)
+		RegisterSandboxDesktopRoutes(r, params.SessionHandler)
+	}
+	if params.SessionHandler != nil {
+		r.GET("/api/v1/local-browser/extension", params.SessionHandler.BrowserSkillExtension)
+		r.POST("/api/v1/local-browser/extension/authorize", params.SessionHandler.BrowserSkillAuthorize)
+		r.POST("/api/v1/local-browser/internal", params.SessionHandler.BrowserSkillInternal)
+	}
 
 	// 认证中间件
 	r.Use(middleware.Auth(params.TenantService, params.UserService, params.TenantMemberService, params.TenantAPIKeyService, params.Config))
@@ -305,14 +313,20 @@ func NewRouter(params RouterParams) *gin.Engine {
 		RegisterChatRoutes(v1, params.SessionHandler, rbacGuards)
 		RegisterMessageRoutes(v1, params.MessageHandler, rbacGuards)
 		RegisterModelRoutes(v1, params.ModelHandler, params.ModelCredentialsHandler, rbacGuards)
-		RegisterSandboxConfigRoutes(v1, params.SandboxConfigHandler, params.SandboxSkillHandler, rbacGuards)
+		if !isCropCanon {
+			RegisterSandboxConfigRoutes(v1, params.SandboxConfigHandler, params.SandboxSkillHandler, rbacGuards)
+		}
 		RegisterMyEnvVarRoutes(v1, params.MeEnvVarHandler)
-		v1.GET("/me/browser", params.SessionHandler.BrowserSkillAccount)
-		v1.GET("/me/browser/extension", params.SessionHandler.BrowserSkillDownload)
-		v1.POST("/me/browser", params.SessionHandler.BrowserSkillAccount)
+		if params.SessionHandler != nil {
+			v1.GET("/me/browser", params.SessionHandler.BrowserSkillAccount)
+			v1.GET("/me/browser/extension", params.SessionHandler.BrowserSkillDownload)
+			v1.POST("/me/browser", params.SessionHandler.BrowserSkillAccount)
+		}
 		RegisterEvaluationRoutes(v1, params.EvaluationHandler, rbacGuards)
 		RegisterInitializationRoutes(v1, params.InitializationHandler, rbacGuards)
-		params.SystemHandler.BindDeploymentCapabilities(deploymentCapabilitiesFromRouter(params))
+		if params.SystemHandler != nil {
+			params.SystemHandler.BindDeploymentCapabilities(deploymentCapabilitiesFromRouter(params))
+		}
 		RegisterSystemRoutes(v1, params.SystemHandler, rbacGuards)
 		RegisterSystemAdminRoutes(v1, params.SystemHandler, params.AuditLogHandler, rbacGuards)
 		RegisterMCPServiceRoutes(v1, params.MCPServiceHandler, params.MCPCredentialsHandler, params.MCPOAuthHandler, rbacGuards)
@@ -323,9 +337,11 @@ func NewRouter(params RouterParams) *gin.Engine {
 		RegisterCustomAgentRoutes(v1, params.CustomAgentHandler, rbacGuards)
 		RegisterUserFavoriteRoutes(v1, params.UserFavoriteHandler, rbacGuards)
 		RegisterSkillRoutes(v1, params.SkillHandler, rbacGuards)
-		RegisterOrganizationRoutes(v1, params.OrganizationHandler, rbacGuards)
-		RegisterIMChannelRoutes(v1, params.IMHandler, rbacGuards)
-		RegisterEmbedChannelRoutes(v1, params.EmbedChannelHandler, rbacGuards)
+		if !isCropCanon {
+			RegisterOrganizationRoutes(v1, params.OrganizationHandler, rbacGuards)
+			RegisterIMChannelRoutes(v1, params.IMHandler, rbacGuards)
+			RegisterEmbedChannelRoutes(v1, params.EmbedChannelHandler, rbacGuards)
+		}
 		RegisterMCPEndpointRoutes(v1, params.MCPEndpointHandler, rbacGuards)
 		RegisterDataSourceRoutes(v1, params.DataSourceHandler, params.DataSourceCredentialsHandler, rbacGuards)
 		RegisterWeKnoraCloudRoutes(v1, params.WeKnoraCloudHandler, rbacGuards)
@@ -342,11 +358,56 @@ func NewRouter(params RouterParams) *gin.Engine {
 	}
 
 	if params.OperationDispatcher != nil {
-		assertOperationRoutesExist(r, operations.Builtin())
+		assertRouterOperationRoutesExist(r, operations.Builtin(), isCropCanon)
 		params.OperationDispatcher.Bind(r)
 	}
 
 	return r
+}
+
+func isCropCanonRouterEdition(params RouterParams) bool {
+	var configEdition string
+	if params.Config != nil {
+		configEdition = params.Config.Edition
+	}
+	return strings.EqualFold(handler.ResolveEdition(configEdition), handler.EditionCropCanon)
+}
+
+func isCropCanonDisabledOperationRoute(route string) bool {
+	for _, prefix := range []string{
+		"/api/v1/organizations",
+		"/api/v1/im-channels",
+		"/api/v1/embed-channels",
+		"/api/v1/sandbox-configs",
+	} {
+		if route == prefix || strings.HasPrefix(route, prefix+"/") {
+			return true
+		}
+	}
+	return false
+}
+
+func assertRouterOperationRoutesExist(r *gin.Engine, catalog *operations.Catalog, isCropCanon bool) {
+	if !isCropCanon {
+		assertOperationRoutesExist(r, catalog)
+		return
+	}
+	served := make(map[string]bool)
+	for _, route := range r.Routes() {
+		served[route.Method+" "+route.Path] = true
+	}
+	var missing []string
+	for _, op := range catalog.All() {
+		if isCropCanonDisabledOperationRoute(op.Route) {
+			continue
+		}
+		if key := op.Method + " " + op.Route; !served[key] {
+			missing = append(missing, op.ID+" ("+key+")")
+		}
+	}
+	if len(missing) > 0 {
+		panic("agent operations point at unregistered routes: " + strings.Join(missing, ", "))
+	}
 }
 
 // trustedProxies returns the proxy CIDRs/IPs whose X-Forwarded-For headers

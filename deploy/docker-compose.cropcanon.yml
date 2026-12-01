@@ -34,6 +34,7 @@ services:
       - ../config/cropcanon.yaml:/app/config/cropcanon.yaml:ro
       - ../config/builtin_agents.yaml:/app/config/builtin_agents.yaml:ro
       - cropcanon-data-files:/data/files
+      - cropcanon-docreader-tmp:/tmp/docreader:ro
     environment:
       - GIN_MODE=${GIN_MODE:-release}
       - LOG_LEVEL=${LOG_LEVEL:-info}
@@ -44,6 +45,10 @@ services:
       - WEKNORA_CONFIG_FILE=/app/config/cropcanon.yaml
       - WEKNORA_SANDBOX_DOCKER_ENABLED=false
       - AUTO_MIGRATE=${AUTO_MIGRATE:-true}
+      - SYSTEM_AES_KEY=${SYSTEM_AES_KEY:-${CROPCANON_SYSTEM_AES_KEY:-}}
+      - JWT_SECRET=${JWT_SECRET:-${CROPCANON_JWT_SECRET:-}}
+      - SSRF_WHITELIST=${SSRF_WHITELIST:-}
+      - SSRF_WHITELIST_EXTRA=${SSRF_WHITELIST_EXTRA:-minio,grobid,mineru,local-crop-inference}
       - DB_DRIVER=postgres
       - DB_HOST=postgres
       - DB_PORT=5432
@@ -73,7 +78,11 @@ services:
       - CROPCANON_LOCAL_EMBEDDING_BASE_URL=${CROPCANON_LOCAL_EMBEDDING_BASE_URL:-http://local-crop-inference:8000/v1}
       - CROPCANON_LOCAL_RERANK_BASE_URL=${CROPCANON_LOCAL_RERANK_BASE_URL:-http://local-crop-inference:8001/v1}
       - CROPCANON_LOCAL_INFERENCE_API_KEY=${CROPCANON_LOCAL_INFERENCE_API_KEY:-}
+      - CROPCANON_GROBID_ENDPOINT=${CROPCANON_GROBID_ENDPOINT:-${CROPCANON_GROBID_URL:-http://grobid:8070}}
+      - GROBID_ENDPOINT=${GROBID_ENDPOINT:-${CROPCANON_GROBID_ENDPOINT:-${CROPCANON_GROBID_URL:-http://grobid:8070}}}
       - CROPCANON_GROBID_URL=${CROPCANON_GROBID_URL:-http://grobid:8070}
+      - CROPCANON_MINERU_ENDPOINT=${CROPCANON_MINERU_ENDPOINT:-${CROPCANON_MINERU_URL:-http://mineru:8000}}
+      - MINERU_ENDPOINT=${MINERU_ENDPOINT:-${CROPCANON_MINERU_ENDPOINT:-${CROPCANON_MINERU_URL:-http://mineru:8000}}}
       - CROPCANON_MINERU_URL=${CROPCANON_MINERU_URL:-http://mineru:8000}
     depends_on:
       postgres:
@@ -83,7 +92,7 @@ services:
       minio:
         condition: service_healthy
       docreader:
-        condition: service_started
+        condition: service_healthy
     healthcheck:
       test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8080/health"]
       interval: 15s
@@ -107,8 +116,22 @@ services:
     environment:
       - TZ=${TZ:-Asia/Shanghai}
       - DOCREADER_PORT=50051
+      - DOCREADER_GRPC_PORT=50051
+      - DOCREADER_IMAGE_OUTPUT_DIR=/tmp/docreader
+      - SSRF_WHITELIST=${SSRF_WHITELIST:-}
+      - SSRF_WHITELIST_EXTRA=${SSRF_WHITELIST_EXTRA:-minio,grobid,mineru,local-crop-inference}
+      - CROPCANON_GROBID_ENDPOINT=${CROPCANON_GROBID_ENDPOINT:-${CROPCANON_GROBID_URL:-http://grobid:8070}}
+      - GROBID_ENDPOINT=${GROBID_ENDPOINT:-${CROPCANON_GROBID_ENDPOINT:-${CROPCANON_GROBID_URL:-http://grobid:8070}}}
       - CROPCANON_GROBID_URL=${CROPCANON_GROBID_URL:-http://grobid:8070}
+      - CROPCANON_MINERU_ENDPOINT=${CROPCANON_MINERU_ENDPOINT:-${CROPCANON_MINERU_URL:-http://mineru:8000}}
+      - MINERU_ENDPOINT=${MINERU_ENDPOINT:-${CROPCANON_MINERU_ENDPOINT:-${CROPCANON_MINERU_URL:-http://mineru:8000}}}
       - CROPCANON_MINERU_URL=${CROPCANON_MINERU_URL:-http://mineru:8000}
+    healthcheck:
+      test: ["CMD", "grpc_health_probe", "-addr=localhost:50051"]
+      interval: 15s
+      timeout: 5s
+      retries: 10
+      start_period: 45s
     networks:
       - cropcanon-network
     restart: unless-stopped
@@ -184,6 +207,10 @@ services:
       - "${CROPCANON_NEO4J_BOLT_PORT:-17687}:7687"
     environment:
       - NEO4J_AUTH=${CROPCANON_NEO4J_USER:-neo4j}/${CROPCANON_NEO4J_PASSWORD:-change_me_neo4j_password}
+      - NEO4J_apoc_export_file_enabled=true
+      - NEO4J_apoc_import_file_enabled=true
+      - NEO4J_apoc_import_file_use__neo4j__config=true
+      - NEO4JLABS_PLUGINS=["apoc"]
     volumes:
       - cropcanon-neo4j-data:/data
     networks:

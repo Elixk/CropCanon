@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"io"
 	"net/http"
+	"slices"
 	"strings"
 
 	"github.com/Tencent/WeKnora/internal/cropcanon/graphinsights"
@@ -127,10 +128,12 @@ type AgronomicGraphInsightsRequest struct {
 // AgronomicGraphInsightsResponse bundles the validated ontology snapshot,
 // Louvain community density & research gaps, and HippoRAG-2 PPR results.
 type AgronomicGraphInsightsResponse struct {
-	KnowledgeBaseID string                              `json:"knowledge_base_id,omitempty"`
-	Snapshot        graphinsights.GraphSnapshot         `json:"snapshot"`
-	Louvain         graphinsights.LouvainInsightsReport `json:"louvain"`
-	PPR             *graphinsights.PPRQueryResult       `json:"ppr,omitempty"`
+	KnowledgeBaseID   string                              `json:"knowledge_base_id,omitempty"`
+	Truncated         bool                                `json:"truncated"`
+	TruncationReasons []string                            `json:"truncation_reasons,omitempty"`
+	Snapshot          graphinsights.GraphSnapshot         `json:"snapshot"`
+	Louvain           graphinsights.LouvainInsightsReport `json:"louvain"`
+	PPR               *graphinsights.PPRQueryResult       `json:"ppr,omitempty"`
 }
 
 // AnalyzeAgronomicInsights executes read-only agronomic ontology validation,
@@ -166,6 +169,7 @@ func (h *GraphSearchHandler) AnalyzeAgronomicInsights(c *gin.Context) {
 		kbID = bodyKBID
 	}
 
+	var truncationReasons []string
 	if kbID != "" {
 		if h.kbHandler == nil {
 			_ = c.Error(apperrors.NewUnauthorizedError("Unauthorized"))
@@ -181,10 +185,12 @@ func (h *GraphSearchHandler) AnalyzeAgronomicInsights(c *gin.Context) {
 		kb := grant.KnowledgeBase
 		ctx := grant.WithGrant(c.Request.Context())
 		if len(req.Nodes) == 0 && len(req.Edges) == 0 {
-			if err := h.populateRequestFromKBGraph(ctx, kb, &req); err != nil {
+			reasons, err := h.populateRequestFromKBGraph(ctx, kb, &req)
+			if err != nil {
 				_ = c.Error(err)
 				return
 			}
+			truncationReasons = reasons
 		}
 	} else if h.kbHandler != nil {
 		if middleware.KBAccessRequest(c).Caller.TenantID == 0 {
@@ -201,9 +207,11 @@ func (h *GraphSearchHandler) AnalyzeAgronomicInsights(c *gin.Context) {
 	louvain := graphinsights.AnalyzeLouvainInsights(snap, req.Resolution)
 
 	resp := AgronomicGraphInsightsResponse{
-		KnowledgeBaseID: kbID,
-		Snapshot:        snap,
-		Louvain:         louvain,
+		KnowledgeBaseID:   kbID,
+		Truncated:         len(truncationReasons) > 0,
+		TruncationReasons: truncationReasons,
+		Snapshot:          snap,
+		Louvain:           louvain,
 	}
 
 	if len(req.Passages) > 0 || req.Query != "" {
@@ -226,38 +234,161 @@ func (h *GraphSearchHandler) populateRequestFromKBGraph(
 	ctx context.Context,
 	kb *types.KnowledgeBase,
 	req *AgronomicGraphInsightsRequest,
-) error {
+) ([]string, error) {
 	if !kb.IsGraphEnabled() {
-		return apperrors.NewConflictError("Knowledge graph is not enabled for this knowledge base")
+		return nil, apperrors.NewConflictError("Knowledge graph is not enabled for this knowledge base")
 	}
 	ctx, cancel := context.WithTimeout(ctx, types.GraphSearchTimeout)
 	defer cancel()
+
+	var reasons []string
+	mark := func(reason string) {
+		if reason != "" && !slices.Contains(reasons, reason) {
+			reasons = append(reasons, reason)
+		}
+	}
 
 	cat := taxonomy.DefaultCatalog()
 	if h.graphRepo != nil {
 		candidates, err := h.graphRepo.SearchGraph(ctx, types.NameSpace{KnowledgeBase: kb.ID}, strings.TrimSpace(req.Query))
 		if err != nil {
 			logger.ErrorWithFields(ctx, err, nil)
-			return apperrors.NewServiceUnavailableError("Knowledge graph query is temporarily unavailable")
+			return nil, apperrors.NewServiceUnavailableError("Knowledge graph query is temporarily unavailable")
 		}
 		if candidates == nil || candidates.Graph == nil {
-			return apperrors.NewServiceUnavailableError("Knowledge graph backend is not configured")
+			return nil, apperrors.NewServiceUnavailableError("Knowledge graph backend is not configured")
 		}
-		nodes, edges, chunkIDs := convertGraphDataToOntology(candidates.Graph, cat)
-		req.Nodes = nodes
-		req.Edges = edges
-		if len(req.Passages) == 0 && h.evidenceRepo != nil && len(chunkIDs) > 0 {
-			if chunks, err := h.evidenceRepo.GetGraphSourceChunks(ctx, kb.TenantID, kb.ID, chunkIDs); err == nil {
-				req.Passages = buildPassagesFromSourceChunks(chunks, nodes, edges)
+		for _, r := range candidates.TruncationReasons {
+			mark(r)
+		}
+
+		graphToConvert := candidates.Graph
+		var verifiedChunks []types.GraphSearchSourceChunk
+
+		if h.evidenceRepo != nil {
+			var wantedIDs []string
+			wantedSet := make(map[string]bool)
+			eligibleNodeChunks := make(map[int][]string)
+			for idx, n := range candidates.Graph.Node {
+				if n == nil || strings.TrimSpace(n.Name) == "" || n.KnowledgeID == "" || len(n.Chunks) == 0 {
+					continue
+				}
+				var dedup []string
+				var add []string
+				valid := true
+				for _, cid := range n.Chunks {
+					if cid == "" || len(cid) > 128 {
+						valid = false
+						mark("entity_fields")
+						break
+					}
+					if !slices.Contains(dedup, cid) {
+						dedup = append(dedup, cid)
+						if !wantedSet[cid] {
+							add = append(add, cid)
+						}
+					}
+				}
+				if !valid {
+					continue
+				}
+				if len(wantedIDs)+len(add) > types.GraphSearchMaxEvidence {
+					mark("candidate_source_chunks")
+					continue
+				}
+				for _, cid := range add {
+					wantedSet[cid] = true
+					wantedIDs = append(wantedIDs, cid)
+				}
+				eligibleNodeChunks[idx] = dedup
+			}
+
+			liveByID := make(map[string]types.GraphSearchSourceChunk)
+			if len(wantedIDs) > 0 {
+				rows, err := h.evidenceRepo.GetGraphSourceChunks(ctx, kb.TenantID, kb.ID, wantedIDs)
+				if err != nil {
+					logger.ErrorWithFields(ctx, err, nil)
+					return nil, apperrors.NewInternalServerError("Failed to validate graph source chunks")
+				}
+				for _, row := range rows {
+					if wantedSet[row.ID] && row.TenantID == kb.TenantID && row.KnowledgeBaseID == kb.ID {
+						liveByID[row.ID] = row
+					}
+				}
+			}
+
+			liveNodeIDs := make(map[string]bool)
+			liveNodeNames := make(map[string]bool)
+			usedChunkIDs := make(map[string]bool)
+			var liveNodes []*types.GraphNode
+			for idx, n := range candidates.Graph.Node {
+				chunkIDs, ok := eligibleNodeChunks[idx]
+				if !ok {
+					continue
+				}
+				allLive := true
+				for _, cid := range chunkIDs {
+					if row, ok := liveByID[cid]; !ok || row.KnowledgeID != n.KnowledgeID {
+						allLive = false
+						break
+					}
+				}
+				if !allLive {
+					continue
+				}
+				liveNodes = append(liveNodes, n)
+				if n.ID != "" {
+					liveNodeIDs[n.ID] = true
+				}
+				liveNodeNames[strings.TrimSpace(n.Name)] = true
+				for _, cid := range chunkIDs {
+					if !usedChunkIDs[cid] {
+						usedChunkIDs[cid] = true
+						row := liveByID[cid]
+						verifiedChunks = append(verifiedChunks, row)
+						if row.ContentTruncated || row.TitleTruncated {
+							mark("source_fields")
+						}
+					}
+				}
+			}
+
+			var liveRels []*types.GraphRelation
+			for _, r := range candidates.Graph.Relation {
+				if r == nil {
+					continue
+				}
+				srcOK := (r.SourceID != "" && liveNodeIDs[r.SourceID]) || (strings.TrimSpace(r.Node1) != "" && liveNodeNames[strings.TrimSpace(r.Node1)])
+				tgtOK := (r.TargetID != "" && liveNodeIDs[r.TargetID]) || (strings.TrimSpace(r.Node2) != "" && liveNodeNames[strings.TrimSpace(r.Node2)])
+				if srcOK && tgtOK {
+					liveRels = append(liveRels, r)
+				}
+			}
+			graphToConvert = &types.GraphData{
+				Node:     liveNodes,
+				Relation: liveRels,
 			}
 		}
-		return nil
+
+		nodes, edges, _ := convertGraphDataToOntology(graphToConvert, cat)
+		req.Nodes = nodes
+		req.Edges = edges
+		if len(req.Passages) == 0 && len(verifiedChunks) > 0 {
+			req.Passages = buildPassagesFromSourceChunks(verifiedChunks, nodes, edges)
+		}
+		return reasons, nil
 	}
 
 	if h.service != nil && strings.TrimSpace(req.Query) != "" {
 		res, err := h.service.Search(ctx, kb, types.GraphSearchRequest{Query: req.Query})
 		if err != nil {
-			return err
+			return nil, err
+		}
+		for _, r := range res.Meta.TruncationReasons {
+			mark(r)
+		}
+		if res.Meta.Truncated && len(reasons) == 0 {
+			mark("graph_search_truncated")
 		}
 		idToTitle := make(map[string]string, len(res.Entities))
 		nodes := make([]graphinsights.OntologyNode, 0, len(res.Entities))
@@ -296,10 +427,10 @@ func (h *GraphSearchHandler) populateRequestFromKBGraph(
 		if len(req.Passages) == 0 && len(res.SourceChunks) > 0 {
 			req.Passages = buildPassagesFromSourceChunks(res.SourceChunks, nodes, edges)
 		}
-		return nil
+		return reasons, nil
 	}
 
-	return apperrors.NewServiceUnavailableError("Knowledge graph backend is not configured")
+	return nil, apperrors.NewServiceUnavailableError("Knowledge graph backend is not configured")
 }
 
 func convertGraphDataToOntology(
@@ -378,16 +509,24 @@ func extractNodeTypeAndDescription(
 	var descParts []string
 	for _, attr := range attrs {
 		trimmed := strings.TrimSpace(attr)
+		if trimmed == "" {
+			continue
+		}
 		if strings.HasPrefix(strings.ToLower(trimmed), "type:") {
 			explicitType = strings.TrimSpace(trimmed[len("type:"):])
-		} else if trimmed != "" {
+		} else if explicitType == "" {
+			if nt, ok := graphinsights.NormalizeNodeType(trimmed); ok {
+				explicitType = string(nt)
+			} else if graphinsights.IsKnownNonAgronomicTag(trimmed) {
+				explicitType = trimmed
+			} else {
+				descParts = append(descParts, trimmed)
+			}
+		} else {
 			descParts = append(descParts, trimmed)
 		}
 	}
 	desc := strings.Join(descParts, " ")
-	if nt, ok := graphinsights.NormalizeNodeType(explicitType); ok {
-		return nt, desc
-	}
 	if nt, _, ok := graphinsights.InferNodeTypeFromText(name, explicitType, desc, cat); ok {
 		return nt, desc
 	}

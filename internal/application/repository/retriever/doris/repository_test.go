@@ -128,6 +128,7 @@ func TestWhereBuilder(t *testing.T) {
 			KnowledgeIDs:        []string{"k1", "k2"},
 			TagIDs:              []string{"t1"},
 			ExcludeKnowledgeIDs: []string{"k9"},
+			ExcludeTagIDs:       []string{types.DefaultParseRiskTagID},
 			ExcludeChunkIDs:     []string{"c9"},
 		})
 		clause, _ := w.build()
@@ -136,6 +137,7 @@ func TestWhereBuilder(t *testing.T) {
 		assert.Contains(t, clause, "knowledge_id IN (?, ?)")
 		assert.Contains(t, clause, "tag_id IN (?)")
 		assert.Contains(t, clause, "knowledge_id NOT IN (?)")
+		assert.Contains(t, clause, "(tag_id IS NULL OR tag_id NOT IN (?))")
 		assert.Contains(t, clause, "chunk_id NOT IN (?)")
 	})
 }

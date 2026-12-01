@@ -28,6 +28,7 @@ type PluginDataAnalysis struct {
 	db                   *sql.DB
 	storageResolver      interfaces.StorageBackendResolver
 	agristatsEngine      *agristats.Engine
+	ownsAgriStatsEngine  bool
 }
 
 func NewPluginDataAnalysis(
@@ -45,6 +46,36 @@ func NewPluginDataAnalysis(
 	if err != nil {
 		logger.Warnf(context.Background(), "[DataAnalysis] Failed to load agristats catalog from env: %v", err)
 	}
+	p := NewPluginDataAnalysisWithEngine(
+		eventManager,
+		modelService,
+		knowledgeBaseService,
+		knowledgeService,
+		fileService,
+		chunkRepo,
+		tenantService,
+		db,
+		storageResolver,
+		engine,
+	)
+	p.ownsAgriStatsEngine = engine != nil
+	return p
+}
+
+// NewPluginDataAnalysisWithEngine constructs PluginDataAnalysis bound to a caller-managed
+// shared *agristats.Engine without opening a duplicate DuckDB catalog handle.
+func NewPluginDataAnalysisWithEngine(
+	eventManager *EventManager,
+	modelService interfaces.ModelService,
+	knowledgeBaseService interfaces.KnowledgeBaseService,
+	knowledgeService interfaces.KnowledgeService,
+	fileService interfaces.FileService,
+	chunkRepo interfaces.ChunkRepository,
+	tenantService interfaces.TenantService,
+	db *sql.DB,
+	storageResolver interfaces.StorageBackendResolver,
+	engine *agristats.Engine,
+) *PluginDataAnalysis {
 	p := &PluginDataAnalysis{
 		modelService:         modelService,
 		knowledgeBaseService: knowledgeBaseService,
@@ -55,16 +86,46 @@ func NewPluginDataAnalysis(
 		db:                   db,
 		storageResolver:      storageResolver,
 		agristatsEngine:      engine,
+		ownsAgriStatsEngine:  false,
 	}
-	eventManager.Register(p)
+	if eventManager != nil {
+		eventManager.Register(p)
+	}
 	return p
+}
+
+// SetAgriStatsEngine attaches or replaces the deterministic multi-table
+// agricultural statistics engine on PluginDataAnalysis, closing any owned engine.
+func (p *PluginDataAnalysis) SetAgriStatsEngine(engine *agristats.Engine) {
+	if p == nil {
+		return
+	}
+	if p.ownsAgriStatsEngine && p.agristatsEngine != nil && p.agristatsEngine != engine {
+		_ = p.agristatsEngine.Close()
+	}
+	p.agristatsEngine = engine
+	p.ownsAgriStatsEngine = false
 }
 
 // WithAgriStatsEngine attaches a deterministic multi-table agricultural
 // statistics engine to PluginDataAnalysis.
 func (p *PluginDataAnalysis) WithAgriStatsEngine(engine *agristats.Engine) *PluginDataAnalysis {
-	p.agristatsEngine = engine
+	p.SetAgriStatsEngine(engine)
 	return p
+}
+
+// Close releases any DuckDB agristats engine owned directly by PluginDataAnalysis.
+func (p *PluginDataAnalysis) Close() error {
+	if p == nil {
+		return nil
+	}
+	if p.ownsAgriStatsEngine && p.agristatsEngine != nil {
+		err := p.agristatsEngine.Close()
+		p.agristatsEngine = nil
+		p.ownsAgriStatsEngine = false
+		return err
+	}
+	return nil
 }
 
 func emitAgriStatsResult(
@@ -173,11 +234,11 @@ func (p *PluginDataAnalysis) OnEvent(
 		return next()
 	}
 
-	// Initialize DataAnalysisTool
+	// Initialize DataAnalysisTool (agristats was already checked above; disable duplicate load)
 	tool := tools.NewDataAnalysisTool(
 		p.knowledgeBaseService, p.knowledgeService, p.tenantService,
 		p.fileService, p.db, chatManage.SessionID, p.storageResolver,
-	)
+	).WithAgriStatsEngine(nil)
 	defer tool.Cleanup(ctx)
 
 	// Load data into DuckDB

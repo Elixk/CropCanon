@@ -663,6 +663,18 @@ func (h *AgentStreamHandler) handleVerification(_ context.Context, evt event.Eve
 			h.assistantMessage.KnowledgeReferences = types.References{}
 		}
 		h.mu.Unlock()
+		if err := h.streamManager.AppendEvent(h.ctx, h.sessionID, h.assistantMessageID, interfaces.StreamEvent{
+			ID:        evt.ID + "-refs-clear",
+			Type:      types.ResponseTypeReferences,
+			Content:   "",
+			Done:      false,
+			Timestamp: time.Now(),
+			Data: map[string]interface{}{
+				"references": types.References{},
+			},
+		}); err != nil {
+			logger.GetLogger(h.ctx).Error("Append cleared references event to stream failed", "error", err)
+		}
 	}
 	if err := h.streamManager.AppendEvent(h.ctx, h.sessionID, h.assistantMessageID, interfaces.StreamEvent{
 		ID:        evt.ID,

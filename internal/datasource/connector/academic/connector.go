@@ -20,6 +20,7 @@ import (
 	"github.com/Tencent/WeKnora/internal/datasource"
 	"github.com/Tencent/WeKnora/internal/logger"
 	"github.com/Tencent/WeKnora/internal/types"
+	"github.com/Tencent/WeKnora/internal/utils"
 )
 
 const (
@@ -58,12 +59,35 @@ type Connector struct {
 	sleepFn    func(ctx context.Context, d time.Duration) error
 }
 
-// NewConnector constructs a new compliant open academic connector.
+// NewConnector constructs a new compliant open academic connector backed by
+// WeKnora's SSRF-safe connector HTTP client.
 func NewConnector() *Connector {
 	return &Connector{
-		httpClient: &http.Client{Timeout: defaultHTTPTimeout},
+		httpClient: datasource.NewConnectorHTTPClient(defaultHTTPTimeout),
 		sleepFn:    defaultContextSleep,
 	}
+}
+
+// NewConnectorWithHTTPClient constructs an academic connector with a caller-supplied
+// HTTP client (for example an httptest server client in unit tests).
+func NewConnectorWithHTTPClient(client *http.Client) *Connector {
+	if client == nil {
+		client = datasource.NewConnectorHTTPClient(defaultHTTPTimeout)
+	}
+	return &Connector{
+		httpClient: client,
+		sleepFn:    defaultContextSleep,
+	}
+}
+
+// WithHTTPClient overrides the HTTP client on Connector and returns it for chaining.
+func (c *Connector) WithHTTPClient(client *http.Client) *Connector {
+	if client == nil {
+		c.httpClient = datasource.NewConnectorHTTPClient(defaultHTTPTimeout)
+	} else {
+		c.httpClient = client
+	}
+	return c
 }
 
 // Type returns the connector type identifier ("academic").
@@ -72,7 +96,7 @@ func (c *Connector) Type() string {
 }
 
 // Validate verifies that the connector configuration specifies only open-whitelist
-// platforms and a valid search query or feed list.
+// platforms, SSRF-safe endpoint/feed URLs, and a valid search query or feed list.
 func (c *Connector) Validate(_ context.Context, dsCfg *types.DataSourceConfig) error {
 	cfg, err := parseConfig(dsCfg)
 	if err != nil {
@@ -81,6 +105,20 @@ func (c *Connector) Validate(_ context.Context, dsCfg *types.DataSourceConfig) e
 	for _, p := range cfg.Platforms {
 		if !IsAllowedMetadataPlatform(p) {
 			return fmt.Errorf("%w: %q", ErrDisallowedSourcePlatform, p)
+		}
+	}
+	for platform, baseURL := range cfg.EndpointBaseURL {
+		key := strings.ToLower(strings.TrimSpace(platform))
+		if !IsAllowedMetadataPlatform(key) && key != PlatformUnpaywall {
+			return fmt.Errorf("%w: %q", ErrDisallowedSourcePlatform, platform)
+		}
+		if err := datasource.ValidateConnectorBaseURL(baseURL); err != nil {
+			return fmt.Errorf("invalid endpoint_base_url for %s: %w", platform, err)
+		}
+	}
+	for _, feedURL := range cfg.RSSFeedURLs {
+		if _, err := validateJournalFeedURL(feedURL); err != nil {
+			return err
 		}
 	}
 	if strings.TrimSpace(cfg.Query) == "" && len(cfg.RSSFeedURLs) == 0 {
@@ -179,6 +217,12 @@ func (c *Connector) syncRecords(
 		}
 	}
 
+	for platform, baseURL := range cfg.EndpointBaseURL {
+		if err := datasource.ValidateConnectorBaseURL(baseURL); err != nil {
+			return nil, nil, fmt.Errorf("invalid endpoint_base_url for %s: %w", platform, err)
+		}
+	}
+
 	prevState := decodeCursor(prevCursor)
 	nextState := academicCursorState{
 		LastSyncTime:     time.Now().UTC(),
@@ -202,32 +246,68 @@ func (c *Connector) syncRecords(
 
 	var out []types.FetchedItem
 	for _, rec := range deduped {
+		// Enrich closed/missing-PDF DOI records via Unpaywall when unpaywall_email is configured.
+		if strings.TrimSpace(cfg.UnpaywallEmail) != "" && rec.DOI != "" && (!rec.IsOpenAccess || strings.TrimSpace(rec.PDFURL) == "") {
+			// Skip Unpaywall network call on incremental sync if non-Unpaywall record was already finalized.
+			basePreFP := computeRecordMetaFingerprint(rec, cfg.DownloadOAPDF)
+			if prevCursor == nil || prevState.SeenFingerprints[rec.ExternalID] != basePreFP {
+				c.enrichRecordWithUnpaywall(ctx, cfg, &rec)
+			}
+		}
+
+		// Check incremental fingerprint BEFORE downloading up to 32 MiB OA PDFs!
+		preFP := computeRecordMetaFingerprint(rec, cfg.DownloadOAPDF)
+		if prevCursor != nil && prevState.SeenFingerprints[rec.ExternalID] == preFP {
+			nextState.SeenFingerprints[rec.ExternalID] = preFP
+			continue
+		}
+
+		transientPDFErr := false
 		// If OA PDF download is enabled and an OA PDF URL is present, fetch and verify it.
 		if cfg.DownloadOAPDF && rec.IsOpenAccess && strings.TrimSpace(rec.PDFURL) != "" {
 			pdfBytes, getErr := c.doGETWithRetryAfter(ctx, rec.PDFURL)
 			if getErr != nil {
-				logger.Warnf(ctx, "[Academic] OA PDF download failed for %s (%s): %v", rec.ExternalID, rec.PDFURL, getErr)
-				continue
+				// Preserve paper metadata/abstract with access_status="needs_institution" per contract §5.4.
+				logger.Warnf(ctx, "[Academic] OA PDF download failed for %s (%s), downgrading to needs_institution: %v",
+					rec.ExternalID, rec.PDFURL, getErr)
+				rec.AccessStatus = AccessStatusNeedsInstitution
+				rec.IsOpenAccess = false
+				rec.PDFURL = ""
+				rec.PDFBytes = nil
+				rec.PDFSHA256 = ""
+				rec.PDFVerificationStatus = PDFVerifyStatusNotChecked
+				transientPDFErr = true
+			} else {
+				shaHex, status, verifyErr := VerifyOAPDF(pdfBytes, rec.Title, rec.DOI)
+				rec.PDFVerificationStatus = status
+				if verifyErr != nil {
+					// Reject fake/HTML-intercepted PDFs while preserving paper metadata/abstract!
+					logger.Warnf(ctx, "[Academic] rejected fake/invalid OA PDF for %s (%s), preserving metadata as needs_institution: %v",
+						rec.ExternalID, rec.PDFURL, verifyErr)
+					rec.AccessStatus = AccessStatusNeedsInstitution
+					rec.IsOpenAccess = false
+					rec.PDFURL = ""
+					rec.PDFBytes = nil
+					rec.PDFSHA256 = ""
+				} else {
+					rec.PDFSHA256 = shaHex
+					rec.PDFBytes = pdfBytes
+					rec.AccessStatus = AccessStatusOpenAccess
+				}
 			}
-			shaHex, status, verifyErr := VerifyOAPDF(pdfBytes, rec.Title, rec.DOI)
-			rec.PDFSHA256 = shaHex
-			rec.PDFVerificationStatus = status
-			if verifyErr != nil {
-				// Reject fake PDFs (e.g. HTML interception pages) so they are NEVER ingested!
-				logger.Warnf(ctx, "[Academic] rejected fake/invalid OA PDF for %s (%s): %v", rec.ExternalID, rec.PDFURL, verifyErr)
-				continue
-			}
-			rec.PDFBytes = pdfBytes
 		}
 
 		item := buildFetchedItem(rec)
-		fp := computeItemFingerprint(rec, item)
-		if prevCursor != nil && prevState.SeenFingerprints[rec.ExternalID] == fp {
-			// Already synced with identical fingerprint: skip in incremental/resumed sync.
+		storedFP := preFP
+		if transientPDFErr {
+			storedFP = "retry_pdf:" + preFP
+		}
+		if prevCursor != nil && prevState.SeenFingerprints[rec.ExternalID] == storedFP {
+			nextState.SeenFingerprints[rec.ExternalID] = storedFP
 			continue
 		}
 
-		nextState.SeenFingerprints[rec.ExternalID] = fp
+		nextState.SeenFingerprints[rec.ExternalID] = storedFP
 		if streamHandler != nil {
 			if err := streamHandler.Emit(ctx, item); err != nil {
 				return nil, nil, err
@@ -244,7 +324,8 @@ func (c *Connector) syncRecords(
 }
 
 func (c *Connector) fetchPlatformMetadata(ctx context.Context, cfg Config, platform string) ([]AcademicRecord, error) {
-	switch strings.ToLower(strings.TrimSpace(platform)) {
+	norm := strings.ToLower(strings.TrimSpace(platform))
+	switch norm {
 	case PlatformOpenAlex:
 		return c.fetchOpenAlex(ctx, cfg)
 	case PlatformCrossRef:
@@ -252,7 +333,7 @@ func (c *Connector) fetchPlatformMetadata(ctx context.Context, cfg Config, platf
 	case PlatformSemanticScholar:
 		return c.fetchSemanticScholar(ctx, cfg)
 	case PlatformEuropePMC, PlatformPubMed:
-		return c.fetchEuropePMC(ctx, cfg)
+		return c.fetchEuropePMC(ctx, cfg, norm)
 	case PlatformArXiv:
 		return c.fetchArXiv(ctx, cfg)
 	case PlatformJournalRSS:
@@ -486,69 +567,522 @@ func (c *Connector) fetchCrossRef(ctx context.Context, cfg Config) ([]AcademicRe
 }
 
 func (c *Connector) fetchSemanticScholar(ctx context.Context, cfg Config) ([]AcademicRecord, error) {
-	base := cfg.EndpointBaseURL[PlatformSemanticScholar]
+	base := strings.TrimSpace(cfg.EndpointBaseURL[PlatformSemanticScholar])
 	if base == "" {
-		return nil, nil
+		base = "https://api.semanticscholar.org/graph/v1/paper/search"
 	}
-	body, err := c.doGETWithRetryAfter(ctx, base)
+	u, err := url.Parse(base)
+	if err != nil {
+		return nil, err
+	}
+	q := u.Query()
+	if cfg.Query != "" {
+		q.Set("query", cfg.Query)
+	}
+	limit := cfg.MaxResults
+	if limit > 100 {
+		limit = 100
+	}
+	q.Set("limit", strconv.Itoa(limit))
+	if q.Get("fields") == "" {
+		q.Set("fields", "paperId,externalIds,url,title,abstract,venue,year,publicationDate,isOpenAccess,openAccessPdf,authors")
+	}
+	u.RawQuery = q.Encode()
+
+	body, err := c.doGETWithRetryAfter(ctx, u.String())
 	if err != nil {
 		return nil, err
 	}
 	var parsed struct {
-		Data []AcademicRecord `json:"data"`
+		Data []struct {
+			PaperID         string `json:"paperId"`
+			Title           string `json:"title"`
+			Abstract        string `json:"abstract"`
+			Venue           string `json:"venue"`
+			Year            int    `json:"year"`
+			PublicationDate string `json:"publicationDate"`
+			URL             string `json:"url"`
+			IsOpenAccess    bool   `json:"isOpenAccess"`
+			IsOAAlt         bool   `json:"is_open_access"`
+			DOIAlt          string `json:"doi"`
+			ArXivAlt        string `json:"arxiv_id"`
+			PMIDAlt         string `json:"pmid"`
+			PDFURLAlt       string `json:"pdf_url"`
+			OpenAccessPDF   *struct {
+				URL     string `json:"url"`
+				License string `json:"license"`
+			} `json:"openAccessPdf"`
+			ExternalIDs map[string]interface{} `json:"externalIds"`
+			AuthorsRaw  json.RawMessage        `json:"authors"`
+		} `json:"data"`
 	}
 	if err := json.Unmarshal(body, &parsed); err != nil {
-		return nil, err
+		return nil, fmt.Errorf("parse semantic_scholar json: %w", err)
 	}
-	for i := range parsed.Data {
-		parsed.Data[i].SourcePlatforms = unionStrings(parsed.Data[i].SourcePlatforms, []string{PlatformSemanticScholar})
+
+	out := make([]AcademicRecord, 0, len(parsed.Data))
+	for _, it := range parsed.Data {
+		doi := it.DOIAlt
+		arxivID := it.ArXivAlt
+		pmid := it.PMIDAlt
+		pmcid := ""
+		for k, v := range it.ExternalIDs {
+			val := strings.TrimSpace(fmt.Sprintf("%v", v))
+			if val == "" || val == "<nil>" {
+				continue
+			}
+			switch strings.ToLower(k) {
+			case "doi":
+				if doi == "" {
+					doi = val
+				}
+			case "arxiv":
+				if arxivID == "" {
+					arxivID = val
+				}
+			case "pubmed", "pmid":
+				if pmid == "" {
+					pmid = val
+				}
+			case "pubmedcentral", "pmcid":
+				if pmcid == "" {
+					pmcid = val
+				}
+			}
+		}
+		var authors []string
+		if len(it.AuthorsRaw) > 0 {
+			var objAuthors []struct {
+				Name string `json:"name"`
+			}
+			if err := json.Unmarshal(it.AuthorsRaw, &objAuthors); err == nil && len(objAuthors) > 0 {
+				for _, a := range objAuthors {
+					if n := strings.TrimSpace(a.Name); n != "" {
+						authors = append(authors, n)
+					}
+				}
+			} else {
+				var strAuthors []string
+				if err := json.Unmarshal(it.AuthorsRaw, &strAuthors); err == nil {
+					authors = unionStrings(nil, strAuthors)
+				}
+			}
+		}
+		pdfURL := strings.TrimSpace(it.PDFURLAlt)
+		license := ""
+		if it.OpenAccessPDF != nil {
+			if pdfURL == "" {
+				pdfURL = strings.TrimSpace(it.OpenAccessPDF.URL)
+			}
+			license = strings.TrimSpace(it.OpenAccessPDF.License)
+		}
+		isOA := (it.IsOpenAccess || it.IsOAAlt) && pdfURL != ""
+		accessStatus := AccessStatusNeedsInstitution
+		if isOA {
+			accessStatus = AccessStatusOpenAccess
+		}
+		pageURL := strings.TrimSpace(it.URL)
+		if pageURL == "" && it.PaperID != "" {
+			pageURL = "https://www.semanticscholar.org/paper/" + it.PaperID
+		}
+		out = append(out, AcademicRecord{
+			Title:           strings.TrimSpace(it.Title),
+			Authors:         authors,
+			Year:            it.Year,
+			PublicationDate: strings.TrimSpace(it.PublicationDate),
+			Venue:           strings.TrimSpace(it.Venue),
+			DOI:             doi,
+			ArXivID:         arxivID,
+			PMID:            pmid,
+			PMCID:           pmcid,
+			Abstract:        strings.TrimSpace(it.Abstract),
+			URL:             pageURL,
+			PDFURL:          pdfURL,
+			IsOpenAccess:    isOA,
+			AccessStatus:    accessStatus,
+			License:         license,
+			SourcePlatforms: []string{PlatformSemanticScholar},
+			UpdatedAt:       time.Now().UTC(),
+		})
 	}
-	return parsed.Data, nil
+	return out, nil
 }
 
-func (c *Connector) fetchEuropePMC(ctx context.Context, cfg Config) ([]AcademicRecord, error) {
-	base := cfg.EndpointBaseURL[PlatformEuropePMC]
-	if base == "" {
-		base = cfg.EndpointBaseURL[PlatformPubMed]
+func (c *Connector) fetchEuropePMC(ctx context.Context, cfg Config, platform string) ([]AcademicRecord, error) {
+	sourceTag := PlatformEuropePMC
+	if platform == PlatformPubMed {
+		sourceTag = PlatformPubMed
+	}
+	base := strings.TrimSpace(cfg.EndpointBaseURL[platform])
+	if base == "" && platform == PlatformPubMed {
+		base = strings.TrimSpace(cfg.EndpointBaseURL[PlatformEuropePMC])
 	}
 	if base == "" {
-		return nil, nil
+		base = "https://www.ebi.ac.uk/europepmc/webservices/rest/search"
 	}
-	body, err := c.doGETWithRetryAfter(ctx, base)
+	u, err := url.Parse(base)
 	if err != nil {
 		return nil, err
 	}
-	var parsed struct {
-		Results []AcademicRecord `json:"results"`
+	q := u.Query()
+	queryExpr := strings.TrimSpace(cfg.Query)
+	if platform == PlatformPubMed && queryExpr != "" && !strings.Contains(strings.ToUpper(queryExpr), "SRC:MED") {
+		queryExpr = "(" + queryExpr + ") AND SRC:MED"
 	}
-	if err := json.Unmarshal(body, &parsed); err != nil {
+	if queryExpr != "" {
+		q.Set("query", queryExpr)
+	}
+	q.Set("format", "json")
+	q.Set("resultType", "core")
+	q.Set("pageSize", strconv.Itoa(cfg.MaxResults))
+	u.RawQuery = q.Encode()
+
+	body, err := c.doGETWithRetryAfter(ctx, u.String())
+	if err != nil {
 		return nil, err
 	}
-	for i := range parsed.Results {
-		parsed.Results[i].SourcePlatforms = unionStrings(parsed.Results[i].SourcePlatforms, []string{PlatformEuropePMC})
+
+	type epmcItem struct {
+		ID                    string `json:"id"`
+		Source                string `json:"source"`
+		PMID                  string `json:"pmid"`
+		PMCID                 string `json:"pmcid"`
+		DOI                   string `json:"doi"`
+		Title                 string `json:"title"`
+		AuthorString          string `json:"authorString"`
+		JournalTitle          string `json:"journalTitle"`
+		VenueAlt              string `json:"venue"`
+		PubYear               string `json:"pubYear"`
+		YearAlt               int    `json:"year"`
+		FirstPublicationDate  string `json:"firstPublicationDate"`
+		AbstractText          string `json:"abstractText"`
+		AbstractAlt           string `json:"abstract"`
+		IsOpenAccess          any    `json:"isOpenAccess"`
+		IsOAAlt               bool   `json:"is_open_access"`
+		PDFURLAlt             string `json:"pdf_url"`
+		URLAlt                string `json:"url"`
+		AuthorList            *struct {
+			Author []struct {
+				FullName string `json:"fullName"`
+			} `json:"author"`
+		} `json:"authorList"`
+		JournalInfo *struct {
+			Journal *struct {
+				Title string `json:"title"`
+			} `json:"journal"`
+		} `json:"journalInfo"`
+		FullTextURLList *struct {
+			FullTextURL []struct {
+				DocumentStyle    string `json:"documentStyle"`
+				AvailabilityCode string `json:"availabilityCode"`
+				URL              string `json:"url"`
+			} `json:"fullTextUrl"`
+		} `json:"fullTextUrlList"`
 	}
-	return parsed.Results, nil
+
+	var parsed struct {
+		ResultList *struct {
+			Result []epmcItem `json:"result"`
+		} `json:"resultList"`
+		Results []epmcItem `json:"results"`
+	}
+	if err := json.Unmarshal(body, &parsed); err != nil {
+		return nil, fmt.Errorf("parse %s json: %w", sourceTag, err)
+	}
+	items := parsed.Results
+	if parsed.ResultList != nil && len(parsed.ResultList.Result) > 0 {
+		items = parsed.ResultList.Result
+	}
+
+	out := make([]AcademicRecord, 0, len(items))
+	for _, it := range items {
+		var authors []string
+		if it.AuthorList != nil {
+			for _, a := range it.AuthorList.Author {
+				if fn := strings.TrimSpace(a.FullName); fn != "" {
+					authors = append(authors, fn)
+				}
+			}
+		}
+		if len(authors) == 0 && strings.TrimSpace(it.AuthorString) != "" {
+			for _, part := range strings.Split(strings.TrimRight(it.AuthorString, "."), ",") {
+				if p := strings.TrimSpace(part); p != "" {
+					authors = append(authors, p)
+				}
+			}
+		}
+		venue := strings.TrimSpace(it.JournalTitle)
+		if venue == "" && it.JournalInfo != nil && it.JournalInfo.Journal != nil {
+			venue = strings.TrimSpace(it.JournalInfo.Journal.Title)
+		}
+		if venue == "" {
+			venue = strings.TrimSpace(it.VenueAlt)
+		}
+		year := it.YearAlt
+		if year == 0 && strings.TrimSpace(it.PubYear) != "" {
+			year, _ = strconv.Atoi(strings.TrimSpace(it.PubYear))
+		}
+		abstract := strings.TrimSpace(it.AbstractText)
+		if abstract == "" {
+			abstract = strings.TrimSpace(it.AbstractAlt)
+		}
+		isOAFlag := it.IsOAAlt
+		switch v := it.IsOpenAccess.(type) {
+		case string:
+			isOAFlag = isOAFlag || strings.EqualFold(strings.TrimSpace(v), "Y") || strings.EqualFold(strings.TrimSpace(v), "true")
+		case bool:
+			isOAFlag = isOAFlag || v
+		}
+		pdfURL := strings.TrimSpace(it.PDFURLAlt)
+		pageURL := strings.TrimSpace(it.URLAlt)
+		if it.FullTextURLList != nil {
+			for _, uEntry := range it.FullTextURLList.FullTextURL {
+				cand := strings.TrimSpace(uEntry.URL)
+				if cand == "" {
+					continue
+				}
+				style := strings.ToLower(strings.TrimSpace(uEntry.DocumentStyle))
+				avail := strings.ToUpper(strings.TrimSpace(uEntry.AvailabilityCode))
+				if (style == "pdf" || strings.HasSuffix(strings.ToLower(cand), ".pdf")) && (avail == "" || avail == "OA" || avail == "F") {
+					if pdfURL == "" {
+						pdfURL = cand
+					}
+				} else if pageURL == "" {
+					pageURL = cand
+				}
+			}
+		}
+		pmid := strings.TrimSpace(it.PMID)
+		if pmid == "" && strings.EqualFold(it.Source, "MED") {
+			pmid = strings.TrimSpace(it.ID)
+		}
+		if pageURL == "" && pmid != "" {
+			pageURL = "https://pubmed.ncbi.nlm.nih.gov/" + pmid + "/"
+		}
+		isOA := isOAFlag && pdfURL != ""
+		accessStatus := AccessStatusNeedsInstitution
+		if isOA {
+			accessStatus = AccessStatusOpenAccess
+		}
+		out = append(out, AcademicRecord{
+			Title:           strings.TrimSpace(it.Title),
+			Authors:         authors,
+			Year:            year,
+			PublicationDate: strings.TrimSpace(it.FirstPublicationDate),
+			Venue:           venue,
+			DOI:             it.DOI,
+			PMID:            pmid,
+			PMCID:           strings.TrimSpace(it.PMCID),
+			Abstract:        abstract,
+			URL:             pageURL,
+			PDFURL:          pdfURL,
+			IsOpenAccess:    isOA,
+			AccessStatus:    accessStatus,
+			SourcePlatforms: []string{sourceTag},
+			UpdatedAt:       time.Now().UTC(),
+		})
+	}
+	return out, nil
 }
 
 func (c *Connector) fetchArXiv(ctx context.Context, cfg Config) ([]AcademicRecord, error) {
-	base := cfg.EndpointBaseURL[PlatformArXiv]
+	base := strings.TrimSpace(cfg.EndpointBaseURL[PlatformArXiv])
 	if base == "" {
-		return nil, nil
+		base = "https://export.arxiv.org/api/query"
 	}
-	body, err := c.doGETWithRetryAfter(ctx, base)
+	u, err := url.Parse(base)
 	if err != nil {
 		return nil, err
 	}
-	var parsed struct {
-		Results []AcademicRecord `json:"results"`
+	q := u.Query()
+	if rawQ := strings.TrimSpace(cfg.Query); rawQ != "" {
+		if strings.Contains(rawQ, ":") {
+			q.Set("search_query", rawQ)
+		} else {
+			q.Set("search_query", "all:"+rawQ)
+		}
 	}
-	if err := json.Unmarshal(body, &parsed); err != nil {
+	q.Set("start", "0")
+	q.Set("max_results", strconv.Itoa(cfg.MaxResults))
+	u.RawQuery = q.Encode()
+
+	body, err := c.doGETWithRetryAfter(ctx, u.String())
+	if err != nil {
 		return nil, err
 	}
-	for i := range parsed.Results {
-		parsed.Results[i].SourcePlatforms = unionStrings(parsed.Results[i].SourcePlatforms, []string{PlatformArXiv})
+	trimmed := bytes.TrimSpace(body)
+	if bytes.HasPrefix(trimmed, []byte("{")) {
+		var parsed struct {
+			Results []AcademicRecord `json:"results"`
+		}
+		if err := json.Unmarshal(trimmed, &parsed); err != nil {
+			return nil, fmt.Errorf("parse arxiv json: %w", err)
+		}
+		for i := range parsed.Results {
+			parsed.Results[i].SourcePlatforms = unionStrings(parsed.Results[i].SourcePlatforms, []string{PlatformArXiv})
+		}
+		return parsed.Results, nil
 	}
-	return parsed.Results, nil
+
+	var feed struct {
+		Entries []struct {
+			ID         string           `xml:"id"`
+			Title      string           `xml:"title"`
+			Summary    string           `xml:"summary"`
+			Published  string           `xml:"published"`
+			Updated    string           `xml:"updated"`
+			Authors    []xmlAtomAuthor  `xml:"author"`
+			Links      []xmlLinkElement `xml:"link"`
+			DOI        string           `xml:"doi"`
+			JournalRef string           `xml:"journal_ref"`
+			Categories []struct {
+				Term string `xml:"term,attr"`
+			} `xml:"category"`
+		} `xml:"entry"`
+	}
+	dec := xml.NewDecoder(bytes.NewReader(trimmed))
+	dec.Strict = false
+	if err := dec.Decode(&feed); err != nil {
+		return nil, fmt.Errorf("parse arxiv atom xml: %w", err)
+	}
+
+	out := make([]AcademicRecord, 0, len(feed.Entries))
+	for _, entry := range feed.Entries {
+		title := cleanFeedText(entry.Title)
+		if title == "" {
+			continue
+		}
+		arxivID := NormalizeArXivID(entry.ID)
+		var authors []string
+		for _, a := range entry.Authors {
+			if name := cleanFeedText(a.Name); name != "" {
+				authors = append(authors, name)
+			}
+		}
+		var pageURL, pdfURL string
+		for _, lk := range entry.Links {
+			href := strings.TrimSpace(lk.Href)
+			if href == "" {
+				continue
+			}
+			if strings.EqualFold(strings.TrimSpace(lk.Type), "application/pdf") || strings.HasSuffix(strings.ToLower(href), ".pdf") {
+				if pdfURL == "" {
+					pdfURL = href
+				}
+			} else if pageURL == "" || strings.EqualFold(strings.TrimSpace(lk.Rel), "alternate") {
+				pageURL = href
+			}
+		}
+		if pageURL == "" {
+			pageURL = strings.TrimSpace(entry.ID)
+		}
+		if pdfURL == "" && arxivID != "" && cfg.EndpointBaseURL[PlatformArXiv] == "" {
+			pdfURL = "https://arxiv.org/pdf/" + arxivID + ".pdf"
+		}
+		var keywords []string
+		for _, cat := range entry.Categories {
+			if t := strings.TrimSpace(cat.Term); t != "" {
+				keywords = append(keywords, t)
+			}
+		}
+		pubTime, pubYear := parseFeedTimestamp(entry.Published, entry.Updated)
+		venue := cleanFeedText(entry.JournalRef)
+		if venue == "" {
+			venue = "arXiv"
+		}
+		isOA := pdfURL != ""
+		accessStatus := AccessStatusNeedsInstitution
+		if isOA {
+			accessStatus = AccessStatusOpenAccess
+		}
+		out = append(out, AcademicRecord{
+			Title:           title,
+			Authors:         authors,
+			Year:            pubYear,
+			PublicationDate: strings.TrimSpace(entry.Published),
+			Venue:           venue,
+			DOI:             entry.DOI,
+			ArXivID:         arxivID,
+			Abstract:        cleanFeedText(entry.Summary),
+			Keywords:        unionStrings(nil, keywords),
+			URL:             pageURL,
+			PDFURL:          pdfURL,
+			IsOpenAccess:    isOA,
+			AccessStatus:    accessStatus,
+			SourcePlatforms: []string{PlatformArXiv},
+			UpdatedAt:       pubTime,
+		})
+	}
+	return out, nil
+}
+
+func (c *Connector) enrichRecordWithUnpaywall(ctx context.Context, cfg Config, rec *AcademicRecord) {
+	email := strings.TrimSpace(cfg.UnpaywallEmail)
+	doi := NormalizeDOI(rec.DOI)
+	if email == "" || doi == "" {
+		return
+	}
+	base := strings.TrimRight(strings.TrimSpace(cfg.EndpointBaseURL[PlatformUnpaywall]), "/")
+	if base == "" {
+		base = "https://api.unpaywall.org/v2"
+	}
+	endpoint := fmt.Sprintf("%s/%s?email=%s", base, url.PathEscape(doi), url.QueryEscape(email))
+	body, err := c.doGETWithRetryAfter(ctx, endpoint)
+	if err != nil {
+		logger.Warnf(ctx, "[Academic] Unpaywall lookup failed for %s: %v", doi, err)
+		return
+	}
+	type oaLoc struct {
+		URLForPDF string `json:"url_for_pdf"`
+		URL       string `json:"url"`
+		License   string `json:"license"`
+	}
+	var parsed struct {
+		IsOA           bool    `json:"is_oa"`
+		BestOALocation *oaLoc  `json:"best_oa_location"`
+		OALocations    []oaLoc `json:"oa_locations"`
+	}
+	if err := json.Unmarshal(body, &parsed); err != nil || !parsed.IsOA {
+		return
+	}
+	pdfURL := ""
+	license := ""
+	if parsed.BestOALocation != nil {
+		pdfURL = strings.TrimSpace(parsed.BestOALocation.URLForPDF)
+		license = strings.TrimSpace(parsed.BestOALocation.License)
+	}
+	if pdfURL == "" {
+		for _, loc := range parsed.OALocations {
+			if u := strings.TrimSpace(loc.URLForPDF); u != "" {
+				pdfURL = u
+				if license == "" {
+					license = strings.TrimSpace(loc.License)
+				}
+				break
+			}
+		}
+	}
+	if pdfURL == "" {
+		return
+	}
+	rec.PDFURL = pdfURL
+	rec.IsOpenAccess = true
+	rec.AccessStatus = AccessStatusOpenAccess
+	if rec.License == "" && license != "" {
+		rec.License = license
+	}
+	rec.SourcePlatforms = unionStrings(rec.SourcePlatforms, []string{PlatformUnpaywall})
+	if rec.FieldSources == nil {
+		rec.FieldSources = make(map[string][]FieldSourceProvenance)
+	}
+	prov := FieldSourceProvenance{
+		Platform:     PlatformUnpaywall,
+		SourceURL:    endpoint,
+		CheckedAt:    time.Now().UTC().Format(time.RFC3339),
+		EvidenceType: "oa_location",
+	}
+	rec.FieldSources["pdf_url"] = append(rec.FieldSources["pdf_url"], prov)
+	rec.FieldSources["access_status"] = append(rec.FieldSources["access_status"], prov)
 }
 
 var (
@@ -629,6 +1163,9 @@ func validateJournalFeedURL(rawURL string) (string, error) {
 	scheme := strings.ToLower(u.Scheme)
 	if scheme != "http" && scheme != "https" {
 		return "", fmt.Errorf("unsupported scheme %q for journal_rss feed URL", u.Scheme)
+	}
+	if err := utils.ValidateURLForSSRF(trimmed); err != nil {
+		return "", fmt.Errorf("journal_rss feed URL SSRF validation failed: %w", err)
 	}
 	return trimmed, nil
 }
@@ -915,9 +1452,12 @@ func parseFeedTimestamp(values ...string) (time.Time, int) {
 }
 
 func (c *Connector) doGETWithRetryAfter(ctx context.Context, targetURL string) ([]byte, error) {
+	if err := utils.ValidateURLForSSRF(targetURL); err != nil {
+		return nil, fmt.Errorf("SSRF validation failed for %s: %w", targetURL, err)
+	}
 	client := c.httpClient
 	if client == nil {
-		client = &http.Client{Timeout: defaultHTTPTimeout}
+		client = datasource.NewConnectorHTTPClient(defaultHTTPTimeout)
 	}
 	sleepFn := c.sleepFn
 	if sleepFn == nil {
@@ -937,10 +1477,13 @@ func (c *Connector) doGETWithRetryAfter(ctx context.Context, targetURL string) (
 		if err != nil {
 			return nil, err
 		}
-		body, readErr := io.ReadAll(io.LimitReader(resp.Body, maxPDFBytes))
+		body, readErr := io.ReadAll(io.LimitReader(resp.Body, maxPDFBytes+1))
 		_ = resp.Body.Close()
 		if readErr != nil {
 			return nil, readErr
+		}
+		if int64(len(body)) > maxPDFBytes {
+			return nil, fmt.Errorf("response from %s exceeds maximum allowed size (%d bytes)", targetURL, maxPDFBytes)
 		}
 
 		if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode == http.StatusServiceUnavailable {
@@ -961,6 +1504,24 @@ func (c *Connector) doGETWithRetryAfter(ctx context.Context, targetURL string) (
 		return body, nil
 	}
 	return nil, lastErr
+}
+
+func computeRecordMetaFingerprint(rec AcademicRecord, downloadOAPDF bool) string {
+	h := sha256.New()
+	_, _ = fmt.Fprintf(h, "%s|%s|%s|%s|%s|%s|%s|%d|%t|%s|%t",
+		rec.ExternalID,
+		rec.Title,
+		rec.Abstract,
+		rec.DOI,
+		rec.ArXivID,
+		rec.PMID,
+		rec.Venue,
+		rec.Year,
+		rec.IsOpenAccess,
+		strings.TrimSpace(rec.PDFURL),
+		downloadOAPDF,
+	)
+	return hex.EncodeToString(h.Sum(nil))
 }
 
 func parseRetryAfterHeader(raw string) time.Duration {

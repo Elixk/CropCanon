@@ -136,6 +136,21 @@ func (s *sessionService) restrictTagScopesToAgentScope(
 //
 // Without an agent, the KB / system fallback remains
 // available for non-agent callers.
+func usesBuiltinModelFallback(agent *types.CustomAgent) bool {
+	if types.UsesWorkspaceModelFallback(agent) {
+		return true
+	}
+	if agent == nil || !agent.IsBuiltin {
+		return false
+	}
+	switch agent.ID {
+	case types.BuiltinCropCanonResearchQAID, types.BuiltinCropCanonAgriStatsID, types.BuiltinCropCanonParseRiskAuditID:
+		return true
+	default:
+		return false
+	}
+}
+
 func (s *sessionService) resolveChatModelID(
 	ctx context.Context,
 	req *types.QARequest,
@@ -155,7 +170,7 @@ func (s *sessionService) resolveChatModelID(
 
 	if customAgent != nil {
 		configuredAgentModelID = strings.TrimSpace(customAgent.Config.ModelID)
-		if configuredAgentModelID == "" && !types.UsesWorkspaceModelFallback(customAgent) {
+		if configuredAgentModelID == "" && !usesBuiltinModelFallback(customAgent) {
 			return "", 0, fmt.Errorf("chat model is not configured: please set model_id on agent %s", customAgent.ID)
 		}
 		if configuredAgentModelID != "" {
@@ -327,9 +342,17 @@ func (s *sessionService) applyAgentOverridesToChatManage(
 	}
 
 	// Data-analysis pipeline stage (opt-in, default off).
-	cm.DataAnalysisEnabled = customAgent.Config.DataAnalysisEnabled
+	cm.DataAnalysisEnabled = customAgent.Config.DataAnalysisEnabled ||
+		customAgent.ID == types.BuiltinCropCanonAgriStatsID
 	if cm.DataAnalysisEnabled {
 		logger.Infof(ctx, "Data analysis pipeline stage enabled by custom agent")
+	}
+
+	switch customAgent.ID {
+	case types.BuiltinCropCanonResearchQAID:
+		cm.EnableMultiHop = true
+	case types.BuiltinCropCanonParseRiskAuditID:
+		cm.AuditMode = true
 	}
 
 	if len(customAgent.Config.IntentPrompts) > 0 {

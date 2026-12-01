@@ -151,7 +151,7 @@ func (s *knowledgeBaseService) HybridSearch(ctx context.Context,
 		chunks = chunks[:params.MatchCount]
 	}
 
-	return s.processSearchResults(ctx, chunks, params.SkipContextEnrichment)
+	return s.processSearchResults(ctx, chunks, params.SkipContextEnrichment, params.AuditMode)
 }
 
 // hybridSearchCandidates runs retrieval, fusion and FAQ post-processing for

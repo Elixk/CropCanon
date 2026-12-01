@@ -172,6 +172,17 @@ type Distiller struct {
 	backend       Backend
 	checkpointDir string
 	mu            sync.RWMutex
+	bookLocks     sync.Map // key: "<tenantID>:<sanitizedBookID>" -> *sync.Mutex
+}
+
+func (d *Distiller) lockForBook(tenantID uint64, safeBookID string) *sync.Mutex {
+	key := fmt.Sprintf("%d:%s", tenantID, safeBookID)
+	if existing, ok := d.bookLocks.Load(key); ok {
+		return existing.(*sync.Mutex)
+	}
+	created := &sync.Mutex{}
+	actual, _ := d.bookLocks.LoadOrStore(key, created)
+	return actual.(*sync.Mutex)
 }
 
 // NewDistiller creates a new Distiller with the given Backend and checkpoint directory.
@@ -414,7 +425,8 @@ func (d *Distiller) saveCheckpointAtomic(cpPath string, state *CheckpointState) 
 	d.mu.Lock()
 	defer d.mu.Unlock()
 
-	if err := os.MkdirAll(filepath.Dir(cpPath), 0o755); err != nil {
+	cpDir := filepath.Dir(cpPath)
+	if err := os.MkdirAll(cpDir, 0o755); err != nil {
 		return err
 	}
 	state.UpdatedAt = time.Now().UTC()
@@ -422,11 +434,30 @@ func (d *Distiller) saveCheckpointAtomic(cpPath string, state *CheckpointState) 
 	if err != nil {
 		return err
 	}
-	tmpPath := cpPath + ".tmp"
-	if err := os.WriteFile(tmpPath, data, 0o600); err != nil {
+	tmpFile, err := os.CreateTemp(cpDir, filepath.Base(cpPath)+".*.tmp")
+	if err != nil {
 		return err
 	}
-	return os.Rename(tmpPath, cpPath)
+	tmpPath := tmpFile.Name()
+	if _, err := tmpFile.Write(data); err != nil {
+		_ = tmpFile.Close()
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	if err := tmpFile.Chmod(0o600); err != nil {
+		_ = tmpFile.Close()
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	if err := tmpFile.Close(); err != nil {
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	if err := os.Rename(tmpPath, cpPath); err != nil {
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	return nil
 }
 
 // Distill executes or resumes the rolling-memory distillation state machine over req.Pages.
@@ -451,6 +482,12 @@ func (d *Distiller) Distill(ctx context.Context, req DistillRequest) (*Distillat
 	if err != nil {
 		return nil, err
 	}
+
+	// Serialize concurrent Distill runs for the same (tenantID, bookID) across
+	// reset, checkpoint load, page extraction, periodic compression, and final save.
+	bookMu := d.lockForBook(req.TenantID, bookID)
+	bookMu.Lock()
+	defer bookMu.Unlock()
 
 	var contentSHA string
 	if len(req.RawFileBytes) > 0 {
@@ -500,6 +537,32 @@ func (d *Distiller) Distill(ctx context.Context, req DistillRequest) (*Distillat
 	}
 
 	totalPages := len(req.Pages)
+
+	// If a previous run completed a 20-page boundary page and saved its page extraction
+	// before a compression error occurred, finish that pending boundary compression first.
+	if state.LastCompletedPage > 0 &&
+		state.LastCompletedPage < totalPages &&
+		state.LastCompletedPage%CompressInterval == 0 &&
+		len(state.NotesSinceCompress) > 0 &&
+		state.RunningUnderstanding.ThroughPage < state.LastCompletedPage {
+		uPrompt := BuildUnderstandingPrompt(bookTitle, state.LastCompletedPage, totalPages, state.RunningUnderstanding, state.NotesSinceCompress)
+		compressed, cErr := d.backend.CompressUnderstanding(ctx, state.LastCompletedPage, totalPages, state.RunningUnderstanding, state.NotesSinceCompress, uPrompt)
+		if cErr != nil {
+			return nil, fmt.Errorf("bookdistill: failed compressing understanding at page %d: %w", state.LastCompletedPage, cErr)
+		}
+		runCompressionLLMCalls++
+		state.CompressionLLMCalls++
+		state.RunningUnderstanding = RunningUnderstanding{
+			Text:             strings.TrimSpace(compressed),
+			ThroughPage:      state.LastCompletedPage,
+			CompressionCount: state.RunningUnderstanding.CompressionCount + 1,
+		}
+		state.NotesSinceCompress = nil
+		if err := d.saveCheckpointAtomic(cpPath, state); err != nil {
+			return nil, fmt.Errorf("bookdistill: failed saving checkpoint after resumed compression at page %d: %w", state.LastCompletedPage, err)
+		}
+	}
+
 	for idx := state.LastCompletedPage; idx < totalPages; idx++ {
 		if err := ctx.Err(); err != nil {
 			return nil, err
@@ -561,6 +624,11 @@ func (d *Distiller) Distill(ctx context.Context, req DistillRequest) (*Distillat
 			uPrompt := BuildUnderstandingPrompt(bookTitle, pageNum, totalPages, state.RunningUnderstanding, state.NotesSinceCompress)
 			compressed, cErr := d.backend.CompressUnderstanding(ctx, pageNum, totalPages, state.RunningUnderstanding, state.NotesSinceCompress, uPrompt)
 			if cErr != nil {
+				// Persist the completed page extraction before surfacing compression error
+				// so resuming does not repeat page extraction LLM calls.
+				if saveErr := d.saveCheckpointAtomic(cpPath, state); saveErr != nil {
+					return nil, fmt.Errorf("bookdistill: failed compressing understanding at page %d (%v) and saving checkpoint: %w", pageNum, cErr, saveErr)
+				}
 				return nil, fmt.Errorf("bookdistill: failed compressing understanding at page %d: %w", pageNum, cErr)
 			}
 			runCompressionLLMCalls++
@@ -587,7 +655,10 @@ func (d *Distiller) Distill(ctx context.Context, req DistillRequest) (*Distillat
 	if len(state.NotesSinceCompress) > 0 && state.RunningUnderstanding.ThroughPage < totalPages {
 		uPrompt := BuildUnderstandingPrompt(bookTitle, totalPages, totalPages, state.RunningUnderstanding, state.NotesSinceCompress)
 		compressed, cErr := d.backend.CompressUnderstanding(ctx, totalPages, totalPages, state.RunningUnderstanding, state.NotesSinceCompress, uPrompt)
-		if cErr == nil && strings.TrimSpace(compressed) != "" {
+		if cErr != nil {
+			return nil, fmt.Errorf("bookdistill: failed compressing trailing understanding at page %d: %w", totalPages, cErr)
+		}
+		if strings.TrimSpace(compressed) != "" {
 			runCompressionLLMCalls++
 			state.CompressionLLMCalls++
 			state.RunningUnderstanding = RunningUnderstanding{
@@ -596,7 +667,9 @@ func (d *Distiller) Distill(ctx context.Context, req DistillRequest) (*Distillat
 				CompressionCount: state.RunningUnderstanding.CompressionCount + 1,
 			}
 			state.NotesSinceCompress = nil
-			_ = d.saveCheckpointAtomic(cpPath, state)
+			if err := d.saveCheckpointAtomic(cpPath, state); err != nil {
+				return nil, fmt.Errorf("bookdistill: failed saving final checkpoint after page %d: %w", totalPages, err)
+			}
 		}
 	}
 

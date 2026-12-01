@@ -101,3 +101,67 @@ func TestDataAnalysisToolPrioritizesAgriStatsAndFallsBackToSingleCSV(t *testing.
 		t.Fatalf("fallback output missing expected count: %s", fbRes.Output)
 	}
 }
+
+func TestDataAnalysisToolEnforcesScopeBeforeAgriStatsAndSkipsExplicitFile(t *testing.T) {
+	ctx := context.Background()
+	agriEng := newTestToolAgriStatsEngine(t)
+
+	allowedDoc := &types.Knowledge{
+		ID:              "allowed-csv",
+		KnowledgeBaseID: "kb-allowed",
+		FileType:        "csv",
+		FilePath:        "allowed.csv",
+	}
+	forbiddenDoc := &types.Knowledge{
+		ID:              "forbidden-csv",
+		KnowledgeBaseID: "kb-forbidden",
+		FileType:        "csv",
+		FilePath:        "forbidden.csv",
+	}
+	files := &csvFileService{files: map[string]string{
+		allowedDoc.FilePath:   "country,production\nThailand,999\nVietnam,888\n",
+		forbiddenDoc.FilePath: "secret,val\nx,1\n",
+	}}
+	tool := NewDataAnalysisTool(
+		nil,
+		&mapKnowledgeService{docs: map[string]*types.Knowledge{
+			allowedDoc.ID:   allowedDoc,
+			forbiddenDoc.ID: forbiddenDoc,
+		}},
+		nil,
+		files,
+		newPlainDuckDB(t),
+		"test-tool-scope-guard",
+	).WithAgriStatsEngine(agriEng).WithSearchTargets(types.SearchTargets{
+		{KnowledgeBaseID: "kb-allowed", Type: types.SearchTargetTypeKnowledgeBase},
+	})
+	t.Cleanup(func() { tool.Cleanup(ctx) })
+
+	// 1. Unauthorized knowledge_id MUST be rejected even when Query matches canonical agristats!
+	unauthArgs, _ := json.Marshal(DataAnalysisInput{
+		Query:       "2022年东盟各国甘蔗产量排名",
+		KnowledgeID: forbiddenDoc.ID,
+		SQL:         `SELECT COUNT(*) AS n FROM dataset`,
+	})
+	unauthRes, err := tool.Execute(ctx, unauthArgs)
+	if err == nil || (unauthRes != nil && unauthRes.Success) {
+		t.Fatalf("expected scope rejection for unauthorized knowledge_id, got res=%+v err=%v", unauthRes, err)
+	}
+
+	// 2. Authorized explicit knowledge_id + SQL MUST query the uploaded CSV instead of being hijacked by agristats!
+	explicitArgs, _ := json.Marshal(DataAnalysisInput{
+		Query:       "2022年东盟各国甘蔗产量排名",
+		KnowledgeID: allowedDoc.ID,
+		SQL:         `SELECT COUNT(*) AS n FROM dataset`,
+	})
+	expRes, err := tool.Execute(ctx, explicitArgs)
+	if err != nil || expRes == nil || !expRes.Success {
+		t.Fatalf("authorized explicit CSV query failed: res=%+v err=%v", expRes, err)
+	}
+	if expRes.Data["display_type"] != ToolDataAnalysis {
+		t.Fatalf("explicit CSV query was hijacked by %v, want %s", expRes.Data["display_type"], ToolDataAnalysis)
+	}
+	if !strings.Contains(expRes.Output, `"n":"2"`) {
+		t.Fatalf("expected 2 rows from allowed.csv, got: %s", expRes.Output)
+	}
+}

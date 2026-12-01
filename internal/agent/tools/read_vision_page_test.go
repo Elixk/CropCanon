@@ -3,7 +3,9 @@ package tools
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/Tencent/WeKnora/internal/types"
 	"github.com/Tencent/WeKnora/internal/types/interfaces"
@@ -122,4 +124,78 @@ func TestReadVisionPageToolWithInspectorAndStoredImages(t *testing.T) {
 	deniedRes, deniedErr := outOfScopeTool.Execute(context.Background(), args)
 	require.Error(t, deniedErr)
 	require.False(t, deniedRes.Success)
+}
+
+func TestReadVisionPageAndDocOutlinePaginateBeyondFirstBatchAndTruncateUTF8Runes(t *testing.T) {
+	knowledge := &types.Knowledge{
+		ID:              "doc-large-520",
+		TenantID:        1,
+		KnowledgeBaseID: "kb-sugarcane",
+		Title:           "广西甘蔗种质资源全编",
+		FileName:        "sugarcane_compendium.pdf",
+	}
+	ks := &readDocKnowledgeService{docs: map[string]*types.Knowledge{knowledge.ID: knowledge}}
+	targets := types.SearchTargets{
+		{KnowledgeBaseID: "kb-sugarcane", TenantID: 1, Type: types.SearchTargetTypeKnowledgeBase},
+	}
+
+	// Build 520 chunks so chunk #519 sits past both 200 (read_vision_page) and 500 (doc_outline) batch caps.
+	chunks := make([]*types.Chunk, 0, 520)
+	for i := 0; i < 519; i++ {
+		chunks = append(chunks, &types.Chunk{
+			ID:              fmt.Sprintf("c-%d", i),
+			KnowledgeID:     knowledge.ID,
+			KnowledgeBaseID: knowledge.KnowledgeBaseID,
+			ChunkIndex:      i,
+			ChunkType:       types.ChunkTypeText,
+			IsEnabled:       true,
+			Content:         fmt.Sprintf("## 第 %d 节 基础记录\n常规农艺性状描述。", i+1),
+			SourceLocators:  types.SourceLocators{{Type: types.SourceLocatorPDF, Page: 1}},
+		})
+	}
+	imgJSON, err := json.Marshal([]types.ImageInfo{
+		{
+			URL:         "/files/images/sugarcane_compendium_page_99.jpg",
+			OriginalURL: "images/sugarcane_compendium_page_99.jpg",
+			OCRText:     "第99页桂糖42号宿根高产核心指标",
+		},
+	})
+	require.NoError(t, err)
+	chunks = append(chunks, &types.Chunk{
+		ID:              "c-519",
+		KnowledgeID:     knowledge.ID,
+		KnowledgeBaseID: knowledge.KnowledgeBaseID,
+		ChunkIndex:      519,
+		ChunkType:       types.ChunkTypeText,
+		IsEnabled:       true,
+		Content:         "# 终章 宿根高产栽培规程\n![sugarcane_compendium_page_99.jpg](images/sugarcane_compendium_page_99.jpg)",
+		ImageInfo:       string(imgJSON),
+		SourceLocators:  types.SourceLocators{{Type: types.SourceLocatorPDF, Page: 99}},
+	})
+
+	chunkRepo := &readDocChunkRepo{ordered: chunks}
+	cs := &visionTestChunkService{repo: chunkRepo}
+
+	visionTool := NewReadVisionPageTool(ks, cs, targets)
+	visionArgs, _ := json.Marshal(ReadVisionPageInput{ID: knowledge.ID, Page: 99})
+	visionRes, visionErr := visionTool.Execute(context.Background(), visionArgs)
+	require.NoError(t, visionErr)
+	require.True(t, visionRes.Success)
+	require.Contains(t, visionRes.Output, "第99页桂糖42号宿根高产核心指标")
+	require.GreaterOrEqual(t, len(chunkRepo.requests), 3, "read_vision_page must paginate across 200-chunk pages")
+
+	chunkRepo.requests = nil
+	outlineTool := NewDocOutlineTool(ks, cs, targets)
+	outlineArgs, _ := json.Marshal(DocOutlineInput{ID: knowledge.ID, Section: "宿根高产栽培规程"})
+	outlineRes, outlineErr := outlineTool.Execute(context.Background(), outlineArgs)
+	require.NoError(t, outlineErr)
+	require.True(t, outlineRes.Success)
+	require.Contains(t, outlineRes.Output, "宿根高产栽培规程")
+	require.GreaterOrEqual(t, len(chunkRepo.requests), 2, "doc_outline must paginate across 500-chunk pages")
+
+	// Verify UTF-8 multi-byte rune-safe truncation never splits Chinese characters
+	cjk := "广西甘蔗品种桂糖42号与新台糖22号田间蔗糖分对比分析"
+	truncated := truncateString(cjk, 5)
+	require.True(t, utf8.ValidString(truncated))
+	require.Equal(t, "广西甘蔗品...", truncated)
 }

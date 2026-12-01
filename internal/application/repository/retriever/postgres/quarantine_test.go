@@ -7,6 +7,7 @@ import (
 
 	"github.com/DATA-DOG/go-sqlmock"
 	"github.com/Tencent/WeKnora/internal/types"
+	"github.com/pgvector/pgvector-go"
 	"github.com/stretchr/testify/require"
 )
 
@@ -166,4 +167,46 @@ func TestPostgresVectorRetrieveEnforcesExclusionsBeforeLimit(t *testing.T) {
 		require.Equal(t, "doc-risk", results[0].Results[0].KnowledgeID)
 		require.Equal(t, types.DefaultParseRiskTagID, results[0].Results[0].TagID)
 	})
+}
+
+func TestPostgresCopyIndicesPreservesTagID(t *testing.T) {
+	repo, mock := newKeywordTestRepository(t)
+
+	emb := pgvector.NewHalfVector([]float32{0.6, 0.8})
+	mock.ExpectQuery(`SELECT \* FROM "embeddings" WHERE knowledge_base_id = \$1 AND knowledge_id IN \(\$2\) AND id > \$3 ORDER BY id LIMIT \$4`).
+		WithArgs("kb-src", "doc-src-risk", 0, 500).
+		WillReturnRows(sqlmock.NewRows([]string{
+			"id", "source_id", "source_type", "chunk_id", "knowledge_id", "knowledge_base_id", "tag_id", "content", "dimension", "embedding", "is_enabled",
+		}).AddRow(10, "chunk-src-1", 1, "chunk-src-1", "doc-src-risk", "kb-src", types.DefaultParseRiskTagID, "garbled scanned row", 2, emb, true))
+
+	mock.ExpectBegin()
+	mock.ExpectQuery(`INSERT INTO "embeddings"`).
+		WithArgs(
+			sqlmock.AnyArg(), // created_at
+			sqlmock.AnyArg(), // updated_at
+			"chunk-dst-1",
+			1,
+			"chunk-dst-1",
+			"doc-dst-risk",
+			"kb-dst",
+			types.DefaultParseRiskTagID,
+			"garbled scanned row",
+			2,
+			emb,
+			true,
+		).
+		WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow(20))
+	mock.ExpectCommit()
+
+	err := repo.CopyIndices(
+		context.Background(),
+		"kb-src",
+		map[string]string{"doc-src-risk": "doc-dst-risk"},
+		map[string]string{"chunk-src-1": "chunk-dst-1"},
+		"kb-dst",
+		2,
+		"document",
+	)
+	require.NoError(t, err)
+	require.NoError(t, mock.ExpectationsWereMet())
 }

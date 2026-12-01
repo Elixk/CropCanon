@@ -174,21 +174,21 @@ func ConvertUnit(value float64, from, to Unit) (float64, error) {
 // sqlExpr from `from` to `to` without lossy repeating-decimal literals.
 func SQLExprConvertUnit(sqlExpr string, from, to Unit) (string, string, error) {
 	if from == to {
-		return fmt.Sprintf("CAST(%s AS DOUBLE)", sqlExpr), "1", nil
+		return fmt.Sprintf("TRY_CAST(%s AS DOUBLE)", sqlExpr), "1", nil
 	}
 	num, den, err := UnitConversionRational(from, to)
 	if err != nil {
 		return "", "", err
 	}
 	if den.Cmp(big.NewInt(1)) == 0 {
-		return fmt.Sprintf("(CAST(%s AS DOUBLE) * %s.0)", sqlExpr, num.String()),
+		return fmt.Sprintf("(TRY_CAST(%s AS DOUBLE) * %s.0)", sqlExpr, num.String()),
 			fmt.Sprintf("* %s", num.String()), nil
 	}
 	if num.Cmp(big.NewInt(1)) == 0 {
-		return fmt.Sprintf("(CAST(%s AS DOUBLE) / %s.0)", sqlExpr, den.String()),
+		return fmt.Sprintf("(TRY_CAST(%s AS DOUBLE) / %s.0)", sqlExpr, den.String()),
 			fmt.Sprintf("/ %s", den.String()), nil
 	}
-	return fmt.Sprintf("(CAST(%s AS DOUBLE) * %s.0 / %s.0)", sqlExpr, num.String(), den.String()),
+	return fmt.Sprintf("(TRY_CAST(%s AS DOUBLE) * %s.0 / %s.0)", sqlExpr, num.String(), den.String()),
 		fmt.Sprintf("* %s / %s", num.String(), den.String()), nil
 }
 
@@ -227,7 +227,7 @@ func SQLExprDerivedYield(prodExpr string, prodUnit Unit, areaExpr string, areaUn
 	if err != nil {
 		return "", "", err
 	}
-	ratioExpr := fmt.Sprintf("(CAST(%s AS DOUBLE) / NULLIF(CAST(%s AS DOUBLE), 0.0))", prodExpr, areaExpr)
+	ratioExpr := fmt.Sprintf("(TRY_CAST(%s AS DOUBLE) / NULLIF(TRY_CAST(%s AS DOUBLE), 0.0))", prodExpr, areaExpr)
 	switch {
 	case num.Cmp(big.NewInt(1)) == 0 && den.Cmp(big.NewInt(1)) == 0:
 		return ratioExpr, fmt.Sprintf("production(%s) / area(%s) -> %s", prodUnit, areaUnit, targetYieldUnit), nil

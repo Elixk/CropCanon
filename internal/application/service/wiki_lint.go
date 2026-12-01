@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 	"unicode"
+	"unicode/utf8"
 
 	"github.com/Tencent/WeKnora/internal/cropcanon/taxonomy"
 	"github.com/Tencent/WeKnora/internal/logger"
@@ -195,14 +196,15 @@ func (s *WikiLintService) RunLint(ctx context.Context, kbID string) (*WikiLintRe
 				}
 			}
 
-			// Check 3: Empty content.
+			// Check 3: Empty content (count UTF-8 runes rather than raw bytes).
 			content := strings.TrimSpace(page.Content)
-			if len(content) < 50 {
+			contentRunes := utf8.RuneCountInString(content)
+			if contentRunes < 50 {
 				issues = append(issues, WikiLintIssue{
 					Type:        LintIssueEmptyContent,
 					Severity:    SeverityWarning,
 					PageSlug:    page.Slug,
-					Description: fmt.Sprintf("Page '%s' has very little content (%d chars)", page.Title, len(content)),
+					Description: fmt.Sprintf("Page '%s' has very little content (%d chars)", page.Title, contentRunes),
 					AutoFixable: true,
 				})
 			}
@@ -403,8 +405,8 @@ func (s *WikiLintService) AutoFix(ctx context.Context, kbID string) (int, error)
 
 		switch issue.Type {
 		case LintIssueBrokenLink:
-			// Replace [[broken-slug]] with plain text so the reference text is
-			// preserved but no longer renders as a dangling wiki link.
+			// Replace [[broken-slug]] or [[broken-slug|display]] with plain text so
+			// prose stays intact without rendering a dangling wiki link.
 			if issue.TargetSlug == "" {
 				continue
 			}
@@ -413,7 +415,14 @@ func (s *WikiLintService) AutoFix(ctx context.Context, kbID string) (int, error)
 				continue
 			}
 			target := issue.TargetSlug
-			page.Content = strings.ReplaceAll(page.Content, "[["+target+"]]", target)
+			brokenRe := regexp.MustCompile(`\[\[\s*` + regexp.QuoteMeta(target) + `\s*(?:\|([^\]]*))?\]\]`)
+			page.Content = brokenRe.ReplaceAllStringFunc(page.Content, func(m string) string {
+				sub := brokenRe.FindStringSubmatch(m)
+				if len(sub) >= 2 && strings.TrimSpace(sub[1]) != "" {
+					return strings.TrimSpace(sub[1])
+				}
+				return target
+			})
 			if err := s.wikiService.UpdateAutoLinkedContent(ctx, page); err == nil {
 				fixed++
 			}
@@ -463,9 +472,11 @@ func (s *WikiLintService) AutoFix(ctx context.Context, kbID string) (int, error)
 		}
 	}
 
-	// Rebuild links after fixes
+	// Rebuild links after fixes and propagate any write/linkify error.
 	if fixed > 0 {
-		_ = s.wikiService.RebuildLinks(ctx, kbID)
+		if err := s.wikiService.RebuildLinks(ctx, kbID); err != nil {
+			return fixed, fmt.Errorf("rebuild links after wiki auto-fix: %w", err)
+		}
 	}
 
 	logger.Infof(ctx, "wiki auto-fix: KB %s — fixed %d issues", kbID, fixed)

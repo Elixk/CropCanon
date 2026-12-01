@@ -758,6 +758,7 @@ func (t *SearchKnowledgeTool) concurrentSearchByTargets(
 						MatchCount:           topK,
 						VectorThreshold:      vectorThreshold,
 						KeywordThreshold:     keywordThreshold,
+						AuditMode:            types.AuditModeFromContext(ctx),
 						DisableVectorMatch:   usedMode == SearchModeKeyword,
 						DisableKeywordsMatch: usedMode == SearchModeSemantic,
 						// Neighbor, parent and related chunks came back as
@@ -796,6 +797,7 @@ func (t *SearchKnowledgeTool) concurrentSearchByTargets(
 						KnowledgeIDs:         st.KnowledgeIDs,
 						TagIDs:               st.TagIDs,
 						ScopeTagIDs:          st.ScopeTagIDs,
+						AuditMode:            types.AuditModeFromContext(ctx),
 						DisableVectorMatch:   usedMode == SearchModeKeyword,
 						DisableKeywordsMatch: usedMode == SearchModeSemantic,
 						// Neighbor, parent and related chunks came back as

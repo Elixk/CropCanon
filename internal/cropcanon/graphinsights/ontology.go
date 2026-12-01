@@ -224,6 +224,19 @@ func IsValidNodeType(t NodeType) bool {
 	return false
 }
 
+// IsKnownNonAgronomicTag reports whether raw is a general-domain NER label
+// (such as Person or Organization) that must be rejected rather than inferred
+// into an agronomic node type from surrounding context keywords.
+func IsKnownNonAgronomicTag(raw string) bool {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "person", "author", "researcher", "organization", "company", "institution",
+		"university", "journal", "publisher", "email", "funding", "grant", "website":
+		return true
+	default:
+		return false
+	}
+}
+
 // IsValidEdgeType reports whether t is one of the 6 canonical directed edge types.
 func IsValidEdgeType(t EdgeType) bool {
 	for _, valid := range canonicalEdgeTypes {

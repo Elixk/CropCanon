@@ -32,29 +32,34 @@ func TestPostgresMigrationsServeAgentHistory(t *testing.T) {
 	root := sqliteRepoRoot(t)
 	chdirAndRestore(t, root)
 
-	require.NoError(t, RunMigrationsWithOptions(dsn, MigrationOptions{}))
-
 	db, err := sql.Open("postgres", dsn)
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = db.Close() })
 
-	var version int
-	var dirty bool
-	require.NoError(t, db.QueryRow("SELECT version, dirty FROM schema_migrations").Scan(&version, &dirty))
-	require.Equal(t, latestVersionedMigration(t, root), version)
-	require.False(t, dirty)
-	requirePostgresIndexValid(t, db)
-
-	// Down and up again: DROP/CREATE INDEX CONCURRENTLY through golang-migrate.
+	// 1. Explicitly migrate to 000106, verify CONCURRENTLY index creation, step down
+	// to 000105 to verify DROP INDEX CONCURRENTLY, and step back up to 000106.
 	m, err := migrate.New("file://migrations/versioned", dsn)
 	require.NoError(t, err)
 	t.Cleanup(func() { _, _ = m.Close() })
+	require.NoError(t, ignoreNoChange(m.Migrate(106)))
+	requirePostgresIndexValid(t, db)
+
 	require.NoError(t, m.Steps(-1))
 	var indexes int
 	require.NoError(t, db.QueryRow(
 		"SELECT count(*) FROM pg_class WHERE relname = 'idx_messages_session_created_id'").Scan(&indexes))
 	require.Zero(t, indexes, "the down migration drops the index")
 	require.NoError(t, m.Steps(1))
+	requirePostgresIndexValid(t, db)
+
+	// 2. Migrate all the way up to the latest versioned migration (e.g., 000135) cleanly.
+	require.NoError(t, RunMigrationsWithOptions(dsn, MigrationOptions{}))
+
+	var version int
+	var dirty bool
+	require.NoError(t, db.QueryRow("SELECT version, dirty FROM schema_migrations").Scan(&version, &dirty))
+	require.Equal(t, latestVersionedMigration(t, root), version)
+	require.False(t, dirty)
 	requirePostgresIndexValid(t, db)
 
 	ctx := context.Background()

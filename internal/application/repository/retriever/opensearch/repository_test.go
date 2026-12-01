@@ -400,13 +400,19 @@ func TestRetrieveFilters_RejectsJSONFragmentInjection(t *testing.T) {
 
 func TestRetrieveFilters_AppliesExcludeKnowledgeIDs(t *testing.T) {
 	t.Parallel()
-	f := &retrieveFilters{ExcludeKnowledgeIDs: []string{"k1", "k2"}}
+	f := fromParams(types.RetrieveParams{
+		ExcludeKnowledgeIDs: []string{"k1", "k2"},
+		ExcludeTagIDs:       []string{types.DefaultParseRiskTagID},
+	})
 	body, err := buildKNNQuery([]float32{0.1}, 5, 0, f)
 	if err != nil {
 		t.Fatalf("buildKNNQuery: %v", err)
 	}
 	if !strings.Contains(string(body), `"knowledge_id"`) {
 		t.Errorf("must_not.terms.knowledge_id missing from query body: %s", body)
+	}
+	if !strings.Contains(string(body), `"tag_id":["parse_risk"]`) {
+		t.Errorf("must_not.terms.tag_id missing from query body: %s", body)
 	}
 }
 
