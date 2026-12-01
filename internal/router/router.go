@@ -327,7 +327,7 @@ func NewRouter(params RouterParams) *gin.Engine {
 		if params.SystemHandler != nil {
 			params.SystemHandler.BindDeploymentCapabilities(deploymentCapabilitiesFromRouter(params))
 		}
-		RegisterSystemRoutes(v1, params.SystemHandler, rbacGuards)
+		registerSystemRoutes(v1, params.SystemHandler, rbacGuards, !isCropCanon)
 		RegisterSystemAdminRoutes(v1, params.SystemHandler, params.AuditLogHandler, rbacGuards)
 		RegisterMCPServiceRoutes(v1, params.MCPServiceHandler, params.MCPCredentialsHandler, params.MCPOAuthHandler, rbacGuards)
 		RegisterWebSearchRoutes(v1, params.WebSearchHandler, rbacGuards)

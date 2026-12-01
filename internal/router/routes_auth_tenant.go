@@ -252,6 +252,15 @@ func RegisterSystemRoutes(
 	handler *handler.SystemHandler,
 	g *rbacGuards,
 ) {
+	registerSystemRoutes(r, handler, g, true)
+}
+
+func registerSystemRoutes(
+	r *gin.RouterGroup,
+	handler *handler.SystemHandler,
+	g *rbacGuards,
+	includeSandboxRoutes bool,
+) {
 	// JWT-only: this pops a native dialog on the Lite machine. API keys must
 	// not trigger it. Undeclared for the API-key gate, so keys are denied.
 	r.POST("/system/host-project-dir", g.Viewer(), handler.PickHostProjectDir)
@@ -265,7 +274,9 @@ func RegisterSystemRoutes(
 		systemRoutes.POST("/docreader/reconnect", g.Admin(), handler.ReconnectDocReader)
 		systemRoutes.GET("/storage-engine-status", g.Viewer(), handler.GetStorageEngineStatus)
 		systemRoutes.POST("/storage-engine-check", g.Admin(), handler.CheckStorageEngine)
-		systemRoutes.POST("/sandbox-check", g.Admin(), handler.CheckSandboxConfig)
+		if includeSandboxRoutes {
+			systemRoutes.POST("/sandbox-check", g.Admin(), handler.CheckSandboxConfig)
+		}
 	}
 }
 
