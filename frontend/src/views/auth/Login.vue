@@ -1,109 +1,20 @@
 <template>
   <div class="login-layout">
-    <div class="animated-bg">
-      <div class="knowledge-node node-1">
-        <svg class="node-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-          <path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20" />
-          <path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z" />
-        </svg>
-      </div>
-      <div class="knowledge-node node-2">
-        <svg class="node-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-          <path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z" />
-        </svg>
-      </div>
-      <div class="knowledge-node node-3">
-        <svg class="node-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-          <path d="M12 2L2 7l10 5 10-5-10-5z" />
-          <path d="M2 17l10 5 10-5" />
-          <path d="M2 12l10 5 10-5" />
-        </svg>
-      </div>
-      <div class="knowledge-node node-4">
-        <svg class="node-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-          <ellipse cx="12" cy="5" rx="9" ry="3" />
-          <path d="M21 12c0 1.66-4 3-9 3s-9-1.34-9-3" />
-          <path d="M3 5v14c0 1.66 4 3 9 3s9-1.34 9-3V5" />
-        </svg>
-      </div>
-      <div class="knowledge-node node-5">
-        <svg class="node-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-          <circle cx="11" cy="11" r="8" />
-          <path d="m21 21-4.35-4.35" />
-        </svg>
-      </div>
-      <div class="knowledge-node node-6">
-        <svg class="node-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-          <path
-            d="M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16z" />
-          <polyline points="3.27 6.96 12 12.01 20.73 6.96" />
-          <line x1="12" y1="22.08" x2="12" y2="12" />
-        </svg>
-      </div>
-      <div class="knowledge-node node-7">
-        <svg class="node-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-          <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" />
-          <polyline points="14 2 14 8 20 8" />
-        </svg>
-      </div>
-      <div class="knowledge-node node-8">
-        <svg class="node-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-          <path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2" />
-          <circle cx="9" cy="7" r="4" />
-          <path d="M23 21v-2a4 4 0 0 0-3-3.87" />
-          <path d="M16 3.13a4 4 0 0 1 0 7.75" />
-        </svg>
-      </div>
-      <div class="knowledge-node node-9">
-        <svg class="node-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-          <path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z" />
-        </svg>
-      </div>
-      <div class="knowledge-node node-10">
-        <svg class="node-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-          <circle cx="12" cy="12" r="3" />
-          <path
-            d="M12 1v6m0 6v6M5.64 5.64l4.24 4.24m4.24 4.24l4.24 4.24M1 12h6m6 0h6M5.64 18.36l4.24-4.24m4.24-4.24l4.24-4.24" />
-        </svg>
-      </div>
-      <div class="knowledge-node node-11">
-        <svg class="node-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-          <path d="M9 11l3 3L22 4" />
-          <path d="M21 12v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11" />
-        </svg>
-      </div>
-      <div class="knowledge-node node-12">
-        <svg class="node-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-          <polygon
-            points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2" />
-        </svg>
-      </div>
-
-      <svg class="knowledge-lines" viewBox="0 0 100 100" preserveAspectRatio="none">
-        <line class="connection-line line-1" x1="20" y1="15" x2="35" y2="25" />
-        <line class="connection-line line-2" x1="35" y1="25" x2="55" y2="20" />
-        <line class="connection-line line-3" x1="55" y1="20" x2="85" y2="12" />
-        <line class="connection-line line-4" x1="8" y1="35" x2="25" y2="45" />
-        <line class="connection-line line-5" x1="25" y1="45" x2="65" y2="48" />
-        <line class="connection-line line-6" x1="20" y1="60" x2="60" y2="75" />
-        <line class="connection-line line-7" x1="20" y1="15" x2="20" y2="60" />
-        <line class="connection-line line-8" x1="55" y1="20" x2="45" y2="50" />
-        <line class="connection-line line-9" x1="65" y1="48" x2="90" y2="38" />
-        <line class="connection-line line-10" x1="40" y1="70" x2="75" y2="80" />
-        <line class="connection-line line-11" x1="35" y1="25" x2="25" y2="45" />
-        <line class="connection-line line-12" x1="75" y1="30" x2="65" y2="48" />
-      </svg>
+    <!-- Direction B: 桌面端植物学典藏铜版画背景视窗 (>= 960px) -->
+    <div class="cc-botanical-plate" aria-hidden="true">
+      <img :src="botanicalPlate" alt="" class="cc-botanical-plate__img" />
+      <div class="cc-botanical-plate__veil" />
     </div>
 
-    <!-- Logo - Top Left -->
+    <!-- Brand Mark - Top Left -->
     <a href="https://github.com/Tencent/WeKnora" target="_blank" class="header-logo" :title="$t('common.github')">
-      <img src="@/assets/img/weknora.png" alt="WeKnora" class="logo-image" />
+      <CropCanonBrandMark />
     </a>
 
     <!-- Header Links - Top Right -->
     <div class="header-links">
-      <a href="https://weknora.weixin.qq.com" target="_blank" class="header-link" :title="$t('common.website')">
-        <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"
+      <a href="https://weknora.weixin.qq.com" target="_blank" class="header-link cc-pressable" :title="$t('common.website')">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"
           stroke-linecap="round">
           <circle cx="12" cy="12" r="10" />
           <line x1="2" y1="12" x2="22" y2="12" />
@@ -112,8 +23,8 @@
         <span class="link-text">{{ $t('common.website') }}</span>
       </a>
 
-      <a href="https://github.com/Tencent/WeKnora" target="_blank" class="header-link" :title="$t('common.info')">
-        <svg width="17" height="17" viewBox="0 0 24 24" fill="currentColor">
+      <a href="https://github.com/Tencent/WeKnora" target="_blank" class="header-link cc-pressable" :title="$t('common.info')">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor">
           <path
             d="M12 0C5.37 0 0 5.37 0 12c0 5.31 3.435 9.795 8.205 11.385.6.105.825-.255.825-.57 0-.285-.015-1.23-.015-2.235-3.015.555-3.795-.735-4.035-1.41-.135-.345-.72-1.41-1.23-1.695-.42-.225-1.02-.78-.015-.795.945-.015 1.62.87 1.845 1.23 1.08 1.815 2.805 1.305 3.495.99.105-.78.42-1.305.765-1.605-2.67-.3-5.46-1.335-5.46-5.925 0-1.305.465-2.385 1.23-3.225-.12-.3-.54-1.53.12-3.18 0 0 1.005-.315 3.3 1.23.96-.27 1.98-.405 3-.405s2.04.135 3 .405c2.295-1.56 3.3-1.23 3.3-1.23.66 1.65.24 2.88.12 3.18.765.84 1.23 1.905 1.23 3.225 0 4.605-2.805 5.625-5.475 5.925.435.375.81 1.095.81 2.22 0 1.605-.015 2.895-.015 3.3 0 .315.225.69.825.57A12.02 12.02 0 0 0 24 12c0-6.63-5.37-12-12-12z" />
         </svg>
@@ -121,7 +32,7 @@
       </a>
 
       <div class="language-switch">
-        <button @click="toggleLanguageMenu" class="header-link" :title="currentLangOption?.label">
+        <button type="button" @click="toggleLanguageMenu" class="header-link cc-pressable" :title="currentLangOption?.label">
           <span class="lang-flag-icon">{{ currentLangOption?.flag }}</span>
           <span class="link-text">{{ currentLangOption?.shortLabel }}</span>
           <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"
@@ -144,15 +55,20 @@
 
     <!-- Left Showcase Section -->
     <div class="showcase-section">
-      <div class="showcase-content">
-        <p class="showcase-subtitle">{{ $t('platform.subtitle') }}</p>
-        <p class="showcase-description">{{ $t('platform.description') }}</p>
+      <div class="showcase-content cc-enter">
+        <div class="showcase-plate-card">
+          <img :src="botanicalPlate" alt="" class="showcase-plate-card__img" aria-hidden="true" />
+          <div class="showcase-plate-card__overlay">
+            <p class="showcase-subtitle cc-serif-title">{{ $t('platform.subtitle') }}</p>
+            <p class="showcase-description">{{ $t('platform.description') }}</p>
 
-        <div class="feature-tags">
-          <span class="tag">{{ $t('platform.rag') }}</span>
-          <span class="tag">{{ $t('platform.agent') }}</span>
-          <span class="tag">{{ $t('platform.wiki') }}</span>
-          <span class="tag">{{ $t('platform.hybridSearch') }}</span>
+            <div class="feature-tags">
+              <span class="tag">{{ $t('platform.rag') }}</span>
+              <span class="tag">{{ $t('platform.agent') }}</span>
+              <span class="tag">{{ $t('platform.wiki') }}</span>
+              <span class="tag">{{ $t('platform.hybridSearch') }}</span>
+            </div>
+          </div>
         </div>
 
         <!-- Swiper Carousel -->
@@ -174,7 +90,7 @@
 
     <!-- Right Form Section -->
     <div class="form-section">
-      <div class="form-panel">
+      <div class="form-panel cc-enter-stagger-1">
         <!-- Login Card -->
         <div class="form-card" v-if="!isRegisterMode">
           <!-- 登录已有账号时保留邀请上下文。 -->
@@ -193,7 +109,10 @@
             {{ inviteLookupError }}
           </div>
           <div class="form-header">
-            <h2 class="form-title">{{ $t('auth.login') }}</h2>
+            <div class="form-brand-mark">
+              <CropCanonBrandMark compact />
+            </div>
+            <h2 class="form-title cc-serif-title">{{ $t('auth.login') }}</h2>
             <p class="form-welcome">{{ $t('auth.subtitle') }}</p>
             <p v-if="registrationEnabled" class="form-hint">{{ $t('auth.loginHint') }}</p>
           </div>
@@ -211,7 +130,7 @@
                   autocomplete="current-password" size="large" :disabled="loading" @enter="handleLogin" />
               </t-form-item>
 
-              <t-button type="submit" theme="primary" size="large" block :loading="loading" class="submit-button">
+              <t-button type="submit" theme="primary" size="large" block :loading="loading" class="submit-button cc-pressable">
                 {{ loading ? $t('auth.loggingIn') : $t('auth.login') }}
               </t-button>
 
@@ -219,7 +138,7 @@
                 <div class="register-cta__divider">
                   <span>{{ $t('auth.firstTime') }}</span>
                 </div>
-                <t-button theme="default" variant="outline" size="large" block class="register-cta__button"
+                <t-button theme="default" variant="outline" size="large" block class="register-cta__button cc-pressable"
                   :disabled="loading" @click="toggleMode">
                   {{ $t('auth.createAccount') }}
                 </t-button>
@@ -230,7 +149,7 @@
               </div>
 
               <t-button v-if="oidcEnabled" theme="default" size="large" block :loading="oidcLoading" :disabled="loading"
-                class="oidc-button" @click="handleOIDCLogin">
+                class="oidc-button cc-pressable" @click="handleOIDCLogin">
                 {{ oidcLoading ? $t('auth.redirectingToOIDC') : oidcLoginText }}
               </t-button>
             </t-form>
@@ -274,7 +193,10 @@
             {{ inviteLookupError }}
           </div>
           <div class="form-header">
-            <h2 class="form-title">{{ $t('auth.createAccount') }}</h2>
+            <div class="form-brand-mark">
+              <CropCanonBrandMark compact />
+            </div>
+            <h2 class="form-title cc-serif-title">{{ $t('auth.createAccount') }}</h2>
             <p class="form-subtitle">{{ $t('auth.registerSubtitle') }}</p>
           </div>
 
@@ -302,7 +224,7 @@
                   @enter="handleRegister" />
               </t-form-item>
 
-              <t-button type="submit" theme="primary" size="large" block :loading="loading" class="submit-button">
+              <t-button type="submit" theme="primary" size="large" block :loading="loading" class="submit-button cc-pressable">
                 {{ loading ? $t('auth.registering') : $t('auth.register') }}
               </t-button>
             </t-form>
@@ -340,6 +262,8 @@
 import { ref, reactive, nextTick, onMounted, onBeforeUnmount, computed } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { MessagePlugin } from 'tdesign-vue-next'
+import CropCanonBrandMark from '@/components/cropcanon/CropCanonBrandMark.vue'
+import botanicalPlate from '@/assets/cropcanon/botanical-studio-plate.jpg'
 import { useRoleLabel } from '@/composables/useRoleLabel'
 import { notifyLoginSuccess } from '@/utils/loginNotify'
 import { canRegister } from './registrationPolicy'
@@ -830,229 +754,48 @@ onMounted(async () => {
   display: flex;
   width: 100%;
   min-height: 100%;
-  overflow: hidden;
+  overflow-x: hidden;
+  overflow-y: auto;
   position: relative;
-  background: linear-gradient(225deg, #022c22 0%, #064e3b 15%, #065f46 25%, #047857 38%, #059669 50%, #07C05F 65%, #10B981 78%, #34D399 90%, #6EE7B7 100%);
-
-  &::before {
-    content: '';
-    position: absolute;
-    top: 0;
-    left: 0;
-    right: 0;
-    bottom: 0;
-    background: radial-gradient(circle at 20% 50%, rgba(255, 255, 255, 0.06) 0%, transparent 50%),
-      radial-gradient(circle at 80% 50%, rgba(255, 255, 255, 0.04) 0%, transparent 50%);
-    pointer-events: none;
-  }
+  background: linear-gradient(155deg, var(--cc-backdrop-start) 0%, var(--cc-backdrop-end) 100%);
+  color: var(--cc-ink-1);
 }
 
-.animated-bg {
+.cc-botanical-plate {
+  display: none;
   position: absolute;
-  top: 0;
-  left: 0;
-  right: 0;
-  bottom: 0;
+  inset: 0;
   pointer-events: none;
-  z-index: 1;
+  z-index: 0;
   overflow: hidden;
-  contain: strict;
 }
 
-.knowledge-node {
-  position: absolute;
-  width: 40px;
-  height: 40px;
-  border-radius: 50%;
-  background: rgba(255, 255, 255, 0.15);
-  border: 2px solid rgba(255, 255, 255, 0.3);
-  box-shadow:
-    0 0 15px rgba(255, 255, 255, 0.35),
-    0 0 30px rgba(16, 185, 129, 0.2),
-    inset 0 0 8px rgba(255, 255, 255, 0.1);
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  animation: nodePulse 5s infinite ease-in-out;
-  will-change: transform, opacity;
-}
-
-.node-icon {
-  width: 20px;
-  height: 20px;
-  color: rgba(255, 255, 255, 0.9);
-}
-
-.node-1 {
-  top: 15%;
-  left: 20%;
-  animation-delay: 0s;
-}
-
-.node-2 {
-  top: 25%;
-  left: 35%;
-  animation-delay: 0.5s;
-}
-
-.node-3 {
-  top: 20%;
-  left: 55%;
-  animation-delay: 1s;
-}
-
-.node-4 {
-  top: 30%;
-  left: 75%;
-  animation-delay: 1.5s;
-}
-
-.node-5 {
-  top: 45%;
-  left: 25%;
-  animation-delay: 2s;
-}
-
-.node-6 {
-  top: 50%;
-  left: 45%;
-  animation-delay: 2.5s;
-}
-
-.node-7 {
-  top: 48%;
-  left: 65%;
-  animation-delay: 3s;
-}
-
-.node-8 {
-  top: 60%;
-  left: 20%;
-  animation-delay: 0.3s;
-}
-
-.node-9 {
-  top: 12%;
-  right: 15%;
-  animation-delay: 1.8s;
-}
-
-.node-10 {
-  top: 38%;
-  right: 10%;
-  animation-delay: 2.3s;
-}
-
-.node-11 {
-  top: 70%;
-  left: 40%;
-  animation-delay: 0.8s;
-}
-
-.node-12 {
-  top: 65%;
-  left: 80%;
-  animation-delay: 1.3s;
-}
-
-@keyframes nodePulse {
-
-  0%,
-  100% {
-    transform: scale(1);
-    opacity: 0.65;
-  }
-
-  50% {
-    transform: scale(1.08);
-    opacity: 0.9;
-  }
-}
-
-.knowledge-lines {
-  position: absolute;
-  top: 0;
-  left: 0;
+.cc-botanical-plate__img {
   width: 100%;
   height: 100%;
-  opacity: 0.35;
+  object-fit: cover;
+  opacity: 0.14;
+  filter: saturate(0.88);
 }
 
-.connection-line {
-  stroke: rgba(255, 255, 255, 0.5);
-  stroke-width: 1.5;
-  stroke-dasharray: 6, 3;
-  stroke-linecap: round;
-  animation: lineFlow 10s infinite linear;
-  will-change: stroke-dashoffset;
+.cc-botanical-plate__veil {
+  position: absolute;
+  inset: 0;
+  background: radial-gradient(
+      circle at 26% 48%,
+      color-mix(in srgb, var(--cc-sage-well) 60%, transparent) 0%,
+      color-mix(in srgb, var(--cc-backdrop-end) 92%, transparent) 68%
+    ),
+    linear-gradient(
+      90deg,
+      color-mix(in srgb, var(--cc-backdrop-start) 40%, transparent) 0%,
+      color-mix(in srgb, var(--cc-backdrop-end) 90%, transparent) 58%
+    );
 }
 
-.line-1 {
-  animation-delay: 0s;
-}
-
-.line-2 {
-  animation-delay: 0.5s;
-}
-
-.line-3 {
-  animation-delay: 1s;
-}
-
-.line-4 {
-  animation-delay: 0.3s;
-}
-
-.line-5 {
-  animation-delay: 0.8s;
-}
-
-.line-6 {
-  animation-delay: 1.3s;
-}
-
-.line-7 {
-  animation-delay: 1.8s;
-}
-
-.line-8 {
-  animation-delay: 2.3s;
-}
-
-.line-9 {
-  animation-delay: 0.2s;
-}
-
-.line-10 {
-  animation-delay: 0.7s;
-}
-
-.line-11 {
-  animation-delay: 0.9s;
-}
-
-.line-12 {
-  animation-delay: 1.5s;
-}
-
-@keyframes lineFlow {
-  0% {
-    stroke-dashoffset: 0;
-  }
-
-  100% {
-    stroke-dashoffset: 18;
-  }
-}
-
-@media (prefers-reduced-motion: reduce) {
-  .knowledge-node {
-    animation: none;
-    opacity: 0.65;
-  }
-
-  .connection-line {
-    animation: none;
+@media (min-width: 960px) {
+  .cc-botanical-plate {
+    display: block;
   }
 }
 
@@ -1060,54 +803,86 @@ onMounted(async () => {
 .showcase-section {
   flex: 0 0 52%;
   display: flex;
-  align-items: flex-end;
-  padding: 100px 30px 100px 50px;
+  align-items: center;
+  justify-content: center;
+  padding: 96px 32px 64px 56px;
   box-sizing: border-box;
   position: relative;
+  z-index: 2;
 }
 
 .showcase-content {
   width: 100%;
-  max-width: 600px;
-  position: relative;
-  z-index: 2;
+  max-width: 580px;
   display: flex;
   flex-direction: column;
-  margin-bottom: 60px;
+  gap: var(--app-space-6);
+}
+
+.showcase-plate-card {
+  position: relative;
+  border-radius: var(--cc-radius-panel);
+  overflow: hidden;
+  min-height: 248px;
+  display: flex;
+  align-items: flex-end;
+  background: var(--td-brand-color-7);
+  box-shadow: var(--cc-shadow-panel);
+  border: 1px solid var(--cc-hairline-strong);
+}
+
+.showcase-plate-card__img {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  opacity: 0.65;
+}
+
+.showcase-plate-card__overlay {
+  position: relative;
+  z-index: 1;
+  width: 100%;
+  padding: var(--app-space-6) var(--app-space-6) var(--app-space-5);
+  background: linear-gradient(
+    180deg,
+    color-mix(in srgb, var(--td-brand-color-9) 24%, transparent) 0%,
+    color-mix(in srgb, var(--td-brand-color-9) 88%, transparent) 62%,
+    color-mix(in srgb, var(--td-brand-color-10) 94%, transparent) 100%
+  );
 }
 
 .showcase-subtitle {
-  margin-top: 0;
-  font-size: 22px;
-  color: rgba(255, 255, 255, 0.95);
-  margin: 0 0 8px 0;
-  font-family: var(--app-font-family);
+  margin: 0 0 var(--app-space-2) 0;
+  font-size: var(--app-text-3xl);
+  color: var(--cc-on-brand);
   line-height: 1.4;
-  font-weight: 500;
 }
 
 .showcase-description {
-  font-size: var(--app-text-lg);
-  color: rgba(255, 255, 255, 0.8);
-  margin: 0 0 28px 0;
+  margin: 0 0 var(--app-space-4) 0;
+  font-size: var(--app-text-base);
+  color: var(--cc-on-brand-sub);
   font-family: var(--app-font-family);
-  line-height: 1.5;
+  line-height: 1.6;
 }
 
 .feature-tags {
   display: flex;
-  gap: 12px;
-  margin-bottom: 40px;
+  gap: var(--app-space-2);
   flex-wrap: wrap;
 }
 
 .tag {
-  display: inline-block;
-  padding: 8px 20px;
-  background: rgba(255, 255, 255, 0.2);
-  border-radius: 20px;
-  color: var(--td-text-color-anti);
-  font-size: var(--app-text-base);
+  display: inline-flex;
+  align-items: center;
+  padding: 5px 14px;
+  background: rgba(255, 255, 255, 0.16);
+  border: 1px solid rgba(255, 255, 255, 0.24);
+  border-radius: var(--app-radius-pill);
+  color: var(--cc-on-brand);
+  font-size: var(--app-text-xs);
   font-weight: 500;
   font-family: var(--app-font-family);
 }
@@ -1115,46 +890,50 @@ onMounted(async () => {
 /* Carousel */
 .carousel-container {
   width: 100%;
-  margin-top: 48px;
 }
 
 .screenshot-swiper {
   width: 100%;
-  border-radius: 16px;
+  border-radius: var(--cc-radius-card);
   overflow: hidden;
-  box-shadow: 0 20px 60px rgba(0, 0, 0, 0.3);
-  padding-bottom: 40px;
+  background: var(--cc-card-bg);
+  border: 1px solid var(--cc-hairline);
+  box-shadow: var(--cc-shadow-panel);
+  padding-bottom: 36px;
 
   :deep(.swiper-wrapper) {
-    transition-timing-function: cubic-bezier(0.4, 0, 0.2, 1);
+    transition-timing-function: var(--app-ease-out);
   }
 
   :deep(.swiper-pagination) {
-    bottom: 15px !important;
+    bottom: 12px;
     z-index: 10;
   }
 
   :deep(.swiper-pagination-bullet) {
-    width: 10px;
-    height: 10px;
-    background: rgba(255, 255, 255, 0.5);
-    opacity: 1;
-    transition: all var(--app-motion-slow) ease;
-    margin: 0 6px !important;
+    width: 8px;
+    height: 8px;
+    background: var(--cc-ink-3);
+    opacity: 0.45;
+    margin: 0 5px;
+    transition: opacity var(--app-motion-fast) var(--app-ease-out),
+      width var(--app-motion-base) var(--app-ease-out),
+      background-color var(--app-motion-fast) var(--app-ease-out);
   }
 
   :deep(.swiper-pagination-bullet-active) {
-    background: var(--td-bg-color-container);
-    width: 28px;
-    border-radius: 5px;
+    background: var(--td-brand-color);
+    opacity: 1;
+    width: 24px;
+    border-radius: var(--app-radius-pill);
   }
 }
 
 .slide-content {
   width: 100%;
   height: 100%;
-  background: var(--td-bg-color-container);
-  border-radius: 16px;
+  background: var(--cc-card-bg);
+  border-radius: var(--cc-radius-card);
   overflow: hidden;
   display: flex;
   align-items: center;
@@ -1172,60 +951,53 @@ onMounted(async () => {
 .form-section {
   flex: 0 0 48%;
   display: flex;
-  align-items: flex-end;
+  align-items: center;
   justify-content: center;
-  padding: 112px 50px 100px 30px;
+  padding: 96px 56px 64px 28px;
   box-sizing: border-box;
-  position: relative;
-}
-
-.form-panel {
-  width: 100%;
-  max-width: 480px;
-  margin-bottom: 60px;
   position: relative;
   z-index: 2;
 }
 
+.form-panel {
+  width: 100%;
+  max-width: 460px;
+  position: relative;
+}
+
 .header-logo {
   position: fixed;
-  top: 32px;
-  left: 50px;
+  top: 28px;
+  left: 48px;
   z-index: 100;
-  cursor: pointer;
-
-  .logo-image {
-    width: 120px;
-    height: auto;
-  }
+  text-decoration: none;
 }
 
 .header-links {
   position: fixed;
-  top: 28px;
+  top: 24px;
   right: 28px;
   display: flex;
   align-items: center;
-  gap: 10px;
+  gap: var(--app-space-2);
   z-index: 100;
 }
 
 .header-link {
-  display: flex;
+  display: inline-flex;
   align-items: center;
-  gap: 7px;
-  padding: 9px 15px;
-  border-radius: 20px;
-  background: rgba(255, 255, 255, 0.2);
-  border: 1px solid rgba(255, 255, 255, 0.25);
-  color: var(--td-text-color-anti);
+  gap: 6px;
+  padding: 8px 14px;
+  border-radius: var(--app-radius-pill);
+  background: color-mix(in srgb, var(--cc-card-bg) 88%, transparent);
+  border: 1px solid var(--cc-hairline-strong);
+  color: var(--cc-ink-1);
+  box-shadow: var(--cc-shadow-pill);
   text-decoration: none;
-  font-size: var(--app-text-md);
+  font-size: var(--app-text-sm);
   font-weight: 600;
   font-family: var(--app-font-family);
-  letter-spacing: 0.2px;
   cursor: pointer;
-  position: relative;
 
   svg {
     flex-shrink: 0;
@@ -1234,31 +1006,16 @@ onMounted(async () => {
   .link-text {
     line-height: 1;
   }
-
-  &:hover {
-    background: rgba(255, 255, 255, 0.3);
-    border-color: rgba(255, 255, 255, 0.4);
-    color: var(--td-text-color-anti);
-  }
 }
 
 .language-switch {
   position: relative;
 
   button {
-    background: rgba(255, 255, 255, 0.2);
-    border: 1px solid rgba(255, 255, 255, 0.25);
-    color: var(--td-text-color-anti);
-
     .lang-flag-icon {
-      font-size: var(--app-text-xl);
+      font-size: var(--app-text-base);
       line-height: 1;
       flex-shrink: 0;
-    }
-
-    &:hover {
-      background: rgba(255, 255, 255, 0.3);
-      border-color: rgba(255, 255, 255, 0.4);
     }
 
     svg:last-child {
@@ -1273,10 +1030,10 @@ onMounted(async () => {
   top: calc(100% + 8px);
   right: 0;
   min-width: 160px;
-  background: rgba(255, 255, 255, 0.97);
-  border: 1px solid var(--td-component-stroke);
+  background: var(--cc-card-bg);
+  border: 1px solid var(--cc-hairline-strong);
   border-radius: var(--app-radius-md);
-  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.12);
+  box-shadow: var(--cc-shadow-float);
   overflow: hidden;
   z-index: 1000;
 }
@@ -1289,7 +1046,8 @@ onMounted(async () => {
   cursor: pointer;
   font-size: var(--app-text-md);
   font-family: var(--app-font-family);
-  color: var(--td-text-color-primary);
+  color: var(--cc-ink-1);
+  transition: background-color var(--app-motion-fast) var(--app-ease-out);
 
   .lang-flag {
     font-size: var(--app-text-xl);
@@ -1301,37 +1059,39 @@ onMounted(async () => {
   }
 
   .check-icon {
-    color: var(--td-success-color);
+    color: var(--td-brand-color);
     font-weight: 700;
     font-size: var(--app-text-base);
     flex-shrink: 0;
   }
 
   &:hover {
-    background: var(--td-bg-color-secondarycontainer);
+    background: var(--cc-well-bg);
   }
 
   &.active {
-    background: var(--td-success-color-light);
-    color: var(--td-brand-color-active);
+    background: var(--cc-sage-well);
+    color: var(--td-brand-color);
+    font-weight: 600;
   }
 }
 
 .form-card {
-  background: rgba(255, 255, 255, 0.97);
-  border-radius: 16px;
-  padding: 40px;
-  box-shadow: 0 10px 40px rgba(0, 0, 0, 0.15);
+  background: var(--cc-card-bg);
+  border-radius: var(--cc-radius-panel);
+  padding: var(--app-space-10);
+  box-shadow: var(--cc-shadow-panel);
+  border: 1px solid var(--cc-hairline);
   box-sizing: border-box;
-  border: none;
   width: 100%;
 }
 
-/* Share-link invitation banner. Sits above the register form when the
- * user arrived via /register?token=xxx; gives them confirmation of who
- * invited them before they fill anything in. Subtle, neutral card —
- * the page background is heavily brand-coloured already, so a loud
- * tinted banner clashes; we lean on the form's own surface tokens. */
+.form-brand-mark {
+  display: flex;
+  justify-content: center;
+  margin-bottom: var(--app-space-3);
+}
+
 .invite-banner {
   display: flex;
   align-items: flex-start;
@@ -1339,16 +1099,16 @@ onMounted(async () => {
   padding: 12px 14px;
   margin-bottom: 20px;
   border-radius: var(--app-radius-lg);
-  background: var(--td-bg-color-container-hover);
-  border: 1px solid var(--td-component-stroke);
-  color: var(--td-text-color-primary);
+  background: var(--cc-well-bg);
+  border: 1px solid var(--cc-hairline);
+  color: var(--cc-ink-1);
 }
 
 .invite-banner__icon {
   margin-top: 2px;
   font-size: var(--app-text-2xl);
   flex-shrink: 0;
-  color: var(--td-text-color-secondary);
+  color: var(--cc-ink-2);
 }
 
 .invite-banner__text {
@@ -1362,12 +1122,12 @@ onMounted(async () => {
   font-size: var(--app-text-base);
   font-weight: 600;
   line-height: 1.4;
-  color: var(--td-text-color-primary);
+  color: var(--cc-ink-1);
 }
 
 .invite-banner__hint {
   font-size: var(--app-text-sm);
-  color: var(--td-text-color-secondary);
+  color: var(--cc-ink-2);
   line-height: 1.5;
 }
 
@@ -1380,20 +1140,19 @@ onMounted(async () => {
 
 .form-header {
   text-align: center;
-  margin-bottom: 32px;
+  margin-bottom: 28px;
 }
 
 .form-title {
   font-size: var(--app-text-4xl);
-  font-weight: 600;
-  color: var(--td-text-color-primary);
+  color: var(--cc-ink-1);
   margin: 0 0 6px 0;
-  font-family: var(--app-font-family);
 }
 
-.form-welcome {
+.form-welcome,
+.form-subtitle {
   font-size: var(--app-text-md);
-  color: var(--td-text-color-secondary);
+  color: var(--cc-ink-2);
   margin: 0;
   font-family: var(--app-font-family);
 }
@@ -1402,15 +1161,13 @@ onMounted(async () => {
   margin: 10px 0 0;
   padding: 8px 12px;
   border-radius: var(--app-radius-md);
-  background: var(--td-success-color-light);
-  color: var(--td-brand-color-active);
-  font-size: 12.5px;
+  background: var(--cc-sage-well);
+  color: var(--cc-sage-ink);
+  font-size: var(--app-text-sm);
   line-height: 1.5;
   font-family: var(--app-font-family);
 }
 
-/* 注册入口：从底部小字链接升级为带分隔线的醒目次级按钮，
-   让首次访客一眼就能找到「创建账户」。 */
 .register-cta {
   margin-top: 8px;
 
@@ -1418,7 +1175,7 @@ onMounted(async () => {
     position: relative;
     text-align: center;
     margin: 4px 0 14px;
-    color: var(--td-text-color-secondary);
+    color: var(--cc-ink-2);
     font-size: var(--app-text-md);
     font-family: var(--app-font-family);
 
@@ -1426,7 +1183,7 @@ onMounted(async () => {
       position: relative;
       z-index: 1;
       padding: 0 12px;
-      background: rgba(255, 255, 255, 0.97);
+      background: var(--cc-card-bg);
     }
 
     &::before {
@@ -1435,7 +1192,7 @@ onMounted(async () => {
       left: 0;
       right: 0;
       top: 50%;
-      border-top: 1px solid var(--td-component-stroke);
+      border-top: 1px solid var(--cc-hairline-strong);
     }
   }
 
@@ -1446,26 +1203,13 @@ onMounted(async () => {
     font-weight: 500;
     border-color: var(--td-brand-color);
     color: var(--td-brand-color);
-
-    &:hover {
-      border-color: var(--td-brand-color-active);
-      color: var(--td-brand-color-active);
-      background: var(--td-success-color-light);
-    }
   }
-}
-
-.form-subtitle {
-  font-size: var(--app-text-md);
-  color: var(--td-text-color-secondary);
-  margin: 0;
-  font-family: var(--app-font-family);
 }
 
 .form-content {
   :deep(.t-form-item__label) {
     font-size: var(--app-text-base);
-    color: var(--td-text-color-primary);
+    color: var(--cc-ink-1);
     font-weight: 500;
     margin-bottom: 8px;
     font-family: var(--app-font-family);
@@ -1474,39 +1218,31 @@ onMounted(async () => {
   }
 
   :deep(.t-input) {
-    border: 1px solid var(--td-component-stroke);
+    border: 1px solid var(--cc-hairline-strong);
     border-radius: var(--app-radius-md);
-    background: var(--td-bg-color-container);
-    transition: all var(--app-motion-base);
+    background: var(--cc-well-bg);
+    transition: border-color var(--app-motion-fast) var(--app-ease-out),
+      background-color var(--app-motion-fast) var(--app-ease-out);
 
     &:focus-within {
       border-color: var(--td-brand-color);
-      box-shadow: 0 0 0 3px color-mix(in srgb, var(--td-brand-color) 10%, transparent);
+      background: var(--cc-card-bg);
+      box-shadow: 0 0 0 3px color-mix(in srgb, var(--td-brand-color) 12%, transparent);
     }
+  }
 
-    &:hover {
-      border-color: var(--td-brand-color);
-    }
+  :deep(.t-input .t-input__inner) {
+    border: none;
+    box-shadow: none;
+    outline: none;
+    background: transparent;
+    font-size: var(--app-text-lg);
+    font-family: var(--app-font-family);
+  }
 
-    .t-input__inner {
-      border: none !important;
-      box-shadow: none !important;
-      outline: none !important;
-      background: transparent;
-      font-size: var(--app-text-lg);
-      font-family: var(--app-font-family);
-
-      &:focus {
-        border: none !important;
-        box-shadow: none !important;
-        outline: none !important;
-      }
-    }
-
-    .t-input__wrap {
-      border: none !important;
-      box-shadow: none !important;
-    }
+  :deep(.t-input .t-input__wrap) {
+    border: none;
+    box-shadow: none;
   }
 
   :deep(.t-form-item) {
@@ -1535,14 +1271,14 @@ onMounted(async () => {
   position: relative;
   margin: 4px 0 6px;
   text-align: center;
-  color: var(--td-text-color-placeholder);
+  color: var(--cc-ink-3);
   font-size: var(--app-text-sm);
 
   span {
     position: relative;
     z-index: 1;
     padding: 0 12px;
-    background: rgba(255, 255, 255, 0.95);
+    background: var(--cc-card-bg);
   }
 
   &::before {
@@ -1551,7 +1287,7 @@ onMounted(async () => {
     left: 0;
     right: 0;
     top: 50%;
-    border-top: 1px solid var(--td-component-stroke);
+    border-top: 1px solid var(--cc-hairline-strong);
   }
 }
 
@@ -1565,30 +1301,23 @@ onMounted(async () => {
 .form-footer {
   text-align: center;
   font-size: var(--app-text-base);
-  color: var(--td-text-color-secondary);
+  color: var(--cc-ink-2);
   font-family: var(--app-font-family);
   margin-top: 16px;
   padding-bottom: 16px;
-  border-bottom: 1px solid var(--td-component-stroke);
+  border-bottom: 1px solid var(--cc-hairline);
 
   .link-button {
     color: var(--td-brand-color);
     text-decoration: none;
     margin-left: 4px;
     font-weight: 500;
-    transition: all var(--app-motion-base);
+    transition: color var(--app-motion-fast) var(--app-ease-out);
 
     &:hover {
-      color: var(--td-brand-color);
       text-decoration: underline;
     }
   }
-}
-
-.login-form-footer {
-  border-bottom: none;
-  padding-bottom: 8px;
-  margin-top: 12px;
 }
 
 .login-features {
@@ -1600,7 +1329,7 @@ onMounted(async () => {
     align-items: center;
     margin-bottom: 12px;
     font-size: var(--app-text-md);
-    color: var(--td-text-color-secondary);
+    color: var(--cc-ink-2);
     font-family: var(--app-font-family);
 
     &:last-child {
@@ -1611,8 +1340,8 @@ onMounted(async () => {
       width: 20px;
       height: 20px;
       border-radius: 50%;
-      background: var(--td-success-color-light);
-      color: var(--td-brand-color-active);
+      background: var(--cc-sage-pill);
+      color: var(--cc-sage-ink);
       display: flex;
       align-items: center;
       justify-content: center;
@@ -1628,32 +1357,38 @@ onMounted(async () => {
   }
 }
 
+@media (hover: hover) and (pointer: fine) {
+  .header-link:hover {
+    border-color: var(--td-brand-color);
+    color: var(--td-brand-color);
+    background: var(--cc-card-bg);
+  }
+
+  .form-content :deep(.t-input:hover) {
+    border-color: var(--td-brand-color);
+  }
+
+  .register-cta__button:hover {
+    border-color: var(--td-brand-color-active);
+    color: var(--td-brand-color-active);
+    background: var(--cc-sage-well);
+  }
+}
+
 /* Responsive Design */
 @media (max-width: 1024px) {
-  .knowledge-node:nth-of-type(n + 13) {
-    display: none;
-  }
-
-  .connection-line:nth-of-type(n + 13) {
-    display: none;
-  }
-
   .showcase-subtitle {
     font-size: var(--app-text-2xl);
   }
 
   .header-logo {
-    top: 26px;
-    left: 40px;
-
-    .logo-image {
-      width: 100px;
-    }
+    top: 22px;
+    left: 28px;
   }
 
   .header-links {
-    top: 22px;
-    right: 22px;
+    top: 20px;
+    right: 20px;
     gap: 8px;
 
     .link-text {
@@ -1661,9 +1396,40 @@ onMounted(async () => {
     }
 
     .header-link {
-      padding: 10px;
+      padding: 9px;
       gap: 0;
     }
+  }
+}
+
+@media (max-width: 959px) {
+  .login-layout {
+    flex-direction: column;
+    padding-top: 68px;
+    box-sizing: border-box;
+  }
+
+  .showcase-section {
+    flex: 0 0 auto;
+    padding: 20px 24px 40px;
+  }
+
+  .showcase-content {
+    max-width: 100%;
+  }
+
+  .form-section {
+    order: -1;
+    flex: 0 0 auto;
+    padding: 20px 24px;
+  }
+
+  .form-card {
+    padding: var(--app-space-6);
+  }
+
+  .form-title {
+    font-size: var(--app-text-3xl);
   }
 }
 
@@ -1674,222 +1440,83 @@ onMounted(async () => {
     box-sizing: border-box;
   }
 
-  .knowledge-node:nth-of-type(n + 9) {
-    display: none;
-  }
-
-  .connection-line:nth-of-type(n + 9) {
-    display: none;
-  }
-
-  .showcase-section {
-    flex: 0 0 auto;
-    min-height: 50vh;
-    padding: 40px 24px;
-  }
-
-  .showcase-content {
-    max-width: 100%;
-  }
-
-  .header-logo {
-    top: 22px;
-    left: 30px;
-
-    .logo-image {
-      width: 80px;
-    }
-  }
-
-  .showcase-subtitle {
-    font-size: var(--app-text-xl);
-    margin-bottom: 24px;
-  }
-
-  .feature-tags {
-    margin-bottom: 24px;
-  }
-
-  .carousel-container {
-    margin-top: 24px;
-  }
-
   .form-section {
     order: -1;
-    flex: 0 0 auto;
-    padding: 24px;
-  }
-
-  .header-links {
-    top: 18px;
-    right: 18px;
-    gap: 8px;
-
-    .link-text {
-      display: inline;
-    }
-
-    .header-link {
-      padding: 8px 12px;
-      font-size: var(--app-text-sm);
-    }
-  }
-
-  .form-card {
-    padding: 32px 24px;
-  }
-
-  .form-title {
-    font-size: 22px;
   }
 }
 
 @media (max-width: 480px) {
-  .animated-bg {
-    display: none;
-  }
-
-  .showcase-section {
-    padding: 32px 20px;
+  .showcase-section,
+  .form-section {
+    padding: 16px;
   }
 
   .header-logo {
-    top: 18px;
-    left: 20px;
-
-    .logo-image {
-      width: 70px;
-    }
-  }
-
-  .showcase-subtitle {
-    font-size: var(--app-text-base);
-  }
-
-  .tag {
-    font-size: var(--app-text-sm);
-    padding: 6px 16px;
-  }
-
-  .form-section {
-    padding: 20px;
+    top: 16px;
+    left: 16px;
   }
 
   .header-links {
     top: 14px;
     right: 14px;
     gap: 6px;
-    flex-wrap: wrap;
 
     .link-text {
       display: none;
     }
-
-    .header-link {
-      padding: 7px 10px;
-      font-size: var(--app-text-xs);
-    }
   }
 
   .form-card {
-    padding: 28px 20px;
-  }
-
-  .form-header {
-    margin-bottom: 24px;
+    padding: var(--app-space-5);
   }
 }
 
 @media (prefers-reduced-motion: reduce) {
-
-  .knowledge-node,
-  .connection-line {
-    animation: none !important;
-    transition: none !important;
-  }
-
-  .animated-bg {
-    display: none;
+  .language-option,
+  .form-content :deep(.t-input),
+  .form-footer .link-button,
+  .screenshot-swiper :deep(.swiper-pagination-bullet) {
+    transition: none;
   }
 }
 </style>
 
 <style lang="less">
-html[theme-mode="dark"] {
-  .login-layout {
-    background: linear-gradient(225deg, #011a14 0%, #032e22 15%, #043a2c 25%, #05503d 38%, #046647 50%, #038a56 65%, #049b60 78%, #06a06a 90%, #07b074 100%);
+html[theme-mode="dark"] .login-layout {
+  .showcase-plate-card {
+    background: var(--cc-rail-bg);
   }
 
-  .knowledge-node {
-    background: rgba(255, 255, 255, 0.1);
-    border-color: rgba(255, 255, 255, 0.2);
-    box-shadow: 0 0 8px rgba(255, 255, 255, 0.15);
+  .showcase-plate-card__overlay {
+    background: linear-gradient(
+      180deg,
+      color-mix(in srgb, var(--cc-backdrop-start) 26%, transparent) 0%,
+      color-mix(in srgb, var(--cc-backdrop-start) 88%, transparent) 62%,
+      color-mix(in srgb, var(--cc-backdrop-start) 96%, transparent) 100%
+    );
   }
 
-  .connection-line {
-    stroke: rgba(255, 255, 255, 0.25);
+  .showcase-subtitle {
+    color: var(--cc-ink-1);
   }
 
-  .header-logo .logo-image {
-    filter: invert(1) hue-rotate(180deg) brightness(1.1);
-  }
-
-  .header-link {
-    background: rgba(255, 255, 255, 0.12);
-    border-color: rgba(255, 255, 255, 0.15);
-
-    &:hover {
-      background: rgba(255, 255, 255, 0.2);
-    }
-  }
-
-  .language-switch button {
-    background: rgba(255, 255, 255, 0.12);
-    border-color: rgba(255, 255, 255, 0.15);
-
-    &:hover {
-      background: rgba(255, 255, 255, 0.2);
-    }
-  }
-
-  .language-dropdown {
-    background: rgba(36, 36, 36, 0.97) !important;
-    border-color: var(--td-component-stroke) !important;
-    box-shadow: 0 4px 16px rgba(0, 0, 0, 0.4) !important;
+  .showcase-description {
+    color: var(--cc-ink-2);
   }
 
   .tag {
-    background: rgba(255, 255, 255, 0.12);
-  }
-
-  .form-card {
-    background: rgba(36, 36, 36, 0.97) !important;
-    box-shadow: 0 10px 40px rgba(0, 0, 0, 0.4) !important;
-  }
-
-  .register-cta__divider span {
-    background: rgba(36, 36, 36, 0.97);
+    background: color-mix(in srgb, var(--cc-card-bg) 56%, transparent);
+    border-color: var(--cc-hairline-strong);
+    color: var(--cc-ink-1);
   }
 
   .form-content .t-input {
-    background: var(--td-bg-color-page) !important;
-    border-color: rgba(255, 255, 255, 0.1) !important;
-
-    &:hover {
-      border-color: var(--td-brand-color) !important;
-    }
-
-    &:focus-within {
-      border-color: var(--td-brand-color) !important;
-    }
+    background: var(--cc-well-bg);
+    border-color: var(--cc-hairline-strong);
   }
 
   .screenshot-swiper .swiper-pagination-bullet-active {
-    background: rgba(255, 255, 255, 0.9) !important;
-  }
-
-  .login-features .feature-icon {
-    background: rgba(6, 176, 77, 0.15);
+    background: var(--td-brand-color);
   }
 }
 </style>

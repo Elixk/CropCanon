@@ -231,9 +231,12 @@ export interface VerificationConflict {
   type: VerificationConflictType | string
   sentence_index?: number
   citation_id?: string
+  citation_ids?: string[]
   detail?: string
   expected?: string
   actual?: string
+  evidence_value?: string
+  claim_value?: string
 }
 
 export interface VerificationResult {
@@ -526,7 +529,7 @@ export interface WikiPromoteQAResponse {
 
 export function promoteQAToWiki(
   payload: WikiPromoteQARequest,
-): Promise<{ success: boolean; data: WikiPromoteQAResponse }> {
+): Promise<WikiPromoteQAResponse | { success?: boolean; data?: WikiPromoteQAResponse }> {
   return post('/api/v1/wiki/promote-qa', payload)
 }
 
@@ -605,7 +608,7 @@ export interface EvaluationCaseResult {
     }>
     verification_status?: string
     verified_citations?: string[]
-    conflicts?: VerificationConflict[]
+    conflicts?: Array<string | VerificationConflict>
     total_latency_ms?: number
   }
 }

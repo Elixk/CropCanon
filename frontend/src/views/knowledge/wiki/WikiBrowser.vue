@@ -209,6 +209,15 @@
                 stats.pending_issues
             }) }}</span>
           </div>
+          <button
+            type="button"
+            class="cc-wiki-lint-trigger cc-pressable"
+            :aria-expanded="showWikiLintDrawer"
+            @click="showWikiLintDrawer = !showWikiLintDrawer"
+          >
+            <t-icon name="check-circle" size="14px" />
+            <span>健康巡检与双链补丁</span>
+          </button>
           <t-input v-model="searchQuery" :placeholder="$t('knowledgeEditor.wikiBrowser.searchPlaceholder')" clearable
             @enter="doSearch" @clear="searchResults = null">
             <template #prefixIcon><t-icon name="search" /></template>
@@ -742,6 +751,24 @@
       </div>
     </t-drawer>
 
+    <!-- CropCanon Wiki Health Lint & Non-Destructive Linkification Drawer -->
+    <t-drawer
+      v-model:visible="showWikiLintDrawer"
+      header="专题 Wiki 健康巡检与双链补丁"
+      size="540px"
+      :footer="false"
+      destroy-on-close
+      class="cc-wiki-lint-drawer"
+    >
+      <WikiLintPanel
+        v-if="showWikiLintDrawer && props.knowledgeBaseId"
+        :kb-id="props.knowledgeBaseId"
+        :can-edit="props.canEdit"
+        @select-slug="handleLintSelectSlug"
+        @rebuilt="handleLintRebuilt"
+      />
+    </t-drawer>
+
     <!-- Revision history drawer -->
     <WikiRevisionDrawer v-model:visible="showRevisionDrawer" :kb-id="props.knowledgeBaseId"
       :slug="selectedPage?.slug || ''" :current-page="selectedPage" :can-edit="props.canEdit"
@@ -822,6 +849,7 @@ import type { ProtectedFileAccessContext } from '@/utils/protectedFileAccess'
 import picturePreview from '@/components/picture-preview.vue'
 import WikiFolderActions from './WikiFolderActions.vue'
 import WikiRevisionDrawer from './WikiRevisionDrawer.vue'
+import WikiLintPanel from '@/components/cropcanon/WikiLintPanel.vue'
 import {
   expandedWikiDirectoryPaths,
   expandWikiDirectoryPath,
@@ -1023,6 +1051,20 @@ useAssistantPageContext(() => {
 })
 const showGlobalIssuesDrawer = ref(false)
 const globalIssues = ref<WikiPageIssue[]>([])
+const showWikiLintDrawer = ref(false)
+
+async function handleLintSelectSlug(slug: string) {
+  if (!slug) return
+  showWikiLintDrawer.value = false
+  await navigateToSlug(slug)
+}
+
+function handleLintRebuilt() {
+  void loadStats()
+  if (selectedPage.value?.slug) {
+    void navigateToSlug(selectedPage.value.slug)
+  }
+}
 const stats = ref<WikiStats | null>(null)
 const graphData = ref<WikiGraphData | null>(null)
 const searchQuery = ref('')
@@ -4145,7 +4187,7 @@ function renderGraph(opts: RenderGraphOpts = {}) {
     line.setAttribute('stroke-opacity', graphEdgeOpacity)
     line.setAttribute('stroke-linecap', 'round')
     if (showArrows.value) line.setAttribute('marker-end', 'url(#arrow-end)')
-    line.style.transition = 'stroke 0.2s, stroke-width 0.2s, stroke-opacity 0.2s'
+    line.style.transition = 'stroke var(--app-motion-base), stroke-width var(--app-motion-base), stroke-opacity var(--app-motion-base)'
     if (bidir && showArrows.value) {
       line.setAttribute('marker-start', 'url(#arrow-start)')
     }
@@ -4191,7 +4233,7 @@ function renderGraph(opts: RenderGraphOpts = {}) {
     expansionRing.setAttribute('stroke-dasharray', '3 3')
     expansionRing.setAttribute('pointer-events', 'none')
     expansionRing.style.opacity = showExpansionRing ? '0.55' : '0'
-    expansionRing.style.transition = 'opacity 0.2s'
+    expansionRing.style.transition = 'opacity var(--app-motion-base)'
     expansionRing.classList.add('node-expansion-ring')
     g.appendChild(expansionRing)
 
@@ -4217,7 +4259,7 @@ function renderGraph(opts: RenderGraphOpts = {}) {
     activeRing.setAttribute('stroke', nodeColorMap[n.type] || '#8c8c8c')
     activeRing.setAttribute('stroke-width', '2')
     activeRing.style.opacity = '0'
-    activeRing.style.transition = 'opacity 0.2s'
+    activeRing.style.transition = 'opacity var(--app-motion-base)'
     activeRing.classList.add('node-active-ring')
     g.appendChild(activeRing)
 
@@ -4228,7 +4270,7 @@ function renderGraph(opts: RenderGraphOpts = {}) {
     circle.setAttribute('stroke-width', '1.5')
     circle.classList.add('node-circle')
     // circle.setAttribute('filter', 'url(#node-shadow)')
-    circle.style.transition = 'r 0.2s, stroke-width 0.2s, opacity 0.2s'
+    circle.style.transition = 'r var(--app-motion-base), stroke-width var(--app-motion-base), opacity var(--app-motion-base)'
     g.appendChild(circle)
 
     // Text label wrapper for better readability
@@ -4260,7 +4302,7 @@ function renderGraph(opts: RenderGraphOpts = {}) {
       bloomBtn = document.createElementNS('http://www.w3.org/2000/svg', 'g')
       bloomBtn.classList.add('node-bloom-btn')
       bloomBtn.style.opacity = '0'
-      bloomBtn.style.transition = 'opacity 0.15s'
+      bloomBtn.style.transition = 'opacity var(--app-motion-fast)'
       bloomBtn.style.pointerEvents = 'none' // lit up only on hover
       bloomBtn.style.cursor = 'pointer'
       // Position at 45° up-right of the node center, just past the
@@ -5431,7 +5473,7 @@ onUnmounted(() => {
       right: 2px;
       bottom: 1px;
       height: 2px;
-      border-radius: 2px 2px 0 0;
+      border-radius: var(--app-radius-xs) var(--app-radius-xs) 0 0;
       background: var(--td-brand-color);
     }
   }
@@ -5577,7 +5619,8 @@ onUnmounted(() => {
 
   :deep(.wiki-folder-action-btn) {
     border-radius: var(--app-radius-xs);
-    transition: all var(--app-motion-base) ease;
+    transition: background-color var(--app-motion-base) var(--app-ease-out),
+      color var(--app-motion-base) var(--app-ease-out);
 
     .t-icon {
       font-size: var(--app-text-base);
@@ -5816,7 +5859,8 @@ onUnmounted(() => {
   padding: 4px 8px;
   margin-left: -8px;
   border-radius: var(--app-radius-xs);
-  transition: all var(--app-motion-fast);
+  transition: color var(--app-motion-fast) var(--app-ease-out),
+    background-color var(--app-motion-fast) var(--app-ease-out);
 
   &:hover {
     color: var(--td-brand-color);
@@ -5833,7 +5877,7 @@ onUnmounted(() => {
 
 .wiki-reader-title {
   margin: 0;
-  font-size: 26px;
+  font-size: var(--app-text-4xl);
   font-weight: 600;
   line-height: 1.3;
   color: var(--td-text-color-primary);
@@ -5880,7 +5924,7 @@ onUnmounted(() => {
   width: 100%;
 
   :deep(.t-input__inner) {
-    font-size: 22px;
+    font-size: var(--app-text-3xl);
     font-weight: 600;
     line-height: 1.35;
     padding: 10px 12px;
@@ -6177,7 +6221,7 @@ onUnmounted(() => {
 
     &:hover {
       border-bottom-style: solid;
-      text-decoration: none !important;
+      text-decoration: none;
     }
   }
 
@@ -6279,7 +6323,7 @@ onUnmounted(() => {
 
   &:hover {
     border-bottom-style: solid;
-    text-decoration: none !important;
+    text-decoration: none;
   }
 }
 
@@ -6560,10 +6604,10 @@ span.graph-focus-name {
   background: var(--td-bg-color-container);
 }
 
-.help-glyph-icon {
-  font-size: var(--app-text-base) !important;
+.wiki-graph-help-trigger .help-glyph-icon {
+  font-size: var(--app-text-base);
   font-weight: 600;
-  line-height: 14px !important;
+  line-height: 14px;
   text-align: center;
   width: 14px;
   color: inherit;
@@ -6634,8 +6678,8 @@ span.graph-focus-name {
   box-shadow: -4px 0 16px rgba(0, 0, 0, 0.08);
 }
 
-.graph-search-select {
-  background: var(--td-bg-color-container) !important;
+.wiki-graph-search .graph-search-select {
+  background: var(--td-bg-color-container);
   opacity: 0.95;
 }
 
@@ -6717,7 +6761,7 @@ span.graph-focus-name {
 
   &.clickable {
     cursor: pointer;
-    transition: all var(--app-motion-fast);
+    transition: color var(--app-motion-fast) var(--app-ease-out);
 
     &:hover {
       color: var(--td-text-color-primary);
@@ -6771,7 +6815,7 @@ span.graph-focus-name {
   color: var(--td-text-color-secondary);
   cursor: pointer;
   user-select: none;
-  transition: all var(--app-motion-fast);
+  transition: color var(--app-motion-fast) var(--app-ease-out);
 
   &:hover {
     color: var(--td-brand-color);
@@ -7018,6 +7062,43 @@ span.graph-focus-name {
 
   &:hover {
     opacity: 0.8;
+  }
+}
+
+.cc-wiki-lint-trigger {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: var(--app-space-1);
+  width: 100%;
+  padding: 6px 12px;
+  border: 1px solid var(--cc-hairline-strong);
+  border-radius: var(--app-radius-pill);
+  background: var(--cc-sage-well);
+  color: var(--cc-sage-ink);
+  font-family: var(--app-font-family);
+  font-size: var(--app-text-xs);
+  font-weight: 600;
+  cursor: pointer;
+  transition: background-color var(--app-motion-fast) var(--app-ease-out), transform var(--app-motion-fast) var(--app-ease-out);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .cc-wiki-lint-trigger:hover {
+    background: var(--cc-sage-pill);
+    transform: translateY(-1px);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .legend-item.clickable,
+  .legend-action,
+  .cc-wiki-lint-trigger {
+    transition: none;
+  }
+
+  .cc-wiki-lint-trigger:hover {
+    transform: none;
   }
 }
 </style>

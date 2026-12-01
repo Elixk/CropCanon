@@ -57,6 +57,19 @@ import { useUploadConfirmStore, type UploadConfirmResult } from '@/stores/upload
 import { useUploadTasksStore } from '@/stores/uploadTasks';
 import WikiBrowser from './wiki/WikiBrowser.vue';
 import ImageGallery from './gallery/ImageGallery.vue';
+import KnowledgeAuditFilterBar from './components/KnowledgeAuditFilterBar.vue';
+import ParseRiskBadge from '@/components/cropcanon/ParseRiskBadge.vue';
+import PreflightErrorCard from '@/components/cropcanon/PreflightErrorCard.vue';
+import GraphInsightsPanel from '@/components/cropcanon/GraphInsightsPanel.vue';
+import {
+  extractDocumentCropSlug,
+  extractItemPreflightMessage,
+  filterDocumentsByAuditFilters,
+  isDocumentQuarantined,
+  isDocumentSuperseded,
+  type DocumentRiskFilterTab,
+  type DocumentVersionFilterTab,
+} from './components/cropcanonKnowledgeHelpers';
 import { getWikiStats } from '@/api/wiki';
 import {
   isKnowledgeParseInFlight,
@@ -128,6 +141,13 @@ const kbViewTabs = computed(() => {
       { key: 'wiki', icon: 'book-open', label: 'Wiki', tip: indexing ? wikiIndexingTip.value : t(`${w}.tabWikiTip`), indexing },
       { key: 'graph', icon: 'relation', label: t(`${w}.tabGraph`), tip: indexing ? wikiIndexingTip.value : t(`${w}.tabGraphTip`), indexing },
     )
+  } else if (!isFAQ.value) {
+    tabs.push({
+      key: 'graph',
+      icon: 'relation',
+      label: t(`${w}.tabGraph`),
+      tip: '农学有向本体图谱、Louvain 跨社区空白与 HippoRAG-2 段落排序',
+    })
   }
   tabs.push({ key: 'gallery', icon: 'image', label: t(`${w}.tabGallery`), tip: t(`${w}.tabGalleryTip`) })
   return tabs
@@ -135,12 +155,14 @@ const kbViewTabs = computed(() => {
 const shownKbTab = computed<KbTab>(() =>
   kbViewTabs.value.some((tab) => tab.key === activeKbTab.value) ? activeKbTab.value : 'documents',
 )
+const graphSubMode = ref<'insights' | 'wiki'>(route.query.slug ? 'wiki' : 'insights')
 const onWikiStatusChange = (payload: { pendingTasks: number; isActive: boolean; pendingIssues: number }) => {
   wikiStatus.value = payload
 }
 const onViewWikiInGraph = async (slug: string) => {
   // Write tab+slug first so the activeKbTab watcher's later replace
   // (which spreads route.query) preserves slug instead of clobbering it.
+  graphSubMode.value = 'wiki'
   await router.replace({ query: { ...route.query, tab: 'graph', slug } })
   activeKbTab.value = 'graph'
 }
@@ -2446,6 +2468,50 @@ const handleKBEditorSuccess = (kbIdValue: string) => {
     loadKnowledgeBaseInfo(kbIdValue, true);
   }
 };
+
+// CropCanon Slice U3 — ParseRisk Audit Filter, Version & Crop Pills, Preflight Diagnostics
+const riskFilterMode = ref<DocumentRiskFilterTab>('all');
+const versionFilterMode = ref<DocumentVersionFilterTab>('all');
+const selectedCropFilter = ref<string>('');
+const quarantinedDocCount = computed(() =>
+  (cardList.value || []).filter((item) => isDocumentQuarantined(item)).length,
+);
+const cleanDocCount = computed(() =>
+  Math.max(0, (cardList.value || []).length - quarantinedDocCount.value),
+);
+const supersededDocCount = computed(() =>
+  (cardList.value || []).filter((item) => isDocumentSuperseded(item)).length,
+);
+const cropDocCounts = computed<Record<string, number>>(() => {
+  const counts: Record<string, number> = {};
+  for (const item of cardList.value || []) {
+    const slug = extractDocumentCropSlug(item);
+    if (slug) counts[slug] = (counts[slug] || 0) + 1;
+  }
+  return counts;
+});
+const hasAuditFilterActive = computed(
+  () =>
+    riskFilterMode.value !== 'all' ||
+    versionFilterMode.value !== 'all' ||
+    Boolean(selectedCropFilter.value),
+);
+const resetAuditFilters = () => {
+  riskFilterMode.value = 'all';
+  versionFilterMode.value = 'all';
+  selectedCropFilter.value = '';
+};
+const displayedCardList = computed(() =>
+  filterDocumentsByAuditFilters(cardList.value || [], {
+    riskTab: riskFilterMode.value,
+    versionTab: versionFilterMode.value,
+    cropSlug: selectedCropFilter.value,
+  }),
+);
+const getItemPreflightMessage = (item: any) => extractItemPreflightMessage(item);
+watch(kbId, () => {
+  resetAuditFilters();
+});
 </script>
 
 <template>
@@ -2520,19 +2586,54 @@ const handleKBEditorSuccess = (kbIdValue: string) => {
         </div>
       </div>
 
-      <!-- Wiki Browser / Graph (shown when wiki or graph tab is active) -->
-      <div v-if="isWiki && (activeKbTab === 'wiki' || activeKbTab === 'graph')" class="wiki-main-area">
-        <WikiBrowser v-if="kbId" :knowledge-base-id="kbId" :view="activeKbTab === 'graph' ? 'graph' : 'browser'"
+      <!-- Wiki Browser (shown on wiki tab) -->
+      <div v-if="isWiki && shownKbTab === 'wiki'" class="wiki-main-area">
+        <WikiBrowser v-if="kbId" :knowledge-base-id="kbId" view="browser"
           :can-edit="canEdit" @open-source-doc="openSourceDoc" @status-change="onWikiStatusChange"
           @view-graph="onViewWikiInGraph" />
       </div>
 
-      <!-- Image Gallery (4th tab) -->
-      <ImageGallery v-if="activeKbTab === 'gallery' && kbId" :knowledge-base-id="kbId" @open-source-doc="openSourceDoc" />
+      <!-- Agronomic Graph Insights & Wiki Graph (shown on graph tab for both document and wiki KBs) -->
+      <div v-else-if="shownKbTab === 'graph'" class="wiki-main-area cc-graph-tab-area">
+        <div v-if="isWiki" class="cc-graph-mode-bar" role="tablist" aria-label="图谱分析视图切换">
+          <button
+            type="button"
+            role="tab"
+            class="cc-graph-mode-pill cc-pressable"
+            :class="{ 'is-active': graphSubMode === 'insights' }"
+            :aria-selected="graphSubMode === 'insights'"
+            @click="graphSubMode = 'insights'"
+          >
+            农学本体图谱与研究空白
+          </button>
+          <button
+            type="button"
+            role="tab"
+            class="cc-graph-mode-pill cc-pressable"
+            :class="{ 'is-active': graphSubMode === 'wiki' }"
+            :aria-selected="graphSubMode === 'wiki'"
+            @click="graphSubMode = 'wiki'"
+          >
+            专题 Wiki 双链拓扑
+          </button>
+        </div>
+        <WikiBrowser
+          v-if="isWiki && graphSubMode === 'wiki' && kbId"
+          :knowledge-base-id="kbId"
+          view="graph"
+          :can-edit="canEdit"
+          @open-source-doc="openSourceDoc"
+          @status-change="onWikiStatusChange"
+          @view-graph="onViewWikiInGraph"
+        />
+        <GraphInsightsPanel v-else-if="kbId" :kb-id="kbId" />
+      </div>
 
-      <!-- wiki/graph tabs only exist on wiki KBs; a stale tab (?tab= or one
-           carried over from a previous KB) falls back to documents. -->
-      <template v-if="activeKbTab === 'documents' || (!isWiki && activeKbTab !== 'gallery')">
+      <!-- Image Gallery (4th tab) -->
+      <ImageGallery v-else-if="shownKbTab === 'gallery' && kbId" :knowledge-base-id="kbId" @open-source-doc="openSourceDoc" />
+
+      <!-- Documents tab (and fallback when a stale ?tab= is invalid for this KB type) -->
+      <template v-else>
         <div class="knowledge-main">
           <KbFolderTree v-if="showFolderTree && !folderTreeCollapsed" :tree="folderTree" :selected-path="selectedFolderPath"
             :loading="folderTreeLoading" :can-edit="canEdit" :root-label="kbInfo?.name"
@@ -2692,9 +2793,20 @@ const handleKBEditorSuccess = (kbIdValue: string) => {
                   </div>
                 </div>
               </div>
+              <KnowledgeAuditFilterBar
+                v-if="!docListLoading || cardList.length > 0"
+                v-model="riskFilterMode"
+                v-model:version-status="versionFilterMode"
+                v-model:crop-slug="selectedCropFilter"
+                :total-count="cardList.length"
+                :clean-count="cleanDocCount"
+                :quarantined-count="quarantinedDocCount"
+                :superseded-count="supersededDocCount"
+                :crop-counts="cropDocCounts"
+              />
               <div class="doc-scroll-container"
                 :class="{
-                  'is-empty': !cardList.length && !visibleSubFolders.length && !docListLoading,
+                  'is-empty': !displayedCardList.length && !visibleSubFolders.length && !docListLoading,
                   'is-marquee-active': docMarqueeVisible,
                 }"
                 ref="knowledgeScroll" @scroll="handleScroll" @mousedown="onDocMarqueeMouseDown">
@@ -2722,9 +2834,9 @@ const handleKBEditorSuccess = (kbIdValue: string) => {
                     </div>
                   </div>
                 </div>
-                <template v-else-if="(cardList.length || visibleSubFolders.length) && viewMode === 'grid'">
+                <template v-else-if="(displayedCardList.length || visibleSubFolders.length) && viewMode === 'grid'">
                   <DocumentCardView :kb-id="kbId"
-                    :items="cardList"
+                    :items="displayedCardList"
                     :folder-options="folderOptions"
                     :sub-folders="visibleSubFolders"
                     :selected-ids="selectedIds"
@@ -2751,10 +2863,22 @@ const handleKBEditorSuccess = (kbIdValue: string) => {
                     @move-back="handleMoveBack"
                     @move-confirm="handleMoveConfirm"
                     @update:move-mode="(mode: any) => moveMode = mode"
-                  />
+                  >
+                    <template #risk-badge="{ item }">
+                      <ParseRiskBadge :metadata="item.metadata" :tags="item.tags" compact />
+                    </template>
+                    <template #preflight-error="{ item }">
+                      <PreflightErrorCard
+                        v-if="item.parse_status === 'failed' && getItemPreflightMessage(item)"
+                        :message="getItemPreflightMessage(item)"
+                        :file-name="item.file_name"
+                        compact
+                      />
+                    </template>
+                  </DocumentCardView>
                 </template>
-                <template v-else-if="(cardList.length || visibleSubFolders.length) && viewMode === 'list'">
-                  <DocumentListView :kb-id="kbId" :items="cardList" :folder-options="folderOptions"
+                <template v-else-if="(displayedCardList.length || visibleSubFolders.length) && viewMode === 'list'">
+                  <DocumentListView :kb-id="kbId" :items="displayedCardList" :folder-options="folderOptions"
                     :sub-folders="visibleSubFolders"
                     :selected-ids="selectedIds"
                     :can-edit="canEdit" :can-download="canDownloadKnowledge" :can-mutate-knowledge="canMutateKnowledge"
@@ -2776,11 +2900,27 @@ const handleKBEditorSuccess = (kbIdValue: string) => {
                     @move-back="handleMoveBack"
                     @move-confirm="handleMoveConfirm"
                     @update:move-mode="(mode: any) => moveMode = mode"
-                    @reset-move-state="moveMenuMode = 'normal'" />
+                    @reset-move-state="moveMenuMode = 'normal'">
+                    <template #risk-badge="{ item }">
+                      <ParseRiskBadge :metadata="item.metadata" :tags="item.tags" />
+                    </template>
+                    <template #preflight-error="{ item }">
+                      <PreflightErrorCard
+                        v-if="item.parse_status === 'failed' && getItemPreflightMessage(item)"
+                        :message="getItemPreflightMessage(item)"
+                        :file-name="item.file_name"
+                        compact
+                      />
+                    </template>
+                  </DocumentListView>
                 </template>
                 <template v-else-if="!docListLoading">
                   <div class="doc-empty-state">
-                    <p v-if="folderEmptyState === 'search'" class="doc-empty-folder">
+                    <div v-if="hasAuditFilterActive && cardList.length > 0" class="cc-audit-empty">
+                      <p class="doc-empty-folder">当前质检、版本或作物筛选条件下暂无匹配文献</p>
+                      <t-button size="small" variant="outline" @click="resetAuditFilters">清除筛选条件</t-button>
+                    </div>
+                    <p v-else-if="folderEmptyState === 'search'" class="doc-empty-folder">
                       {{ $t('knowledgeBase.folderTree.emptySearch') }}
                     </p>
                     <p v-else-if="folderEmptyState === 'subfolders'" class="doc-empty-folder">
@@ -3254,7 +3394,7 @@ const handleKBEditorSuccess = (kbIdValue: string) => {
 
   &__caret {
     flex-shrink: 0;
-    transition: transform 0.2s ease;
+    transition: transform var(--app-motion-base) var(--app-ease-out);
 
     &.open { transform: rotate(180deg); }
   }
@@ -3291,7 +3431,7 @@ const handleKBEditorSuccess = (kbIdValue: string) => {
   pointer-events: none;
   border: 1px solid var(--td-brand-color);
   background: color-mix(in srgb, var(--td-brand-color) 12%, transparent);
-  border-radius: 2px;
+  border-radius: var(--app-radius-xs);
 
   &.is-add {
     border-color: var(--td-brand-color);
@@ -3374,7 +3514,8 @@ const handleKBEditorSuccess = (kbIdValue: string) => {
     gap: 4px;
     white-space: nowrap;
     border-radius: var(--app-radius-sm);
-    transition: all var(--app-motion-instant) ease;
+    transition: color var(--app-motion-instant) var(--app-ease-out),
+      background-color var(--app-motion-instant) var(--app-ease-out);
 
     &:hover:not(:disabled) {
       color: var(--td-success-color);
@@ -3506,7 +3647,8 @@ const handleKBEditorSuccess = (kbIdValue: string) => {
   justify-content: center;
   color: var(--td-text-color-secondary);
   cursor: pointer;
-  transition: all var(--app-motion-base) ease;
+  transition: background-color var(--app-motion-base) var(--app-ease-out),
+    color var(--app-motion-base) var(--app-ease-out);
   padding: 0;
 
   &:hover:not(:disabled) {
@@ -3647,6 +3789,67 @@ const handleKBEditorSuccess = (kbIdValue: string) => {
 
 .knowledge-card:hover {
   background: var(--td-bg-color-container-hover);
+}
+
+.cc-graph-tab-area {
+  display: flex;
+  flex-direction: column;
+  gap: var(--app-space-3);
+}
+
+.cc-graph-mode-bar {
+  display: inline-flex;
+  align-self: flex-start;
+  align-items: center;
+  gap: var(--app-space-1);
+  padding: 4px;
+  border-radius: var(--app-radius-pill);
+  background: var(--cc-well-bg);
+  border: 1px solid var(--cc-hairline);
+}
+
+.cc-graph-mode-pill {
+  border: 0;
+  background: transparent;
+  padding: 5px 14px;
+  border-radius: var(--app-radius-pill);
+  font-family: var(--app-font-family);
+  font-size: var(--app-text-sm);
+  font-weight: 500;
+  color: var(--cc-ink-2);
+  cursor: pointer;
+
+  &.is-active {
+    background: var(--cc-card-bg);
+    color: var(--td-brand-color);
+    font-weight: 600;
+    box-shadow: var(--cc-shadow-pill);
+  }
+
+  &:focus-visible {
+    outline: 2px solid var(--td-brand-color);
+    outline-offset: 2px;
+  }
+}
+
+.cc-audit-empty {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: var(--app-space-3);
+  text-align: center;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .doc-sort-trigger__caret,
+  .breadcrumb-link,
+  .kb-settings-button,
+  .knowledge-card {
+    transition: none;
+  }
+  .doc-card-list.doc-card-list-animated {
+    animation: none;
+  }
 }
 
 </style>

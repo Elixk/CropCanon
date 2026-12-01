@@ -138,6 +138,11 @@ function statusLabel(status: string) {
 // ships several) rendered as "datasource.connector.github".
 const { connectorLabel } = useConnectorLabel()
 
+function displayConnectorLabel(type: string) {
+  if (type === 'academic') return '开放学术文献订阅'
+  return connectorLabel(type)
+}
+
 function syncModeLabel(mode: string) {
   return t(`datasource.syncMode.${mode}`)
 }
@@ -281,13 +286,18 @@ onBeforeUnmount(stopPolling)
               </div>
             </div>
             <p class="ds-card__subtitle">
-              {{ connectorLabel(ds.type) }} · {{ syncModeLabel(ds.sync_mode) }}
+              {{ displayConnectorLabel(ds.type) }} · {{ syncModeLabel(ds.sync_mode) }}
               <span class="ds-card__sep">·</span>
               <span class="ds-card__status" :class="`ds-card__status--${ds.status}`">
                 <span class="ds-status-dot" aria-hidden="true" />
                 {{ statusLabel(ds.status) }}
               </span>
             </p>
+            <div v-if="ds.type === 'academic'" class="cc-ds-academic-pills">
+              <span class="cc-ds-pill cc-ds-pill--oa">开放获取 OA</span>
+              <span class="cc-ds-pill cc-ds-pill--inst">需机构订阅存摘要</span>
+              <span class="cc-ds-pill cc-ds-pill--verify">真 PDF 核验</span>
+            </div>
             <p class="ds-card__detail">
               {{ scheduleLabel(ds.sync_schedule) }}
               <span class="ds-card__sep">·</span>
@@ -454,7 +464,7 @@ onBeforeUnmount(stopPolling)
     flex-shrink: 0;
     width: 36px;
     height: 36px;
-    border-radius: 9px;
+    border-radius: var(--app-radius-sm);
     display: flex;
     align-items: center;
     justify-content: center;
@@ -463,7 +473,7 @@ onBeforeUnmount(stopPolling)
     font-weight: 600;
     letter-spacing: 0.02em;
     background: color-mix(in srgb, var(--td-brand-color) 12%, transparent);
-    color: #07c05f;
+    color: var(--td-brand-color);
     overflow: hidden;
   }
 
@@ -648,5 +658,37 @@ onBeforeUnmount(stopPolling)
   width: 100%;
   cursor: pointer;
   line-height: 22px;
+}
+
+.cc-ds-academic-pills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--app-space-1);
+  margin-top: var(--app-space-1);
+}
+
+.cc-ds-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 8px;
+  border-radius: var(--app-radius-pill);
+  font-size: var(--app-text-2xs);
+  font-weight: 600;
+  line-height: 1.4;
+}
+
+.cc-ds-pill--oa {
+  background: var(--cc-sage-pill);
+  color: var(--cc-sage-ink);
+}
+
+.cc-ds-pill--inst {
+  background: var(--cc-ochre-pill);
+  color: var(--cc-ochre-ink);
+}
+
+.cc-ds-pill--verify {
+  background: var(--cc-well-bg);
+  color: var(--td-brand-color);
 }
 </style>

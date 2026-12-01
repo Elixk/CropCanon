@@ -19,6 +19,7 @@ import {
 import SettingDrawer from '@/components/settings/SettingDrawer.vue'
 import DataSourceTypeIcon from './DataSourceTypeIcon.vue'
 import { getDatasourceIconUrl } from './datasourceIcons'
+import AcademicConnectorForm from '@/components/cropcanon/AcademicConnectorForm.vue'
 
 const props = defineProps<{
   kbId: string
@@ -772,7 +773,28 @@ const connectorDefs = computed<ConnectorDef[]>(() => [
       { key: 'api_token', labelKey: 'datasource.seafile.apiToken', placeholder: '', secret: true, hintKey: 'datasource.seafile.apiTokenHint' },
     ],
   },
+  {
+    type: 'academic',
+    available: true,
+    docUrl: '',
+    permissionDocUrl: '',
+    permissionPageUrl: '',
+    requiredPermissions: [],
+    fields: [],
+  },
 ])
+
+function connectorTypeTitle(type: string): string {
+  if (type === 'academic') return '开放学术文献订阅'
+  return t(`datasource.connector.${type}`)
+}
+
+function connectorTypeDescription(type: string): string {
+  if (type === 'academic') {
+    return '聚合 OpenAlex、CrossRef、Semantic Scholar、Europe PMC、PubMed、arXiv 与合规期刊 RSS，自动去重并核验开放获取 PDF'
+  }
+  return t(`datasource.connectorDesc.${type}`)
+}
 
 
 const currentDef = computed(() => connectorDefs.value.find(d => d.type === form.value.type))
@@ -933,10 +955,21 @@ watch(
   },
 )
 
+watch(
+  () => form.value.config.settings,
+  () => {
+    if (form.value.type === 'academic' && needsConnectionTest()) {
+      testResult.value = ''
+      testErrorMsg.value = ''
+    }
+  },
+  { deep: true },
+)
+
 function selectType(def: ConnectorDef) {
   if (!def.available) return
   form.value.type = def.type
-  form.value.name = t(`datasource.connector.${def.type}`)
+  form.value.name = connectorTypeTitle(def.type)
   form.value.config.credentials = def.type === "confluence" ? { edition: "server" } : {}
   if (isFeishuFamilyConnector(def.type)) {
     form.value.config.settings.parse_mode = form.value.config.settings.parse_mode || 'blocks'
@@ -947,6 +980,16 @@ function selectType(def: ConnectorDef) {
   }
   if (def.type === 'confluence') {
     form.value.config.settings = { ...form.value.config.settings, edition: 'server' }
+  }
+  if (def.type === 'academic' && !isEdit.value) {
+    form.value.config.settings = {
+      query: '',
+      platforms: ['openalex', 'crossref', 'semantic_scholar', 'europe_pmc'],
+      unpaywall_email: '',
+      download_oa_pdf: true,
+      max_results: 25,
+      rss_feed_urls: [],
+    }
   }
   // A new Yuque source opts into the book's folder hierarchy. Only on create:
   // an existing source keeps what it was built with, so the "folder layout is
@@ -959,11 +1002,37 @@ function selectType(def: ConnectorDef) {
   step.value = 1
 }
 
+function validateAcademicConfig(): boolean {
+  if (form.value.type !== 'academic') return true
+  const settings = form.value.config.settings || {}
+  const platforms = Array.isArray(settings.platforms) ? settings.platforms.filter(Boolean) : []
+  if (platforms.length === 0) {
+    MessagePlugin.warning('请至少选择一个合规开放学术平台')
+    return false
+  }
+  const query = String(settings.query || '').trim()
+  const feeds = Array.isArray(settings.rss_feed_urls)
+    ? settings.rss_feed_urls.map((u: any) => String(u || '').trim()).filter(Boolean)
+    : []
+  if (!query && feeds.length === 0) {
+    MessagePlugin.warning('请填写学术检索式或至少一条合规期刊官方 RSS 链接')
+    return false
+  }
+  for (const url of feeds) {
+    if (!/^https?:\/\//i.test(url)) {
+      MessagePlugin.warning(`期刊 RSS 地址需为 HTTP/HTTPS 链接：${url}`)
+      return false
+    }
+  }
+  return true
+}
+
 // --- Test connection ---
 async function testConnection() {
   syncRssAuthHeadersToCredentials()
   syncConfluencePublicFieldsToSettings()
   if (!validateRssFeedUrls()) return
+  if (!validateAcademicConfig()) return
   if (!isEdit.value || !credentialsConfigured.value || replaceCredentialsMode.value) {
     const fields = displayedCredentialFields.value
     for (const f of fields) {
@@ -979,10 +1048,15 @@ async function testConnection() {
   testResult.value = ''
   testErrorMsg.value = ''
   try {
-    // The main update endpoint ignores credentials. Only use the saved
-    // connection when keeping its credentials; test replacements directly
-    // without persisting them until the user saves the data source.
-    if (isEdit.value && tempDsId.value && !needsConnectionTest()) {
+    if (form.value.type === 'academic') {
+      const dsId = await ensureTempDataSource(true)
+      if (dsId) {
+        await validateConnection(dsId)
+      }
+      if (selectedResourceIds.value.length === 0 && Array.isArray(form.value.config.settings?.platforms)) {
+        selectedResourceIds.value = [...form.value.config.settings.platforms]
+      }
+    } else if (isEdit.value && tempDsId.value && !needsConnectionTest()) {
       await updateDataSource(tempDsId.value, {
         ...form.value,
         knowledge_base_id: props.kbId,
@@ -1266,6 +1340,8 @@ function validateRssFeedUrls(): boolean {
 function validateStep1Fields(): boolean {
   syncRssAuthHeadersToCredentials()
   if (!validateRssFeedUrls()) return false
+  if (!validateAcademicConfig()) return false
+  if (form.value.type === 'academic') return true
   if (isEdit.value && credentialsConfigured.value && !replaceCredentialsMode.value) {
     return true
   }
@@ -1615,10 +1691,10 @@ const drawerConfirmText = computed(() => {
         >
           <div class="ds-type-header">
             <DataSourceTypeIcon :type="def.type" :size="20" />
-            <span class="ds-type-name">{{ t(`datasource.connector.${def.type}`) }}</span>
+            <span class="ds-type-name">{{ connectorTypeTitle(def.type) }}</span>
             <span v-if="!def.available" class="ds-type-soon">{{ t('datasource.comingSoon') }}</span>
           </div>
-          <div class="ds-type-desc">{{ t(`datasource.connectorDesc.${def.type}`) }}</div>
+          <div class="ds-type-desc">{{ connectorTypeDescription(def.type) }}</div>
         </button>
       </div>
     </section>
@@ -1710,6 +1786,11 @@ const drawerConfirmText = computed(() => {
         </div>
       </section>
 
+      <section v-if="form.type === 'academic'" class="setting-drawer__section">
+        <h4 class="setting-drawer__section-title">开放学术平台与检索订阅配置</h4>
+        <AcademicConnectorForm v-model="form.config.settings" />
+      </section>
+
       <section v-if="form.type === 'rss'" class="setting-drawer__section">
         <h4 class="setting-drawer__section-title">{{ t('datasource.field.feedUrls') }}</h4>
         <div class="form-item">
@@ -1725,7 +1806,7 @@ const drawerConfirmText = computed(() => {
         </div>
       </section>
 
-      <section class="setting-drawer__section">
+      <section v-if="form.type !== 'academic'" class="setting-drawer__section">
         <h4 class="setting-drawer__section-title">{{ t('datasource.credentialsLabel') }}</h4>
 
         <div v-if="isEdit && credentialsConfigured && !replaceCredentialsMode" class="form-item">
@@ -2340,7 +2421,7 @@ const drawerConfirmText = computed(() => {
   color: var(--td-text-color-placeholder);
   background: var(--td-bg-color-component);
   padding: 1px 6px;
-  border-radius: 3px;
+  border-radius: var(--app-radius-xs);
 }
 
 .ds-type-desc {
@@ -2468,7 +2549,7 @@ const drawerConfirmText = computed(() => {
   font-size: var(--app-text-xs);
   padding: 1px 5px;
   margin: 2px 4px 2px 0;
-  border-radius: 3px;
+  border-radius: var(--app-radius-xs);
   background: var(--td-bg-color-container);
   color: var(--td-text-color-secondary);
   font-family: var(--app-font-family-mono, ui-monospace, monospace);
@@ -2649,8 +2730,8 @@ const drawerConfirmText = computed(() => {
 }
 
 /* --- Step 2: resource picker (compact flat tree, matches KB selector) --- */
-.ds-resource-section {
-  gap: 10px !important;
+.setting-drawer__section.ds-resource-section {
+  gap: var(--app-space-3);
 }
 
 .ds-resource-hint {
@@ -2848,14 +2929,15 @@ const drawerConfirmText = computed(() => {
 .resource-picker__check {
   width: 16px;
   height: 16px;
-  border-radius: 3px;
+  border-radius: var(--app-radius-xs);
   border: 1.5px solid var(--td-component-border);
   display: inline-flex;
   align-items: center;
   justify-content: center;
   flex-shrink: 0;
   box-sizing: border-box;
-  transition: background var(--app-motion-instant) ease, border-color var(--app-motion-instant) ease;
+  transition: background var(--app-motion-instant) var(--app-ease-out),
+    border-color var(--app-motion-instant) var(--app-ease-out);
 }
 
 .resource-picker__check.is-checked,
@@ -2868,7 +2950,7 @@ const drawerConfirmText = computed(() => {
   content: '';
   width: 8px;
   height: 2px;
-  border-radius: 1px;
+  border-radius: var(--app-radius-pill);
   background: #fff;
 }
 
@@ -3022,7 +3104,7 @@ const drawerConfirmText = computed(() => {
     padding: 0;
     color: var(--td-text-color-placeholder);
     border-radius: var(--app-radius-sm);
-    transition: all 0.18s ease;
+    transition: background-color var(--app-motion-fast) var(--app-ease-out), color var(--app-motion-fast) var(--app-ease-out);
 
     &:hover {
       background: var(--td-error-color-light);

@@ -271,7 +271,7 @@
                     class="action-details">
                     <BrowserToolDetails v-if="event.tool_name === 'local_browser'" :event="event" />
                     <div v-else-if="resolveToolDisplayType(event)" class="tool-result-wrapper">
-                      <ToolResultRenderer :display-type="resolveToolDisplayType(event)" :tool-data="event.tool_data"
+                      <ToolResultRenderer :display-type="resolveToolDisplayType(event)" :tool-name="event.tool_name" :tool-data="event.tool_data"
                         :output="toolResultOutput(event)" :arguments="event.arguments" :success="event.success" />
                     </div>
                     <div v-else-if="event.output" class="tool-output-wrapper">
@@ -672,7 +672,7 @@
                   class="action-details">
                   <BrowserToolDetails v-if="event.tool_name === 'local_browser'" :event="event" />
                     <div v-else-if="resolveToolDisplayType(event)" class="tool-result-wrapper">
-                    <ToolResultRenderer :display-type="resolveToolDisplayType(event)" :tool-data="event.tool_data"
+                    <ToolResultRenderer :display-type="resolveToolDisplayType(event)" :tool-name="event.tool_name" :tool-data="event.tool_data"
                       :output="toolResultOutput(event)" :arguments="event.arguments" :success="event.success" />
                   </div>
 
@@ -710,6 +710,17 @@
         </div>
       </div>
     </div>
+
+    <AgriStatsCard
+      v-if="session?.agristats?.matched"
+      :agristats="session.agristats"
+    />
+    <VerificationCard
+      v-if="session?.verification"
+      :verification="session.verification"
+      :can-promote="canPromoteWiki"
+      @promote-wiki="promoteWikiOpen = true"
+    />
 
   </div>
   <!-- 引用 hover 浮层（与历史消息共用同一组件） -->
@@ -758,6 +769,15 @@
     :artifacts="liveArtifacts"
     :preview-index="artifactPreviewIndex"
   />
+  <PromoteWikiModal
+    v-if="!embeddedMode && !artifactsInDrawer && session?.verification?.status === 'supported' && !session?.verification?.abstained"
+    v-model:visible="promoteWikiOpen"
+    :question="userQuery"
+    :answer="promoteAnswerText"
+    :verification="session?.verification"
+    :references="session?.knowledge_references || []"
+    :preferred-kb-ids="promotePreferredKbIds"
+  />
 </template>
 
 <script setup lang="ts">
@@ -794,6 +814,10 @@ import ChatRequestInfoButton from '@/components/ChatRequestInfoButton.vue';
 import ChatCitationFloat from '@/components/ChatCitationFloat.vue';
 import picturePreview from '@/components/picture-preview.vue';
 import ChatArtifactsDrawer from './ChatArtifactsDrawer.vue';
+import AgriStatsCard from '@/components/cropcanon/AgriStatsCard.vue';
+import VerificationCard from '@/components/cropcanon/VerificationCard.vue';
+import PromoteWikiModal from '@/components/cropcanon/PromoteWikiModal.vue';
+import type { AgriStatsResult, VerificationResult } from '@/api/cropcanon';
 import { isCollectingSkillArtifacts } from '@/utils/skillArtifacts';
 import { useArtifactArriveMotion } from '@/composables/useArtifactArriveMotion';
 import { useChatSandboxPanel } from '@/composables/useChatSandboxPanel';
@@ -874,7 +898,11 @@ import { vStableHtml } from '@/directives/stableHtml';
 
 import BrowserToolDetails from './BrowserToolDetails.vue';
 import { browserToolTitle } from '@/utils/browserToolDisplay';
-const getToolIconName = getAgentToolIconName;
+const getToolIconName = (toolName: string, searchSource?: 'knowledge' | 'web' | 'mixed'): string => {
+  if (toolName === 'read_vision_page') return 'ai-search';
+  if (toolName === 'doc_outline') return 'file-search';
+  return getAgentToolIconName(toolName, searchSource);
+};
 
 const readingHistory = inject(chatReadingHistoryKey, ref(false));
 const router = useRouter();
@@ -949,8 +977,14 @@ const TOOL_NAME_KEYS: Record<string, string> = {
   read_weknora_doc: 'agentStream.tools.readWeKnoraDoc',
 };
 
+const CROPCANON_TOOL_LABELS: Record<string, string> = {
+  read_vision_page: '按页视觉复核',
+  doc_outline: '文档目录大纲',
+};
+
 const getLocalizedToolName = (toolName?: string | null): string => {
   if (!toolName) return t('agent.toolFallback');
+  if (CROPCANON_TOOL_LABELS[toolName]) return CROPCANON_TOOL_LABELS[toolName];
   const key = TOOL_NAME_KEYS[toolName];
   if (key) return t(key);
 
@@ -993,6 +1027,9 @@ const sanitizeForDisplay = (text: string): string => {
   let result = text;
   for (const [name, i18nKey] of Object.entries(TOOL_NAME_KEYS)) {
     result = result.replaceAll(name, i18n.global.t(i18nKey));
+  }
+  for (const [name, label] of Object.entries(CROPCANON_TOOL_LABELS)) {
+    result = result.replaceAll(name, label);
   }
   // Format any remaining mcp_ tool names inline
   result = result.replace(/\bmcp_([a-z0-9_]+)/g, (_match, rest) => {
@@ -1195,6 +1232,8 @@ interface SessionData {
   isAgentMode?: boolean;
   agentEventStream?: any[];
   knowledge_references?: any[];
+  verification?: VerificationResult;
+  agristats?: AgriStatsResult;
   [key: string]: unknown;
 }
 
@@ -1444,12 +1483,18 @@ const toolResultOutput = (event: any): string | undefined => {
   return mcpToolResultOutput(event)
 }
 
-const resolveToolDisplayType = (event: any): DisplayType | undefined => {
+const resolveToolDisplayType = (event: any): DisplayType | 'read_vision_page' | 'doc_outline' | undefined => {
   const mcpType = getMcpToolDisplayType(event?.tool_name)
   if (mcpType) return mcpType
   const catalogType = getCatalogToolDisplayType(event?.tool_name)
   if (catalogType) return catalogType
   if (event?.display_type) return event.display_type as DisplayType
+  if (event?.tool_name === 'read_vision_page' && event?.success !== false) {
+    return 'read_vision_page'
+  }
+  if (event?.tool_name === 'doc_outline' && event?.success !== false) {
+    return 'doc_outline'
+  }
   if (event?.tool_name === 'shell_exec' || event?.tool_name === 'shell_exec_async' ||
       event?.tool_name === 'execute_skill_script') {
     return 'shell_exec'
@@ -2576,6 +2621,26 @@ const hasResults = (event: any): boolean => {
     return false;
   }
 
+  if (toolName === 'read_vision_page') {
+    return Boolean(
+      event.tool_data.page ||
+      event.tool_data.vision_summary ||
+      event.tool_data.text_excerpt ||
+      event.tool_data.ocr_text ||
+      event.tool_data.image_urls?.length ||
+      event.output,
+    );
+  }
+
+  if (toolName === 'doc_outline') {
+    return Boolean(
+      event.tool_data.outline?.length ||
+      event.tool_data.flat_sections?.length ||
+      event.tool_data.drill_down_chunks?.length ||
+      event.output,
+    );
+  }
+
   // For other tools, always allow expansion
   return true;
 };
@@ -3201,6 +3266,14 @@ const getToolTitle = (event: any): string => {
     if (event.tool_name === 'wiki_search' || event.tool_name === 'wiki_read_page') {
       return `${getLocalizedToolName(event.tool_name)}...`;
     }
+    if (event.tool_name === 'read_vision_page') {
+      const page = Number(event.arguments?.page);
+      return page > 0 ? `正在按页视觉复核 · 第 ${page} 页...` : '正在按页视觉复核...';
+    }
+    if (event.tool_name === 'doc_outline') {
+      const sec = String(event.arguments?.section || '').trim();
+      return sec ? `正在读取文档目录大纲：「${sec}」...` : '正在读取文档目录大纲...';
+    }
     if (event.tool_name === 'read_skill') {
       const name = getLocalizedToolName(event.tool_name);
       return `${formatToolTitleWithDetail(name, getReadSkillTarget(event))}...`;
@@ -3311,6 +3384,23 @@ const getToolTitle = (event: any): string => {
     return pageLabel ? `${baseTitle}：「${sanitizeForDisplay(pageLabel)}」` : baseTitle;
   }
 
+  if (toolName === 'read_vision_page') {
+    const page = Number(event.tool_data?.page ?? event.arguments?.page);
+    const docTitle = String(event.tool_data?.title || '').trim();
+    const pagePart = page > 0 ? `第 ${page} 页` : '';
+    const detail = [docTitle, pagePart].filter(Boolean).join(' · ');
+    const baseTitle = getToolDescription(event);
+    return detail ? `${baseTitle} · ${sanitizeForDisplay(detail)}` : baseTitle;
+  }
+
+  if (toolName === 'doc_outline') {
+    const docTitle = String(event.tool_data?.title || '').trim();
+    const secFilter = String(event.tool_data?.section_filter || event.arguments?.section || '').trim();
+    const detail = secFilter && docTitle ? `${docTitle}（${secFilter}）` : docTitle || secFilter;
+    const baseTitle = getToolDescription(event);
+    return detail ? `${baseTitle}：「${sanitizeForDisplay(detail)}」` : baseTitle;
+  }
+
   if (toolName === 'read_skill') {
     return formatToolTitleWithDetail(getToolDescription(event), getReadSkillTarget(event));
   }
@@ -3408,7 +3498,7 @@ const getToolDescription = (event: any): string => {
     return success ? t('agentStream.toolStatus.attachmentParsingDone') : t('agentStream.toolStatus.attachmentParsingFailed');
   } else if (toolName === 'query_understand') {
     return success ? t('agentStream.toolStatus.queryUnderstandDone') : t('agentStream.toolStatus.calledFailed', { name: getLocalizedToolName(toolName) });
-  } else if (toolName === 'shell_exec' || toolName === 'execute_skill_script' || toolName === 'read_skill' || toolName === 'list_sandbox_files' || toolName === 'read_file' || toolName === 'read_sandbox_file' || toolName === 'write_sandbox_file' || toolName === 'edit_sandbox_file') {
+  } else if (toolName === 'shell_exec' || toolName === 'execute_skill_script' || toolName === 'read_skill' || toolName === 'list_sandbox_files' || toolName === 'read_file' || toolName === 'read_sandbox_file' || toolName === 'write_sandbox_file' || toolName === 'edit_sandbox_file' || toolName === 'read_vision_page' || toolName === 'doc_outline') {
     const localizedName = getLocalizedToolName(toolName);
     return success ? localizedName : t('agentStream.toolStatus.calledFailed', { name: localizedName });
   } else {
@@ -3499,6 +3589,24 @@ const handleAddToKnowledge = (answerEvent: any) => {
 
   MessagePlugin.info(t('agentStream.saveToKb.editorOpened'));
 };
+
+const promoteWikiOpen = ref(false);
+const promoteAnswerText = computed(() =>
+  pinnedAnswerEvent.value
+    ? getActualContent(pinnedAnswerEvent.value)
+    : unwrapFinalAnswerWrappers(activeAnswerMarkdown.value).trim(),
+);
+const canPromoteWiki = computed(() =>
+  !props.embeddedMode &&
+  !props.artifactsInDrawer &&
+  answerFullyRendered.value &&
+  Boolean(promoteAnswerText.value) &&
+  props.session?.verification?.status === 'supported' &&
+  !props.session?.verification?.abstained,
+);
+const promotePreferredKbIds = computed(() =>
+  collectManualPreferredKbIds(props.session?.knowledge_references),
+);
 </script>
 
 <style lang="less" scoped>

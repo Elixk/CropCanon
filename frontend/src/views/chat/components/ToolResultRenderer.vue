@@ -108,6 +108,16 @@
       :output="output" :data="toolData" :success="success"
     />
 
+    <VisionPageToolCard
+      v-else-if="displayType === 'read_vision_page'"
+      :data="toolData"
+    />
+
+    <DocOutlineToolCard
+      v-else-if="displayType === 'doc_outline'"
+      :data="toolData"
+    />
+
     <!-- Unmatched display types still reuse the shell card when the payload is a work list. -->
     <div v-else-if="workItems.length" class="work-wait-results">
       <p v-if="workNote" class="work-wait-note">{{ workNote }}</p>
@@ -176,10 +186,13 @@ import McpToolResult from './tool-results/McpToolResult.vue';
 import ImageViewResult from './tool-results/ImageViewResult.vue';
 import OperationsResult from './tool-results/OperationsResult.vue';
 import WeKnoraDocResult from './tool-results/WeKnoraDocResult.vue';
+import VisionPageToolCard from '@/components/cropcanon/VisionPageToolCard.vue';
+import DocOutlineToolCard from '@/components/cropcanon/DocOutlineToolCard.vue';
 
 interface Props {
   success?: boolean;
-  displayType?: DisplayType;
+  displayType?: DisplayType | 'read_vision_page' | 'doc_outline' | string;
+  toolName?: string;
   toolData?: Record<string, any>;
   output?: string;
   arguments?: Record<string, any>;
@@ -187,8 +200,24 @@ interface Props {
 
 const props = withDefaults(defineProps<Props>(), { success: undefined });
 
-const displayType = computed(() => props.displayType);
 const toolData = computed(() => props.toolData || {});
+const displayType = computed(() => {
+  if (props.displayType) return props.displayType;
+  if (props.toolName === 'read_vision_page') return 'read_vision_page';
+  if (props.toolName === 'doc_outline') return 'doc_outline';
+  const d = toolData.value;
+  if (Array.isArray(d.outline) || Array.isArray(d.flat_sections)) {
+    return 'doc_outline';
+  }
+  if (
+    typeof d.vision_summary === 'string' ||
+    (typeof d.page === 'number' &&
+      ('page_class' in d || 'image_urls' in d || 'parse_risk' in d))
+  ) {
+    return 'read_vision_page';
+  }
+  return undefined;
+});
 const output = computed(() => props.output || '');
 const toolArguments = computed(() => props.arguments || {});
 

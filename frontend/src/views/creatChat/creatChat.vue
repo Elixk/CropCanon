@@ -1,9 +1,47 @@
 <template>
     <div class="dialogue-wrap">
         <div class="dialogue-answers">
-            <div class="dialogue-title" style="--wails-draggable: drag">
-                <span style="--wails-draggable: drag">{{ $t('createChat.title') }}</span>
+            <BotanicalHeroBanner
+                eyebrow="CropCanon · 农学科研与多作物知识工作台"
+                title="以可核验证据与确定性统计驱动农学研究"
+                subtitle="支持十大作物领域自动路由、SAG2 多跳子图推理、双阶数值引文核验与 DuckDB 统计引擎确定性查询。"
+                class="cc-welcome-hero"
+                style="--wails-draggable: drag"
+            >
+                <template #actions>
+                    <button
+                        v-for="agent in BUILTIN_CROPCANON_AGENTS"
+                        :key="agent.id"
+                        type="button"
+                        class="cc-agent-chip cc-pressable"
+                        :class="{
+                            'is-active': settingsStore.selectedAgentId === agent.id,
+                            'is-audit': agent.id === 'builtin-cropcanon-parserisk-audit' && settingsStore.selectedAgentId === agent.id,
+                        }"
+                        @click="handleQuickSwitchAgent(agent.id)"
+                    >
+                        <span class="cc-agent-chip__name">{{ agent.nameZh }}</span>
+                        <span class="cc-agent-chip__badge">{{ agent.badgeZh }}</span>
+                    </button>
+                </template>
+            </BotanicalHeroBanner>
+
+            <div class="cc-example-strip cc-enter-stagger-1" aria-label="农学典型研究示例">
+                <span class="cc-example-strip__label">研究示例</span>
+                <div class="cc-example-strip__pills">
+                    <button
+                        v-for="example in AGRONOMY_EXAMPLE_PROMPTS"
+                        :key="example.label"
+                        type="button"
+                        class="cc-example-pill cc-pressable cc-lift"
+                        @click="handleExamplePromptClick(example)"
+                    >
+                        <span class="cc-example-pill__tag">{{ example.tag }}</span>
+                        <span class="cc-example-pill__text">{{ example.label }}</span>
+                    </button>
+                </div>
             </div>
+
             <!-- 推荐问题 -->
             <div ref="sqContainerRef" class="suggested-questions-container">
                 <!-- 骨架屏占位 -->
@@ -73,6 +111,8 @@
 import { ref, watch, onMounted, nextTick, computed } from 'vue';
 import ContextualGuide from '@/components/ContextualGuide.vue';
 import InputField from '@/components/Input-field.vue';
+import BotanicalHeroBanner from '@/components/cropcanon/BotanicalHeroBanner.vue';
+import { BUILTIN_CROPCANON_AGENTS } from '@/api/cropcanon';
 import { createSessions } from "@/api/chat/index";
 import { pickHostProjectDir } from '@/utils/desktopProjectDir';
 import { projectDirBasename, shouldRenderHostProjectSettings, withOptionalProjectDir } from '@/utils/hostWorkspace';
@@ -81,6 +121,8 @@ import type { SuggestedQuestion } from "@/api/agent/index";
 import { questionOriginFromSuggestion, type SendMessageOptions } from '@/utils/questionOrigin';
 import { useMenuStore } from '@/stores/menu';
 import { useSettingsStore } from '@/stores/settings';
+import { useCropCanonStore } from '@/stores/cropcanon';
+import { useChatResourcesStore } from '@/stores/chatResources';
 import { useUIStore } from '@/stores/ui';
 import { useDeploymentCapabilitiesStore } from '@/stores/deploymentCapabilities';
 import { useRoute, useRouter, onBeforeRouteLeave } from 'vue-router';
@@ -93,6 +135,58 @@ const router = useRouter();
 const route = useRoute();
 const usemenuStore = useMenuStore();
 const settingsStore = useSettingsStore();
+const cropcanonStore = useCropCanonStore();
+const chatResources = useChatResourcesStore();
+
+interface AgronomyExamplePrompt {
+    tag: string;
+    label: string;
+    query: string;
+}
+
+const AGRONOMY_EXAMPLE_PROMPTS: readonly AgronomyExamplePrompt[] = [
+    {
+        tag: '品种农艺',
+        label: '甘蔗宿根蔗产量与蔗糖分',
+        query: '甘蔗主栽品种宿根蔗的亩产表现与蔗糖分指标如何？请结合文献证据核验作答。',
+    },
+    {
+        tag: '统计对比',
+        label: '广西与云南甘蔗面积产量对比',
+        query: '2022-2023年广西与云南甘蔗种植面积和总产量对比如何？',
+    },
+    {
+        tag: '抗病表型',
+        label: '宿根矮化病抗性品种对比',
+        query: '不同甘蔗主栽品种对宿根矮化病（RSD）的抗性表现与分子机理对比如何？',
+    },
+] as const;
+
+const handleQuickSwitchAgent = (agentId: string) => {
+    const wasAuditAgent = settingsStore.selectedAgentId === 'builtin-cropcanon-parserisk-audit';
+    const matched = chatResources.agents.find((a) => a.id === agentId);
+    const shouldEnableAgent = matched
+        ? matched.config?.agent_mode !== 'quick-answer'
+        : agentId !== 'builtin-cropcanon-research-qa';
+    settingsStore.selectAgent(agentId);
+    settingsStore.toggleAgent(shouldEnableAgent);
+    if (agentId === 'builtin-cropcanon-parserisk-audit') {
+        cropcanonStore.setAuditMode(true);
+    } else if (wasAuditAgent && cropcanonStore.auditMode) {
+        cropcanonStore.setAuditMode(false);
+    }
+    const label = BUILTIN_CROPCANON_AGENTS.find((item) => item.id === agentId)?.nameZh || agentId;
+    MessagePlugin.success(`已切换至「${label}」`);
+};
+
+const handleExamplePromptClick = (example: AgronomyExamplePrompt) => {
+    inputFieldRef.value?.prefill?.(example.query);
+    if (inputFieldRef.value?.triggerSend) {
+        inputFieldRef.value.triggerSend(example.query);
+    } else {
+        sendMsg(example.query, '', []);
+    }
+};
 onBeforeRouteLeave((to) => {
     // The first send carries the draft into its new session; abandoning the
     // composer must not make this a default for the next conversation.
@@ -321,20 +415,141 @@ async function openProjectDir() {
     display: flex;
     justify-content: center;
     align-items: center;
-    // position: relative;
+    padding: var(--app-space-6) var(--app-space-5);
+    box-sizing: border-box;
+    overflow-y: auto;
 }
 
 .dialogue-answers {
     display: flex;
     flex-flow: column;
-    align-items: center;
+    align-items: stretch;
     width: 100%;
     max-width: 960px;
-    gap: 24px;
+    gap: var(--app-space-4);
 
     :deep(.answers-input) {
         position: static;
         transform: translateX(0);
+    }
+}
+
+.cc-welcome-hero {
+    width: 100%;
+    box-sizing: border-box;
+}
+
+.cc-agent-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    height: 32px;
+    padding: 0 12px;
+    border: 1px solid var(--cc-hairline);
+    border-radius: var(--app-radius-pill);
+    background: var(--cc-card-bg);
+    color: var(--cc-ink-1);
+    font-family: var(--app-font-family);
+    font-size: var(--app-text-sm);
+    font-weight: 500;
+    cursor: pointer;
+
+    &.is-active {
+        background: var(--td-brand-color);
+        border-color: var(--td-brand-color);
+        color: var(--cc-on-brand);
+
+        .cc-agent-chip__badge {
+            background: color-mix(in srgb, var(--cc-on-brand) 18%, transparent);
+            color: var(--cc-on-brand);
+        }
+    }
+
+    &.is-audit {
+        background: var(--cc-terracotta);
+        border-color: var(--cc-terracotta);
+        color: var(--cc-on-brand);
+
+        .cc-agent-chip__badge {
+            background: color-mix(in srgb, var(--cc-on-brand) 18%, transparent);
+            color: var(--cc-on-brand);
+        }
+    }
+}
+
+.cc-agent-chip__badge {
+    display: inline-flex;
+    align-items: center;
+    padding: 1px 7px;
+    border-radius: var(--app-radius-pill);
+    background: var(--cc-sage-well);
+    color: var(--cc-sage-ink);
+    font-size: var(--app-text-2xs);
+    font-weight: 500;
+}
+
+.cc-example-strip {
+    display: flex;
+    align-items: center;
+    gap: var(--app-space-3);
+    width: 100%;
+    flex-wrap: wrap;
+}
+
+.cc-example-strip__label {
+    font-size: var(--app-text-xs);
+    font-weight: 600;
+    color: var(--cc-ink-3);
+    flex-shrink: 0;
+}
+
+.cc-example-strip__pills {
+    display: flex;
+    align-items: center;
+    gap: var(--app-space-2);
+    flex-wrap: wrap;
+    flex: 1;
+    min-width: 0;
+}
+
+.cc-example-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--app-space-2);
+    padding: 6px 12px;
+    border: 1px solid var(--cc-hairline);
+    border-radius: var(--app-radius-pill);
+    background: var(--cc-card-bg);
+    color: var(--cc-ink-1);
+    font-family: var(--app-font-family);
+    font-size: var(--app-text-sm);
+    cursor: pointer;
+    box-shadow: var(--cc-shadow-pill);
+}
+
+.cc-example-pill__tag {
+    padding: 1px 7px;
+    border-radius: var(--app-radius-pill);
+    background: var(--cc-sage-pill);
+    color: var(--cc-sage-ink);
+    font-size: var(--app-text-2xs);
+    font-weight: 600;
+    flex-shrink: 0;
+}
+
+.cc-example-pill__text {
+    color: var(--cc-ink-1);
+    font-weight: 500;
+}
+
+@media (hover: hover) and (pointer: fine) {
+    .cc-agent-chip:hover:not(.is-active):not(.is-audit) {
+        background: var(--cc-sage-well);
+        border-color: var(--cc-hairline-strong);
+    }
+
+    .cc-example-pill:hover {
+        border-color: color-mix(in srgb, var(--td-brand-color) 28%, transparent);
     }
 }
 

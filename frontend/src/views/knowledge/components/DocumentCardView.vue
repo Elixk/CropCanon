@@ -171,11 +171,28 @@ const channelLabelMap: Record<string, string> = {
 };
 
 const getChannelLabel = (channel: string) => {
+  if (channel === 'academic') return '开放学术文献';
   const key = channelLabelMap[channel];
   return key ? t(key) : t('knowledgeBase.channelUnknown');
 };
 
 // --- Card click handler ---
+const isCardQuarantined = (item: KnowledgeCard): boolean => {
+  const raw = item?.metadata;
+  let meta: any = {};
+  if (typeof raw === 'string' && raw.trim()) {
+    try { meta = JSON.parse(raw); } catch { meta = {}; }
+  } else if (raw && typeof raw === 'object') {
+    meta = raw;
+  }
+  if (meta?.parse_risk === true || meta?.parse_risk === 'true') return true;
+  return Boolean(item.tags?.some((tag) => {
+    const id = String(tag?.id || '').toLowerCase();
+    const name = String(tag?.name || '').toLowerCase();
+    return id === 'parse_risk' || name === 'parse_risk' || name === '隔离复核';
+  }));
+};
+
 const onCardClick = (item: KnowledgeCard) => {
   if (props.batchMode) {
     emit('toggle-checkbox', item.id, !props.selectedIds.has(item.id));
@@ -367,7 +384,7 @@ const handleAction = (action: 'download' | 'edit' | 'view-trace' | 'reparse' | '
       <div class="doc-card-list doc-card-list-animated">
     <div
       class="knowledge-card"
-      :class="{ 'is-selected': selectedIds.has(item.id), 'batch-mode': batchMode }"
+      :class="{ 'is-selected': selectedIds.has(item.id), 'batch-mode': batchMode, 'is-parse-risk': isCardQuarantined(item) }"
       :data-select-id="item.id"
       v-for="(item, index) in items"
       :key="item.id"
@@ -585,6 +602,10 @@ const handleAction = (action: 'download' | 'edit' | 'view-trace' | 'reparse' | '
         </div>
         <div v-else class="card-content-txt" :class="{ 'is-empty': !cardSummaries.get(item.id) }">
           {{ cardSummaries.get(item.id) || t('knowledgeBase.noDocumentSummary') }}
+        </div>
+        <div class="cc-card-slot-stack">
+          <slot name="risk-badge" :item="item" />
+          <slot name="preflight-error" :item="item" />
         </div>
         </div>
       </div>
@@ -810,6 +831,18 @@ const handleAction = (action: 'download' | 'edit' | 'view-trace' | 'reparse' | '
     background: var(--app-selection-bg);
   }
 
+  &.is-parse-risk:not(.is-selected) {
+    background: var(--cc-terracotta-soft);
+    border-color: color-mix(in srgb, var(--cc-terracotta) 28%, var(--td-component-stroke));
+  }
+
+  .cc-card-slot-stack {
+    display: flex;
+    flex-direction: column;
+    gap: var(--app-space-1);
+    margin-top: var(--app-space-2);
+  }
+
   .card-content { min-width: 0; }
   .card-content-nav { display: flex; align-items: flex-start; gap: 7px; height: 36px; margin-bottom: 4px; }
   .card-content-title {
@@ -998,6 +1031,10 @@ const handleAction = (action: 'download' | 'edit' | 'view-trace' | 'reparse' | '
 }
 @media (prefers-reduced-motion: reduce) {
   .doc-card-list.doc-card-list-animated { animation: none; }
+  .knowledge-card,
+  .doc-folder-tile,
+  .doc-folder-tile__icon,
+  .knowledge-card .more-wrap { transition: none; }
 }
 
 // --- Hover popover ---

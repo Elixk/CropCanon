@@ -1,3 +1,5 @@
+import type { AgriStatsResult, VerificationResult } from '@/api/cropcanon'
+
 /** Current state of a delegated run, independent of its parent answer. */
 export interface CollaborationProgress {
   phase?: string
@@ -44,6 +46,24 @@ export interface ProgressStreamEvent {
   data: { event_id: string; iteration?: number }
 }
 
+export interface VerificationStreamEvent {
+  response_type: 'verification'
+  id: string
+  assistant_message_id?: string
+  content?: string
+  done?: boolean
+  data: { verification: VerificationResult }
+}
+
+export interface AgriStatsStreamEvent {
+  response_type: 'agristats'
+  id: string
+  assistant_message_id?: string
+  content?: string
+  done?: boolean
+  data: { agristats: AgriStatsResult }
+}
+
 /** Persisted agent step fields used when rebuilding the visible timeline. */
 export interface AgentStepRecord extends Record<string, unknown> {
   iteration?: number
@@ -56,6 +76,8 @@ export interface AgentStepRecord extends Record<string, unknown> {
 export interface ChatHistoryMessage extends Record<string, unknown> {
   collaboration_status?: CollaborationStatus
   agent_steps?: AgentStepRecord[]
+  verification?: VerificationResult
+  agristats?: AgriStatsResult
 }
 
 /** An explicit protocol correction replaces only this answer segment. */

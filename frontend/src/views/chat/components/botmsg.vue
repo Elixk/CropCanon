@@ -52,6 +52,16 @@
                 <div class="ai-markdown-template markdown-content" v-stable-html="renderedHTML">
                 </div>
             </div>
+            <AgriStatsCard
+                v-if="session?.agristats?.matched"
+                :agristats="session.agristats"
+            />
+            <VerificationCard
+                v-if="session?.verification"
+                :verification="session.verification"
+                :can-promote="canPromoteWiki"
+                @promote-wiki="promoteWikiOpen = true"
+            />
             <!-- 复制和添加到知识库按钮 - 非 Agent 模式下显示 -->
             <div v-if="answerFullyRendered && (content || session.content)" class="answer-toolbar"
                 :class="{ 'answer-toolbar--persistent': hasArtifacts || artifactsCollecting }">
@@ -143,6 +153,15 @@
             :artifacts="liveArtifacts"
             :preview-index="artifactPreviewIndex"
         />
+        <PromoteWikiModal
+            v-if="!embeddedMode && session?.verification?.status === 'supported' && !session?.verification?.abstained"
+            v-model:visible="promoteWikiOpen"
+            :question="userQuery"
+            :answer="getActualContent()"
+            :verification="session?.verification"
+            :references="session?.knowledge_references || []"
+            :preferred-kb-ids="promotePreferredKbIds"
+        />
     </div>
 </template>
 <script setup>
@@ -152,6 +171,9 @@ import docInfo from './docInfo.vue';
 import deepThink from './deepThink.vue';
 import AgentStreamDisplay from './AgentStreamDisplay.vue';
 import RagPipelineProgress from './RagPipelineProgress.vue';
+import AgriStatsCard from '@/components/cropcanon/AgriStatsCard.vue';
+import VerificationCard from '@/components/cropcanon/VerificationCard.vue';
+import PromoteWikiModal from '@/components/cropcanon/PromoteWikiModal.vue';
 import ChatActionIcon from '@/components/ChatActionIcon.vue';
 import AssistantActionsButton from '@/components/assistant/AssistantActionsButton.vue';
 import ChatRequestInfoButton from '@/components/ChatRequestInfoButton.vue';
@@ -506,6 +528,18 @@ const handleAddToKnowledge = () => {
 
     MessagePlugin.info(t('chat.editorOpened'));
 };
+
+const promoteWikiOpen = ref(false);
+const canPromoteWiki = computed(() =>
+    !props.embeddedMode &&
+    answerFullyRendered.value &&
+    Boolean(getActualContent()) &&
+    props.session?.verification?.status === 'supported' &&
+    !props.session?.verification?.abstained,
+);
+const promotePreferredKbIds = computed(() =>
+    collectManualPreferredKbIds(props.session?.knowledge_references),
+);
 
 // 处理 markdown-content 中图片的点击事件
 const handleMarkdownImageClick = (e) => {

@@ -105,7 +105,7 @@
                     -->
                         <div v-for="(session, index) in messagesList"
                             :key="session.id || `${session.role}-${session.created_at}-${index}`" class="msg-item-wrapper"
-                            :class="{ 'is-steer-prefix': session.steerForked, 'is-empty-segment': session.role === 'assistant' && !shouldRenderAssistantMessage(session) }">
+                            :class="{ 'is-steer-prefix': session.steerForked, 'is-empty-segment': session.role === 'assistant' && !shouldRenderAssistantRow(session) }">
                             <MessageTimestamp v-if="shouldShowConversationTimestamp(messagesList, index)"
                                 :value="session.created_at" />
 
@@ -125,7 +125,7 @@
                                     @rewind="handleRewind">
                                 </usermsg>
                             </div>
-                            <div v-if="session.role == 'assistant' && shouldRenderAssistantMessage(session)"
+                            <div v-if="session.role == 'assistant' && shouldRenderAssistantRow(session)"
                                 class="message-row"
                                 :data-message-id="session.id || undefined">
                                 <botmsg :content="session.content" :session="session" :session-id="session_id"
@@ -254,12 +254,13 @@ import { rewindPrefillText, rewindBlockedByOutgoingWork, canReplaceRewindTranscr
 import { getSuggestedQuestions } from "@/api/agent/index";
 import { questionOriginFromSuggestion } from '@/utils/questionOrigin';
 import { deleteTemporaryAttachment, uploadTemporaryAttachment } from '@/api/chat/temporary-attachments';
-import { useStream } from '../../api/chat/streame'
+import { useStream, applyCropCanonStreamEvent, AUDIT_MODE_FORBIDDEN_NOTICE } from '../../api/chat/streame'
 import { listSteerSession, promoteSteerSession, removeSteerSession, steerSession } from '@/api/chat/steer';
 import { persistedAssistantId, previewSteerMessage, discardSteerPreview, reconcileSteerMessageId } from '@/utils/steerStreamFork';
 import { resumeSuspendedRunKey } from '@/utils/suspendedRun';
 import { useMenuStore } from '@/stores/menu';
 import { useSettingsStore } from '@/stores/settings';
+import { useCropCanonStore } from '@/stores/cropcanon';
 import { useBrowserConnectionStore } from '@/stores/browserConnection';
 import { MessagePlugin } from 'tdesign-vue-next';
 import { useI18n } from 'vue-i18n';
@@ -330,6 +331,7 @@ const emit = defineEmits(['update:modelId']);
 
 const usemenuStore = useMenuStore();
 const useSettingsStoreInstance = useSettingsStore();
+const cropcanonStore = useCropCanonStore();
 
 // Whether the active chat session is using the Agent pipeline (not quick-answer).
 const isAgentStreamSession = () => {
@@ -1113,6 +1115,38 @@ const {
     onAfterMsgList: async () => {
         activitySessionId.value = String(session_id.value);
         for (const message of messagesList) {
+            if (message.role === 'assistant') {
+                let metaObj = message.metadata;
+                if (typeof metaObj === 'string' && metaObj.trim()) {
+                    try {
+                        metaObj = JSON.parse(metaObj);
+                    } catch {
+                        metaObj = null;
+                    }
+                }
+                if (!message.verification && metaObj?.verification) {
+                    message.verification = metaObj.verification;
+                }
+                if (!message.agristats && metaObj?.agristats) {
+                    message.agristats = metaObj.agristats;
+                }
+                if (!message.agristats && Array.isArray(message.knowledge_references)) {
+                    const statsRef = message.knowledge_references.find((ref) => ref?.metadata?.agristats_json);
+                    if (statsRef?.metadata?.agristats_json) {
+                        try {
+                            const parsed = JSON.parse(String(statsRef.metadata.agristats_json));
+                            if (parsed && typeof parsed === 'object') {
+                                message.agristats = parsed;
+                            }
+                        } catch {
+                            /* ignore malformed serialized agristats metadata */
+                        }
+                    }
+                }
+                if (message.verification?.abstained || message.verification?.citations_cleared) {
+                    message.knowledge_references = [];
+                }
+            }
             if (message.role === 'assistant' && message.is_completed && message.suggestionSet === undefined) {
                 void loadFollowUpSuggestions(message, false);
             }
@@ -1190,6 +1224,9 @@ const {
         void flushSteerAfterTurn(persistedAssistantId(message));
     },
 });
+
+const shouldRenderAssistantRow = (session) =>
+    Boolean(session?.verification || session?.agristats?.matched || shouldRenderAssistantMessage(session));
 
 const showGlobalTypingIndicator = computed(() =>
     shouldShowGlobalTypingIndicator(messagesList, loading.value, isImRecovering.value),
@@ -1745,6 +1782,7 @@ const sendMsg = async (value, modelId = '', mentionedItems = [], imageFiles = []
         question_origin: options?.questionOrigin,
         page_context: agentEnabled ? (hostScope?.pageContext || undefined) : undefined,
         assistant_access: agentEnabled ? (hostScope?.assistantAccess || undefined) : undefined,
+        ...(props.embeddedMode ? { audit_mode: false } : cropcanonStore.buildQAControls()),
         method: 'POST',
         url: endpoint,
     });
@@ -1868,7 +1906,11 @@ watch(error, (newError) => {
         recoverIncompleteMessage();
         return;
     }
-    MessagePlugin.error(newError);
+    if (newError === AUDIT_MODE_FORBIDDEN_NOTICE) {
+        MessagePlugin.warning(newError);
+    } else {
+        MessagePlugin.error(newError);
+    }
     isReplying.value = false;
     loading.value = false;
     // 清空当前 assistant message ID
@@ -1890,6 +1932,22 @@ onChunk((data) => {
                 patch: { title },
             });
         }
+        return;
+    }
+    if (
+        applyCropCanonStreamEvent(messagesList, data, {
+            currentAssistantMessageId: currentAssistantMessageId.value,
+            isAgentMode: isAgentStreamSession(),
+            onCreatedMessage: (msg) => {
+                loading.value = false;
+                attachStreamDebugToMessage(msg);
+            },
+            onReferencesCleared: () => {
+                referencesDrawer.close();
+            },
+        })
+    ) {
+        scrollToBottom();
         return;
     }
     processStreamChunk(data);

@@ -26,7 +26,68 @@
       <ResourceListToolbar v-if="!authStore.isLiteMode" v-model="spaceSelection" v-model:query="keyword" :count-all="allKnowledgeBases"
       :count-mine="kbs.length" :count-by-org="effectiveSharedCountByOrg" :count-favorites="kbFavoritesCount"
       :count-recents="kbRecentsCount" />
+
+      <div class="cc-kb-studio-head">
+        <BotanicalHeroBanner
+          compact
+          eyebrow="CROPCANON · 农学文献典藏"
+          title="作物典藏与解析质检工作台"
+          subtitle="按作物域统筹品种选育专著、农艺技术规程与多点品比报告，对扫描乱码件执行数据库级隔离复核。"
+        >
+          <template #actions>
+            <div class="cc-kb-kpi-strip">
+              <div class="cc-kb-kpi">
+                <span class="cc-kb-kpi__label">知识库总数</span>
+                <strong class="cc-kb-kpi__value cc-tabular">{{ allKnowledgeBases }}</strong>
+              </div>
+              <div class="cc-kb-kpi">
+                <span class="cc-kb-kpi__label">文档总数</span>
+                <strong class="cc-kb-kpi__value cc-tabular">{{ totalDocumentCountAcrossKbs }}</strong>
+              </div>
+              <div class="cc-kb-kpi" :class="{ 'cc-kb-kpi--audit': cropCanonAuditMode }">
+                <span class="cc-kb-kpi__label">风险隔离监测状态</span>
+                <strong class="cc-kb-kpi__value cc-tabular">
+                  {{ cropCanonAuditMode ? '审计复核开启' : '默认隔离生效' }}
+                </strong>
+              </div>
+            </div>
+          </template>
+        </BotanicalHeroBanner>
+
+        <nav class="cc-crop-pill-bar" aria-label="作物域筛选">
+          <button
+            type="button"
+            class="cc-crop-pill cc-pressable"
+            :class="{ 'is-active': selectedCropFilter === '' }"
+            :aria-pressed="selectedCropFilter === ''"
+            @click="selectCropFilter('')"
+          >
+            <span>全部作物</span>
+            <span class="cc-crop-pill__count cc-tabular">{{ allKnowledgeBases }}</span>
+          </button>
+          <button
+            v-for="crop in CROPCANON_DOMAINS"
+            :key="crop.slug"
+            type="button"
+            class="cc-crop-pill cc-pressable"
+            :class="{ 'is-active': selectedCropFilter === crop.slug }"
+            :aria-pressed="selectedCropFilter === crop.slug"
+            @click="selectCropFilter(crop.slug)"
+          >
+            <span>{{ crop.labelZh }}</span>
+            <span v-if="cropKbCounts[crop.slug]" class="cc-crop-pill__count cc-tabular">
+              {{ cropKbCounts[crop.slug] }}
+            </span>
+          </button>
+        </nav>
+      </div>
+
       <div class="kb-list-main">
+        <EmptyState v-if="selectedCropFilter && !(loading || spaceKbsLoading) && visibleResultCount === 0" icon="search"
+          title="当前作物域暂无匹配知识库"
+          description="可在知识库标题或简介中标注对应作物名称，或切换回全部作物浏览完整典藏。">
+          <t-button variant="outline" @click="selectCropFilter('')">查看全部作物</t-button>
+        </EmptyState>
         <EmptyState v-if="keyword.trim() && !(loading || spaceKbsLoading) && visibleResultCount === 0" icon="search"
           :title="$t('common.noResult')">
           <t-button variant="outline" @click="keyword = ''">{{ $t('common.clear') }}</t-button>
@@ -595,7 +656,7 @@
         </div>
 
         <!-- 全部空状态：保留「新建知识库」CTA，因为是空间没有任何 KB 的真空场景 -->
-        <EmptyState v-if="!keyword.trim() && spaceSelection === 'all' && filteredKnowledgeBases.length === 0 && !loading" :title="$t('knowledgeList.empty.title')"
+        <EmptyState v-if="!selectedCropFilter && !keyword.trim() && spaceSelection === 'all' && filteredKnowledgeBases.length === 0 && !loading" :title="$t('knowledgeList.empty.title')"
           :description="$t('knowledgeList.empty.description')">
           <template #icon><ResourceIcon type="knowledge" :size="32" /></template>
           <t-button v-if="authStore.hasRole('contributor')" theme="primary" class="kb-create-btn"
@@ -607,15 +668,15 @@
 
         <!-- 收藏空状态：不放创建按钮——「没有收藏」 ≠ 「没有知识库」，
              正确引导是「去星标一下」，不是「再建一个」。 -->
-        <EmptyState v-if="!keyword.trim() && spaceSelection === 'favorites' && filteredKnowledgeBases.length === 0 && !loading" icon="star" :title="$t('knowledgeList.empty.favoritesTitle')"
+        <EmptyState v-if="!selectedCropFilter && !keyword.trim() && spaceSelection === 'favorites' && filteredKnowledgeBases.length === 0 && !loading" icon="star" :title="$t('knowledgeList.empty.favoritesTitle')"
           :description="$t('knowledgeList.empty.favoritesDescription')" />
 
         <!-- 最近空状态：同理，引导是「去打开一个」。 -->
-        <EmptyState v-if="!keyword.trim() && spaceSelection === 'recents' && filteredKnowledgeBases.length === 0 && !loading" icon="history" :title="$t('knowledgeList.empty.recentsTitle')"
+        <EmptyState v-if="!selectedCropFilter && !keyword.trim() && spaceSelection === 'recents' && filteredKnowledgeBases.length === 0 && !loading" icon="history" :title="$t('knowledgeList.empty.recentsTitle')"
           :description="$t('knowledgeList.empty.recentsDescription')" />
 
         <!-- 我的知识库空状态 -->
-        <EmptyState v-if="!keyword.trim() && spaceSelection === 'mine' && kbs.length === 0 && !loading" :title="$t('knowledgeList.empty.title')"
+        <EmptyState v-if="!selectedCropFilter && !keyword.trim() && spaceSelection === 'mine' && kbs.length === 0 && !loading" :title="$t('knowledgeList.empty.title')"
           :description="$t('knowledgeList.empty.description')">
           <template #icon><ResourceIcon type="knowledge" :size="32" /></template>
           <t-button v-if="authStore.hasRole('contributor')" theme="primary" class="kb-create-btn"
@@ -626,7 +687,7 @@
         </EmptyState>
 
         <!-- 空间下知识库空状态 -->
-        <EmptyState v-if="!keyword.trim() && spaceSelectionOrgId && !spaceKbsLoading && spaceKbsList.length === 0" :title="$t('knowledgeList.empty.sharedTitle')"
+        <EmptyState v-if="!selectedCropFilter && !keyword.trim() && spaceSelectionOrgId && !spaceKbsLoading && spaceKbsList.length === 0" :title="$t('knowledgeList.empty.sharedTitle')"
           :description="$t('knowledgeList.empty.sharedDescription')">
           <template #icon><ResourceIcon type="knowledge" :size="32" /></template>
         </EmptyState>
@@ -747,11 +808,26 @@ import {
   type ResourceSortAccessors,
   type ResourceSortValue,
 } from '@/utils/resourceSorting'
+import BotanicalHeroBanner from '@/components/cropcanon/BotanicalHeroBanner.vue'
+import {
+  CROPCANON_DOMAINS,
+  inferKbCropSlugs,
+  matchKbCropDomain,
+  readCropCanonAuditMode,
+} from './components/cropcanonKnowledgeHelpers'
 
 const router = useRouter()
 const route = useRoute()
 const uiStore = useUIStore()
 const authStore = useAuthStore()
+const cropCanonAuditMode = ref(readCropCanonAuditMode())
+const syncCropCanonAuditMode = () => {
+  cropCanonAuditMode.value = readCropCanonAuditMode()
+}
+const selectedCropFilter = ref<string>('')
+const selectCropFilter = (slug: string) => {
+  selectedCropFilter.value = selectedCropFilter.value === slug ? '' : slug
+}
 const { loaded: modelsReadyLoaded, isReadyForDocumentKb } = useTenantModelReadiness()
 const orgStore = useOrganizationStore()
 const chatResources = useChatResourcesStore()
@@ -840,6 +916,47 @@ const sharedKbs = computed<SharedKnowledgeBase[]>(() => orgStore.sharedKnowledge
 
 const allKnowledgeBases = computed(() => kbs.value.length + sharedKbs.value.length)
 
+const uniqueVisibleKbItems = computed(() => {
+  const seen = new Set<string>()
+  const list: any[] = []
+  for (const kb of kbs.value) {
+    if (kb?.id && !seen.has(kb.id)) {
+      seen.add(kb.id)
+      list.push(kb)
+    }
+  }
+  for (const s of sharedKbs.value) {
+    const skb = s?.knowledge_base
+    if (skb?.id && !seen.has(skb.id)) {
+      seen.add(skb.id)
+      list.push(skb)
+    }
+  }
+  return list
+})
+
+const totalDocumentCountAcrossKbs = computed(() => {
+  let totalDocs = 0
+  for (const kb of uniqueVisibleKbItems.value) {
+    const n = kb?.type === 'faq' ? Number(kb?.chunk_count || 0) : Number(kb?.knowledge_count || 0)
+    if (Number.isFinite(n) && n > 0) totalDocs += n
+  }
+  return totalDocs
+})
+
+const cropKbCounts = computed<Record<string, number>>(() => {
+  const counts: Record<string, number> = {}
+  for (const domain of CROPCANON_DOMAINS) {
+    counts[domain.slug] = 0
+  }
+  for (const kb of uniqueVisibleKbItems.value) {
+    for (const slug of inferKbCropSlugs(kb)) {
+      counts[slug] = (counts[slug] || 0) + 1
+    }
+  }
+  return counts
+})
+
 // 当前选中的是空间 ID（非全部、非我的、非收藏/最近这类伪 scope）
 // NB: keep the reserved-scope list in sync with ResourceListToolbar's
 // non-org buckets — otherwise a new pseudo-scope (e.g. "favorites")
@@ -865,7 +982,11 @@ const unsearchedSortedMineKbs = computed<KB[]>(() => {
     flatKnowledgeBaseSortAccessors,
   )
 })
-const sortedMineKbs = computed(() => unsearchedSortedMineKbs.value.filter(item => matchesResourceQuery(item, keyword.value)))
+const sortedMineKbs = computed(() =>
+  unsearchedSortedMineKbs.value.filter(
+    item => matchesResourceQuery(item, keyword.value) && matchKbCropDomain(item, selectedCropFilter.value),
+  ),
+)
 
 // 空间视角固定保持“我共享的 → 可编辑 → 仅查看”，用户选择只影响组内顺序。
 const unsearchedSortedSpaceKbsList = computed(() => {
@@ -879,7 +1000,13 @@ const unsearchedSortedSpaceKbsList = computed(() => {
     sharedKnowledgeBaseSortAccessors,
   )
 })
-const sortedSpaceKbsList = computed(() => unsearchedSortedSpaceKbsList.value.filter(item => matchesResourceQuery(item.knowledge_base, keyword.value)))
+const sortedSpaceKbsList = computed(() =>
+  unsearchedSortedSpaceKbsList.value.filter(
+    item =>
+      matchesResourceQuery(item.knowledge_base, keyword.value) &&
+      matchKbCropDomain(item.knowledge_base, selectedCropFilter.value),
+  ),
+)
 const spaceCountByOrg = ref<Record<string, number>>({})
 
 // 各空间下的共享知识库数量（用于侧栏展示）：优先用接口返回的该空间总数，否则用「共享给我」数量
@@ -1110,7 +1237,11 @@ const unsearchedFilteredKnowledgeBases = computed(() => {
     flatKnowledgeBaseSortAccessors,
   )
 })
-const filteredKnowledgeBases = computed(() => unsearchedFilteredKnowledgeBases.value.filter(item => matchesResourceQuery(item, keyword.value)))
+const filteredKnowledgeBases = computed(() =>
+  unsearchedFilteredKnowledgeBases.value.filter(
+    item => matchesResourceQuery(item, keyword.value) && matchKbCropDomain(item, selectedCropFilter.value),
+  ),
+)
 
 const showKbListEmpty = computed(() => {
   if (loading.value || keyword.value.trim()) return false
@@ -1209,10 +1340,17 @@ onMounted(() => {
     }
   })
 
+  syncCropCanonAuditMode()
+  window.addEventListener('cropcanon:controls-changed', syncCropCanonAuditMode)
+  window.addEventListener('focus', syncCropCanonAuditMode)
+  window.addEventListener('storage', syncCropCanonAuditMode)
   window.addEventListener('knowledgeFileUploaded', handleUploadFinishedEvent as EventListener)
 })
 
 onUnmounted(() => {
+  window.removeEventListener('cropcanon:controls-changed', syncCropCanonAuditMode)
+  window.removeEventListener('focus', syncCropCanonAuditMode)
+  window.removeEventListener('storage', syncCropCanonAuditMode)
   window.removeEventListener('knowledgeFileUploaded', handleUploadFinishedEvent as EventListener)
 
   if (uploadRefreshTimer) {
@@ -1927,15 +2065,108 @@ watch(keyword, () => { collapsedKbSections.value = new Set() })
   }
 }
 
-.kb-card.highlight-flash {
+.kb-card.kb-card.highlight-flash {
   animation: highlightFlash 0.6s ease-in-out 3;
-  border-color: var(--td-brand-color) !important;
-  box-shadow: 0 0 12px color-mix(in srgb, var(--td-brand-color) 30%, transparent) !important;
+  border-color: var(--td-brand-color);
+  box-shadow: 0 0 12px color-mix(in srgb, var(--td-brand-color) 30%, transparent);
 }
 
 // 删除确认对话框样式
-:deep(.t-dialog__position.t-dialog--top) {
-  padding-top: 40vh !important;
+:deep(.t-dialog__position.t-dialog__position.t-dialog--top) {
+  padding-top: 40vh;
+}
+
+.cc-kb-studio-head {
+  display: flex;
+  flex-direction: column;
+  gap: var(--app-space-3);
+  margin-bottom: var(--app-space-4);
+}
+
+.cc-kb-kpi-strip {
+  display: flex;
+  align-items: stretch;
+  flex-wrap: wrap;
+  gap: var(--app-space-2);
+}
+
+.cc-kb-kpi {
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  gap: 2px;
+  min-width: 112px;
+  padding: var(--app-space-2) var(--app-space-3);
+  border-radius: var(--cc-radius-card);
+  background: var(--cc-card-bg);
+  border: 1px solid var(--cc-hairline);
+}
+
+.cc-kb-kpi--audit {
+  background: var(--cc-terracotta-soft);
+  border-color: color-mix(in srgb, var(--cc-terracotta) 25%, transparent);
+}
+
+.cc-kb-kpi__label {
+  font-size: var(--app-text-2xs);
+  color: var(--cc-ink-3);
+  font-weight: 500;
+}
+
+.cc-kb-kpi__value {
+  font-size: var(--app-text-base);
+  color: var(--cc-ink-1);
+}
+
+.cc-kb-kpi--audit .cc-kb-kpi__value {
+  color: var(--cc-terracotta-ink);
+}
+
+.cc-crop-pill-bar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--app-space-2);
+}
+
+.cc-crop-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--app-space-1);
+  padding: 5px 12px;
+  border-radius: var(--app-radius-pill);
+  border: 1px solid var(--cc-hairline);
+  background: var(--cc-card-bg);
+  color: var(--cc-ink-2);
+  font-family: var(--app-font-family);
+  font-size: var(--app-text-sm);
+  font-weight: 500;
+  cursor: pointer;
+
+  &.is-active {
+    background: var(--td-brand-color);
+    border-color: var(--td-brand-color);
+    color: var(--cc-on-brand);
+    font-weight: 600;
+    box-shadow: var(--cc-shadow-pill);
+  }
+
+  &:focus-visible {
+    outline: 2px solid var(--td-brand-color);
+    outline-offset: 2px;
+  }
+}
+
+.cc-crop-pill__count {
+  font-size: var(--app-text-2xs);
+  opacity: 0.85;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .cc-crop-pill:hover:not(.is-active) {
+    border-color: var(--td-brand-color);
+    color: var(--cc-ink-1);
+  }
 }
 
 .resource-list-header();
@@ -2093,10 +2324,20 @@ watch(keyword, () => { collapsedKbSections.value = new Set() })
 // 右侧滑入动画
 .shared-detail-drawer-enter-active,
 .shared-detail-drawer-leave-active {
-  transition: opacity 0.25s ease;
+  transition: opacity var(--app-motion-base) var(--app-ease-out);
 
   .shared-detail-drawer {
-    transition: transform 0.25s ease;
+    transition: transform var(--app-motion-base) var(--app-ease-out);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .shared-detail-drawer-enter-active,
+  .shared-detail-drawer-leave-active,
+  .shared-detail-drawer-enter-active .shared-detail-drawer,
+  .shared-detail-drawer-leave-active .shared-detail-drawer,
+  .cc-crop-pill {
+    transition: none;
   }
 }
 

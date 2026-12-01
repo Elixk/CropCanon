@@ -1,11 +1,23 @@
 import { fetchEventSource } from '@microsoft/fetch-event-source';
 import { ref, onUnmounted } from 'vue';
+import { getActivePinia } from 'pinia';
 import { generateRandomString } from '@/utils/index';
 import i18n from '@/i18n';
 import { getApiBaseUrl } from '@/utils/api-base';
 import type { AssistantAccessLevel } from '@/api/assistant';
-export type { CollaborationStatus, CollaborationTaskStatus, CollaborationProgress,
-  CollaborationStatusStreamEvent, ProgressStreamEvent, AgentStepRecord, ChatHistoryMessage } from './streamTypes';
+import type { AgriStatsResult, CropCanonQAControls, VerificationResult } from '@/api/cropcanon';
+import { useCropCanonStore } from '@/stores/cropcanon';
+export type {
+  CollaborationStatus,
+  CollaborationTaskStatus,
+  CollaborationProgress,
+  CollaborationStatusStreamEvent,
+  ProgressStreamEvent,
+  VerificationStreamEvent,
+  AgriStatsStreamEvent,
+  AgentStepRecord,
+  ChatHistoryMessage,
+} from './streamTypes';
 import {
   sanitizeStreamRequestBody,
   type StreamRequestMeta,
@@ -56,6 +68,221 @@ interface StreamOptions {
   chunkInterval?: number
 }
 
+const CROPCANON_CONTROLS_STORAGE_KEY = 'cropcanon_research_controls_v1';
+
+export const AUDIT_MODE_FORBIDDEN_NOTICE =
+  '当前账号无权开启「风险文献审计」模式（需工作空间管理员或知识库贡献者权限），已自动恢复为标准检索模式。';
+
+export class StreamAuditForbiddenError extends Error {
+  readonly status = 403;
+  constructor(message = AUDIT_MODE_FORBIDDEN_NOTICE) {
+    super(message);
+    this.name = 'StreamAuditForbiddenError';
+  }
+}
+
+function readPersistedCropCanonControlsFallback(): CropCanonQAControls {
+  try {
+    const raw = typeof localStorage !== 'undefined' ? localStorage.getItem(CROPCANON_CONTROLS_STORAGE_KEY) : null;
+    if (!raw) {
+      return { audit_mode: false, enable_multi_hop: true, enable_verification: true };
+    }
+    const parsed = JSON.parse(raw);
+    const cropScope = Array.isArray(parsed?.cropScope)
+      ? parsed.cropScope.filter((s: unknown): s is string => typeof s === 'string' && s.trim().length > 0)
+      : [];
+    return {
+      ...(cropScope.length > 0 ? { crop_scope: cropScope } : {}),
+      audit_mode: Boolean(parsed?.auditMode),
+      enable_multi_hop: parsed?.enableMultiHop !== false,
+      enable_verification: parsed?.enableVerification !== false,
+    };
+  } catch {
+    return { audit_mode: false, enable_multi_hop: true, enable_verification: true };
+  }
+}
+
+function markPersistedAuditModeForbiddenFallback(): void {
+  try {
+    if (typeof localStorage === 'undefined' || typeof localStorage.setItem !== 'function') return;
+    const current = readPersistedCropCanonControlsFallback();
+    localStorage.setItem(
+      CROPCANON_CONTROLS_STORAGE_KEY,
+      JSON.stringify({
+        cropScope: current.crop_scope || [],
+        auditMode: false,
+        enableMultiHop: current.enable_multi_hop !== false,
+        enableVerification: current.enable_verification !== false,
+      }),
+    );
+  } catch {
+    /* ignore storage errors */
+  }
+}
+
+function resolveDefaultCropCanonControls(): {
+  store: ReturnType<typeof useCropCanonStore> | null;
+  controls: CropCanonQAControls;
+} {
+  if (getActivePinia()) {
+    const store = useCropCanonStore();
+    return { store, controls: store.buildQAControls() };
+  }
+  return { store: null, controls: readPersistedCropCanonControlsFallback() };
+}
+
+export interface ApplyCropCanonStreamOptions {
+  currentAssistantMessageId?: string;
+  isAgentMode?: boolean;
+  onCreatedMessage?: (message: Record<string, any>) => void;
+  onReferencesCleared?: (message: Record<string, any>) => void;
+}
+
+function extractStreamReferences(parsed: Record<string, any>): any[] | null {
+  const payload = parsed?.data as Record<string, any> | undefined;
+  if (Array.isArray(parsed?.knowledge_references)) return parsed.knowledge_references;
+  if (Array.isArray(payload?.references)) return payload.references;
+  if (Array.isArray(payload?.knowledge_references)) return payload.knowledge_references;
+  return null;
+}
+
+function findMatchingAssistantMessages(
+  messagesList: Array<Record<string, any>>,
+  parsed: Record<string, any>,
+  currentAssistantMessageId = '',
+): Array<Record<string, any>> {
+  const dataId = typeof parsed?.id === 'string' ? parsed.id : '';
+  const assistantId =
+    (typeof parsed?.assistant_message_id === 'string' && parsed.assistant_message_id) ||
+    currentAssistantMessageId ||
+    '';
+
+  const matched = messagesList.filter((item) => {
+    if (item?.role !== 'assistant') return false;
+    if (dataId && (item.request_id === dataId || item.id === dataId)) return true;
+    if (
+      assistantId &&
+      (item.id === assistantId ||
+        item.assistant_message_id === assistantId ||
+        item.request_id === assistantId)
+    ) {
+      return true;
+    }
+    return false;
+  });
+  if (matched.length > 0) return matched;
+
+  for (let i = messagesList.length - 1; i >= 0; i--) {
+    const item = messagesList[i];
+    if (item?.role === 'assistant' && !item.is_completed) return [item];
+  }
+  return [];
+}
+
+/**
+ * Applies CropCanon SSE events (`verification`, `agristats`, and abstention
+ * empty-array `references`) onto the active assistant message in `messagesList`.
+ * Returns `true` when the chunk was handled here and should NOT fall through
+ * to generic answer-text accumulation.
+ */
+export function applyCropCanonStreamEvent(
+  messagesList: Array<Record<string, any>>,
+  parsed: Record<string, any>,
+  options: ApplyCropCanonStreamOptions = {},
+): boolean {
+  if (!parsed || typeof parsed !== 'object') return false;
+  const responseType = parsed.response_type;
+
+  if (responseType === 'references') {
+    const refs = extractStreamReferences(parsed);
+    const targets = findMatchingAssistantMessages(
+      messagesList,
+      parsed,
+      options.currentAssistantMessageId,
+    );
+    const alreadyClearedByVerification = targets.some(
+      (msg) => msg.verification?.abstained || msg.verification?.citations_cleared,
+    );
+    if ((refs !== null && refs.length === 0) || alreadyClearedByVerification) {
+      for (const msg of targets) {
+        msg.knowledge_references = [];
+        options.onReferencesCleared?.(msg);
+      }
+      return true;
+    }
+    return false;
+  }
+
+  if (responseType !== 'verification' && responseType !== 'agristats') {
+    return false;
+  }
+
+  let targets = findMatchingAssistantMessages(
+    messagesList,
+    parsed,
+    options.currentAssistantMessageId,
+  );
+
+  if (targets.length === 0) {
+    const assistantId =
+      typeof parsed.assistant_message_id === 'string' ? parsed.assistant_message_id : undefined;
+    const reqId = typeof parsed.id === 'string' ? parsed.id : options.currentAssistantMessageId;
+    const isAgent = Boolean(options.isAgentMode);
+    const shell: Record<string, any> = {
+      id: assistantId || reqId,
+      assistant_message_id: assistantId,
+      request_id: reqId,
+      role: 'assistant',
+      content: '',
+      showThink: false,
+      thinkContent: '',
+      thinking: false,
+      isAgentMode: isAgent,
+      isRagMode: !isAgent,
+      is_completed: false,
+      ...(isAgent
+        ? {
+            agentEventStream: [],
+            _eventMap: new Map(),
+            _pendingToolCalls: new Map(),
+          }
+        : {}),
+      knowledge_references: [],
+    };
+    messagesList.push(shell);
+    options.onCreatedMessage?.(shell);
+    targets = [shell];
+  }
+
+  const target = targets[targets.length - 1];
+
+  if (responseType === 'verification') {
+    const verification = (parsed.data?.verification ?? parsed.verification) as
+      | VerificationResult
+      | undefined;
+    if (verification) {
+      target.verification = verification;
+      if (verification.abstained || verification.citations_cleared) {
+        for (const msg of targets) {
+          msg.knowledge_references = [];
+          options.onReferencesCleared?.(msg);
+        }
+      }
+    }
+    return true;
+  }
+
+  if (responseType === 'agristats') {
+    const agristats = (parsed.data?.agristats ?? parsed.agristats) as AgriStatsResult | undefined;
+    if (agristats) {
+      target.agristats = agristats;
+    }
+    return true;
+  }
+
+  return false;
+}
+
 export function useStream() {
   // 响应式状态
   const output = ref('')              // 显示内容
@@ -71,7 +298,7 @@ export function useStream() {
   let renderTimer: number | null = null
 
   // 启动流式请求
-  const startStream = async (params: { session_id: any; query: any; knowledge_base_ids?: string[]; knowledge_ids?: string[]; tag_ids?: string[]; agent_enabled?: boolean; agent_id?: string; agent_source_tenant_id?: string | number; web_search_enabled?: boolean; local_browser_enabled?: boolean; summary_model_id?: string; reasoning_effort?: string; mcp_service_ids?: string[]; skill_names?: string[]; mentioned_items?: Array<{id: string; name: string; type: string; kb_type?: string; kb_id?: string; kb_name?: string; service_id?: string; skill_name?: string}>; images?: Array<{data: string}>; attachment_uploads?: Array<{data: string; file_name: string; file_size: number}>; attachment_ids?: string[]; suggestion_attribution?: { suggestion_set_id: string; question_id: string }; question_origin?: { knowledge_base_id: string; knowledge_id?: string }; page_context?: PageContextPayload; assistant_access?: AssistantAccessLevel; method: string; url: string; resume_pending_id?: string; embed_token?: string; embed_session_sig?: string; embed_visitor_id?: string }) => {
+  const startStream = async (params: { session_id: any; query: any; knowledge_base_ids?: string[]; knowledge_ids?: string[]; tag_ids?: string[]; agent_enabled?: boolean; agent_id?: string; agent_source_tenant_id?: string | number; web_search_enabled?: boolean; local_browser_enabled?: boolean; summary_model_id?: string; reasoning_effort?: string; mcp_service_ids?: string[]; skill_names?: string[]; mentioned_items?: Array<{id: string; name: string; type: string; kb_type?: string; kb_id?: string; kb_name?: string; service_id?: string; skill_name?: string}>; images?: Array<{data: string}>; attachment_uploads?: Array<{data: string; file_name: string; file_size: number}>; attachment_ids?: string[]; suggestion_attribution?: { suggestion_set_id: string; question_id: string }; question_origin?: { knowledge_base_id: string; knowledge_id?: string }; page_context?: PageContextPayload; assistant_access?: AssistantAccessLevel; crop_scope?: string[]; audit_mode?: boolean; enable_multi_hop?: boolean; enable_verification?: boolean; method: string; url: string; resume_pending_id?: string; embed_token?: string; embed_session_sig?: string; embed_visitor_id?: string }) => {
     const myGeneration = ++streamGeneration
     const streamAbort = controller
     // 重置状态
@@ -203,6 +430,25 @@ export function useStream() {
       if (params.assistant_access) {
         postBody.assistant_access = params.assistant_access;
       }
+      const { store: cropcanonStore, controls: storeControls } = resolveDefaultCropCanonControls();
+      const effectiveCropScope =
+        params.crop_scope !== undefined ? params.crop_scope : storeControls.crop_scope;
+      const effectiveAuditMode =
+        params.audit_mode !== undefined ? params.audit_mode : (storeControls.audit_mode ?? false);
+      const effectiveMultiHop =
+        params.enable_multi_hop !== undefined
+          ? params.enable_multi_hop
+          : (storeControls.enable_multi_hop ?? true);
+      const effectiveVerification =
+        params.enable_verification !== undefined
+          ? params.enable_verification
+          : (storeControls.enable_verification ?? true);
+      if (Array.isArray(effectiveCropScope) && effectiveCropScope.length > 0) {
+        postBody.crop_scope = [...effectiveCropScope];
+      }
+      postBody.audit_mode = Boolean(effectiveAuditMode);
+      postBody.enable_multi_hop = Boolean(effectiveMultiHop);
+      postBody.enable_verification = Boolean(effectiveVerification);
       postBody.channel = embedToken ? "embed" : "web";
 
       lastStreamRequest.value = {
@@ -254,6 +500,14 @@ export function useStream() {
         onopen: async (res) => {
           // 401 is recoverable (refresh + replay); everything else is not.
           if (res.status === 401) throw new StreamAuthError(res.status);
+          if (res.status === 403 && postBody.audit_mode === true && streamMethod === 'POST') {
+            if (cropcanonStore) {
+              cropcanonStore.markAuditModeForbidden();
+            } else {
+              markPersistedAuditModeForbiddenFallback();
+            }
+            throw new StreamAuditForbiddenError(AUDIT_MODE_FORBIDDEN_NOTICE);
+          }
           if (!res.ok) throw new Error(`HTTP ${res.status}`);
           console.log(`[TTFB] response:headers request_id=${requestID} elapsed_ms=${(performance.now() - sentAt).toFixed(1)}`);
           if (myGeneration === streamGeneration) isLoading.value = false;
@@ -284,7 +538,7 @@ export function useStream() {
         },
 
         onerror: (err) => {
-          if (isStreamAuthError(err)) throw err;
+          if (isStreamAuthError(err) || err instanceof StreamAuditForbiddenError) throw err;
           throw new Error(`${i18n.global.t('error.streamFailed')}: ${err}`);
         },
 
@@ -321,7 +575,7 @@ export function useStream() {
           });
           break;
         } catch (err) {
-          if (!canReconnect() || isStreamAuthError(err) || reconnectAttempts >= 8) throw err;
+          if (!canReconnect() || isStreamAuthError(err) || err instanceof StreamAuditForbiddenError || reconnectAttempts >= 8) throw err;
           reconnectAttempts++;
           // The server may still be restarting. A stop/new turn invalidates
           // this retry before it can attach or change visible state.

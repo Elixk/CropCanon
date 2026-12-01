@@ -50,18 +50,23 @@ export const useCropCanonStore = defineStore('cropcanon', () => {
   const auditModeForbidden = ref<boolean>(false)
 
   const persist = () => {
+    const payload: PersistedControls = {
+      cropScope: cropScope.value,
+      auditMode: auditMode.value,
+      enableMultiHop: enableMultiHop.value,
+      enableVerification: enableVerification.value,
+    }
     try {
-      localStorage.setItem(
-        STORAGE_KEY,
-        JSON.stringify({
-          cropScope: cropScope.value,
-          auditMode: auditMode.value,
-          enableMultiHop: enableMultiHop.value,
-          enableVerification: enableVerification.value,
-        }),
-      )
+      localStorage.setItem(STORAGE_KEY, JSON.stringify(payload))
     } catch {
       /* ignore storage quota errors */
+    }
+    try {
+      if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function') {
+        window.dispatchEvent(new CustomEvent('cropcanon:controls-changed', { detail: payload }))
+      }
+    } catch {
+      /* ignore non-browser SSR test environments */
     }
   }
 

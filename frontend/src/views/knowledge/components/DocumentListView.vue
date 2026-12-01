@@ -33,7 +33,25 @@ interface KnowledgeItem {
   isMore?: boolean;
   stalled_minutes?: number;
   stall_state?: string;
+  metadata?: any;
+  error_message?: string;
 }
+
+const isRowQuarantined = (item: KnowledgeItem): boolean => {
+  const raw = item?.metadata;
+  let meta: any = {};
+  if (typeof raw === 'string' && raw.trim()) {
+    try { meta = JSON.parse(raw); } catch { meta = {}; }
+  } else if (raw && typeof raw === 'object') {
+    meta = raw;
+  }
+  if (meta?.parse_risk === true || meta?.parse_risk === 'true') return true;
+  return Boolean(item.tags?.some((tag) => {
+    const id = String(tag?.id || '').toLowerCase();
+    const name = String(tag?.name || '').toLowerCase();
+    return id === 'parse_risk' || name === 'parse_risk' || name === '隔离复核';
+  }));
+};
 
 const props = defineProps<{
   items: KnowledgeItem[];
@@ -103,6 +121,7 @@ const formatTime = (time?: string) => {
 
 const getSourceInfo = (item: KnowledgeItem): { icon: string; label: string } => {
   const ch = item.channel;
+  if (ch === 'academic') return { icon: 'cloud-download', label: '开放学术文献' };
   if (ch === 'feishu') return { icon: 'cloud-download', label: t('knowledgeBase.channelFeishu') };
   // Drive (云盘) connectors use their own channel so Drive docs show
   // "飞书云盘" / "Lark 云盘", distinct from the wiki connector's "飞书".
@@ -318,7 +337,7 @@ const handleAction = (action: 'download' | 'edit' | 'reparse' | 'cancel-parse' |
 
     <div class="doc-list-body" role="rowgroup">
       <div v-for="item in items" :key="item.id" class="doc-list-row"
-        :class="{ selected: selectedIds.has(item.id), 'menu-open': moreOpen === item.id }" :data-select-id="item.id"
+        :class="{ selected: selectedIds.has(item.id), 'menu-open': moreOpen === item.id, 'is-parse-risk': isRowQuarantined(item) }" :data-select-id="item.id"
         role="row" @click="emit('open', item)">
         <div class="cell cell-check" role="cell" @click.stop>
           <t-checkbox v-if="canEdit || canDownload" class="doc-list-check" size="small" :checked="selectedIds.has(item.id)" :title="item.file_name"
@@ -332,7 +351,9 @@ const handleAction = (action: 'download' | 'edit' | 'reparse' | 'cancel-parse' |
             <div class="row-title-line">
               <button type="button" class="row-file-name" :title="item.description ? `${item.file_name}\n${item.description}` : item.file_name"
                 @click.stop="emit('open', item)">{{ item.file_name }}</button>
+              <slot name="risk-badge" :item="item" />
             </div>
+            <slot name="preflight-error" :item="item" />
             <span class="row-file-meta">
               <span class="row-source"><t-icon :name="getSourceInfo(item).icon" />{{ getSourceInfo(item).label }}</span>
               <template v-if="formatFileSize(item.file_size)">
@@ -699,19 +720,19 @@ const handleAction = (action: 'download' | 'edit' | 'reparse' | 'cancel-parse' |
 }
 
 /* TDesign 勾选框：去掉空白 label、与表格行对齐 */
-.doc-list-check {
+.doc-list-view .doc-list-check {
   margin: 0;
 
   :deep(.t-checkbox) {
     align-items: center;
   }
 
-  :deep(.t-checkbox__label) {
-    display: none !important;
-    width: 0 !important;
-    min-width: 0 !important;
-    margin: 0 !important;
-    padding: 0 !important;
+  :deep(.t-checkbox__label.t-checkbox__label) {
+    display: none;
+    width: 0;
+    min-width: 0;
+    margin: 0;
+    padding: 0;
   }
 
   :deep(.t-checkbox__input) {
@@ -731,7 +752,7 @@ const handleAction = (action: 'download' | 'edit' | 'reparse' | 'cancel-parse' |
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  font-size: 26px;
+  font-size: var(--app-text-4xl);
   background: transparent;
   color: var(--td-text-color-secondary);
 }
@@ -830,7 +851,7 @@ const handleAction = (action: 'download' | 'edit' | 'reparse' | 'cancel-parse' |
   box-sizing: border-box;
   padding: 2px 7px;
   border: 0;
-  border-radius: 5px;
+  border-radius: var(--app-radius-xs);
   background: var(--td-bg-color-secondarycontainer);
   color: var(--td-text-color-secondary);
   font: inherit;
@@ -850,7 +871,7 @@ const handleAction = (action: 'download' | 'edit' | 'reparse' | 'cancel-parse' |
   gap: 4px;
   padding: 2px 7px;
   border: 1px dashed var(--td-component-stroke);
-  border-radius: 5px;
+  border-radius: var(--app-radius-xs);
   background: transparent;
   color: var(--td-text-color-placeholder);
   font: inherit;
@@ -886,7 +907,7 @@ const handleAction = (action: 'download' | 'edit' | 'reparse' | 'cancel-parse' |
   justify-content: center;
   border: 0;
   background: transparent;
-  border-radius: 5px;
+  border-radius: var(--app-radius-xs);
   color: var(--td-text-color-secondary);
   cursor: pointer;
   opacity: 0;
@@ -910,6 +931,20 @@ const handleAction = (action: 'download' | 'edit' | 'reparse' | 'cancel-parse' |
   gap: 4px;
 }
 .meta-sep { opacity: 0.6; }
+.doc-list-row.is-parse-risk:not(.selected) {
+  background: var(--cc-terracotta-soft);
+  box-shadow: inset 3px 0 0 var(--cc-terracotta);
+}
+.doc-list-row.is-parse-risk:not(.selected):hover {
+  background: color-mix(in srgb, var(--cc-terracotta) 12%, var(--cc-terracotta-soft));
+}
+.row-title-line {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--app-space-2);
+  min-width: 0;
+}
 .doc-list-row.selected { background: var(--app-selection-bg); }
 .row-file-name:focus-visible,
 .row-file-folder:focus-visible,

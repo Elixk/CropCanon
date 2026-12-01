@@ -19,6 +19,7 @@ import { useOrganizationStore } from '@/stores/organization';
 import KnowledgeBaseSelector from './KnowledgeBaseSelector.vue';
 import MentionSelector from './MentionSelector.vue';
 import AgentSelector from './AgentSelector.vue';
+import CropCanonChatControls from './cropcanon/CropCanonChatControls.vue';
 import { getCaretCoordinates } from '@/utils/caret';
 import { getRootZoom, rectToCssPx, cssViewportSize } from '@/utils/zoom';
 import { type ModelConfig } from '@/api/model';
@@ -2778,6 +2779,7 @@ defineExpose({
     <!-- Hidden file input for image upload -->
     <input ref="imageInputRef" type="file" accept="image/jpeg,image/png,image/gif,image/webp" multiple
       style="display:none" @change="handleImageSelect" />
+    <CropCanonChatControls v-if="!embeddedMode" :compact="compact" />
     <!-- 队列紧贴输入框上方，不参与输入区的焦点高亮 -->
     <div v-if="queuedSteers.length" class="steer-queue" role="list" :aria-label="$t('input.steerQueueWaiting')">
       <div v-for="item in queuedSteers" :key="item.steer_id" class="steer-queue-item" role="listitem">
