@@ -196,6 +196,10 @@ func RegisterMyInvitationRoutes(r *gin.RouterGroup, invitationHandler *handler.T
 // h may be nil in environments built without the dependency wired; a no-op
 // registration is preferable to a startup crash, as with the invitation inbox.
 func RegisterMyEnvVarRoutes(r *gin.RouterGroup, h *handler.MeEnvVarHandler) {
+	registerMyEnvVarRoutes(r, h, true)
+}
+
+func registerMyEnvVarRoutes(r *gin.RouterGroup, h *handler.MeEnvVarHandler, includeSandboxRoutes bool) {
 	if h == nil {
 		return
 	}
@@ -204,8 +208,10 @@ func RegisterMyEnvVarRoutes(r *gin.RouterGroup, h *handler.MeEnvVarHandler) {
 		me.GET("", h.List)
 		me.PUT("/skill", h.SetSkill)
 		me.DELETE("/skill", h.DeleteSkill)
-		me.PUT("/sandbox", h.SetSandbox)
-		me.DELETE("/sandbox", h.DeleteSandbox)
+		if includeSandboxRoutes {
+			me.PUT("/sandbox", h.SetSandbox)
+			me.DELETE("/sandbox", h.DeleteSandbox)
+		}
 	}
 }
 

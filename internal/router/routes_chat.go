@@ -79,8 +79,8 @@ func registerSessionRoutes(
 		if includeSandboxRoutes {
 			sessions.POST("/:session_id/sandbox/terminal-ticket", handler.IssueSandboxTerminalTicket)
 			sessions.POST("/:session_id/sandbox/desktop-ticket", handler.IssueSandboxDesktopTicket)
+			sessions.POST("/:session_id/sandbox/desktop/activity", handler.ReportSandboxDesktopActivity)
 		}
-		sessions.POST("/:session_id/sandbox/desktop/activity", handler.ReportSandboxDesktopActivity)
 		sessions.GET("/:id/local-browser", handler.BrowserSkillConnection)
 		sessions.POST("/:session_id/local-browser", handler.BrowserSkillConnection)
 		// Mid-run message injection: append a user message to the turn that is

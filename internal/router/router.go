@@ -316,7 +316,7 @@ func NewRouter(params RouterParams) *gin.Engine {
 		if !isCropCanon {
 			RegisterSandboxConfigRoutes(v1, params.SandboxConfigHandler, params.SandboxSkillHandler, rbacGuards)
 		}
-		RegisterMyEnvVarRoutes(v1, params.MeEnvVarHandler)
+		registerMyEnvVarRoutes(v1, params.MeEnvVarHandler, !isCropCanon)
 		if params.SessionHandler != nil {
 			v1.GET("/me/browser", params.SessionHandler.BrowserSkillAccount)
 			v1.GET("/me/browser/extension", params.SessionHandler.BrowserSkillDownload)
