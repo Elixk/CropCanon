@@ -61,6 +61,44 @@ func TestBuiltinOperationsMatchRegisteredRoutes(t *testing.T) {
 	}
 }
 
+// TestBuiltinOperationsMatchCropCanonRoutes verifies that booting with
+// CROPCANON_EDITION=cropcanon (where organizations, shared KBs/agents, IM,
+// embed, and sandbox routes are intentionally pruned) never panics in
+// assertRouterOperationRoutesExist.
+func TestBuiltinOperationsMatchCropCanonRoutes(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	engine := gin.New()
+	g := newRBACGuards(nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil)
+	v1 := engine.Group("/api/v1")
+	RegisterKnowledgeBaseRoutes(v1, &handler.KnowledgeBaseHandler{}, g)
+	RegisterKnowledgeBaseActivityRoutes(v1, &handler.AuditLogHandler{}, g)
+	RegisterKnowledgeRoutes(v1, &handler.KnowledgeHandler{}, g)
+	RegisterWikiPageRoutes(v1, &handler.WikiPageHandler{}, g)
+	RegisterChunkRoutes(v1, &handler.ChunkHandler{}, g)
+	RegisterKnowledgeTagRoutes(v1, &handler.TagHandler{}, g)
+	RegisterFAQRoutes(v1, &handler.FAQHandler{}, g)
+	RegisterCustomAgentRoutes(v1, &handler.CustomAgentHandler{}, g)
+	RegisterSkillRoutes(v1, &handler.SkillHandler{}, g)
+	RegisterModelRoutes(v1, &handler.ModelHandler{}, &handler.ModelCredentialsHandler{}, g)
+	RegisterMCPServiceRoutes(v1, &handler.MCPServiceHandler{}, &handler.MCPCredentialsHandler{},
+		&handler.MCPOAuthHandler{}, g)
+	registerSessionRoutes(v1, &session.Handler{}, nil, g, false)
+	RegisterMessageRoutes(v1, &handler.MessageHandler{}, g)
+	registerSystemRoutes(v1, &handler.SystemHandler{}, g, false)
+	RegisterSystemAdminRoutes(v1, &handler.SystemHandler{}, nil, g)
+	RegisterTenantRoutes(v1, &handler.TenantHandler{}, &handler.TenantMemberHandler{}, nil, nil, g)
+	RegisterWebSearchProviderRoutes(
+		v1,
+		&handler.WebSearchProviderHandler{},
+		&handler.WebSearchProviderCredentialsHandler{},
+		g,
+	)
+	RegisterDataSourceRoutes(v1, &handler.DataSourceHandler{}, &handler.DataSourceCredentialsHandler{}, g)
+	RegisterAutomationRoutes(v1, &handler.AutomationHandler{}, g)
+
+	assertRouterOperationRoutesExist(engine, operations.Builtin(), true)
+}
+
 // TestBuiltinOperationRolesMatchRouteGuards calls every operation's route
 // with RBAC enforced, as each workspace role, and requires the lowest role
 // the guards let through to be the operation's declared Role. The caller

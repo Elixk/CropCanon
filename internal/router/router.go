@@ -376,11 +376,27 @@ func isCropCanonRouterEdition(params RouterParams) bool {
 func isCropCanonDisabledOperationRoute(route string) bool {
 	for _, prefix := range []string{
 		"/api/v1/organizations",
+		"/api/v1/shared-knowledge-bases",
+		"/api/v1/shared-agents",
 		"/api/v1/im-channels",
 		"/api/v1/embed-channels",
+		"/api/v1/wechat",
 		"/api/v1/sandbox-configs",
+		"/api/v1/system/sandbox-check",
+		"/api/v1/me/env-vars/sandbox",
 	} {
 		if route == prefix || strings.HasPrefix(route, prefix+"/") {
+			return true
+		}
+	}
+	for _, segment := range []string{
+		"/shares",
+		"/im-channels",
+		"/embed-channels",
+		"/sandbox/",
+	} {
+		if strings.HasSuffix(route, segment) || strings.Contains(route, segment+"/") ||
+			(strings.HasSuffix(segment, "/") && strings.Contains(route, segment)) {
 			return true
 		}
 	}
