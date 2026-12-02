@@ -2,7 +2,10 @@
 package graphinsights
 
 import (
+	"fmt"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/Tencent/WeKnora/internal/cropcanon/taxonomy"
@@ -246,5 +249,149 @@ func TestPassageGraphIndex_IncrementalAddAndSynonymMultiHopPPR(t *testing.T) {
 		if !strings.Contains(relPrompt, string(et)) {
 			t.Fatalf("AgronomicRelationshipsSystemPrompt missing edge type %s", et)
 		}
+	}
+}
+
+func TestLouvainCache_FingerprintCoalescingEvictionAndConcurrency(t *testing.T) {
+	snapA := BuildValidatedSnapshot(
+		[]OntologyNode{
+			{Title: "ROC22", Type: NodeTypeCultivar},
+			{Title: "ScSPS1", Type: NodeTypeGeneQTL},
+			{Title: "蔗糖分", Type: NodeTypeTrait},
+		},
+		[]OntologyEdge{
+			{Source: "ROC22", Target: "ScSPS1", Type: EdgeTypeAssociatedWithGene, Weight: 2.0},
+			{Source: "ScSPS1", Target: "蔗糖分", Type: EdgeTypeHasTrait, Weight: 1.5},
+		},
+	)
+	// Reordered inputs must produce the exact same canonical topology fingerprint.
+	snapReordered := BuildValidatedSnapshot(
+		[]OntologyNode{
+			{Title: "蔗糖分", Type: NodeTypeTrait},
+			{Title: "ScSPS1", Type: NodeTypeGeneQTL},
+			{Title: "ROC22", Type: NodeTypeCultivar},
+		},
+		[]OntologyEdge{
+			{Source: "ScSPS1", Target: "蔗糖分", Type: EdgeTypeHasTrait, Weight: 1.5},
+			{Source: "ROC22", Target: "ScSPS1", Type: EdgeTypeAssociatedWithGene, Weight: 2.0},
+		},
+	)
+	if CanonicalTopologyFingerprint(snapA) != CanonicalTopologyFingerprint(snapReordered) {
+		t.Fatalf("expected order-independent topology fingerprint")
+	}
+
+	snapChanged := BuildValidatedSnapshot(
+		[]OntologyNode{
+			{Title: "ROC22", Type: NodeTypeCultivar},
+			{Title: "ScSPS1", Type: NodeTypeGeneQTL},
+			{Title: "蔗糖分", Type: NodeTypeTrait},
+			{Title: "水肥一体化滴灌", Type: NodeTypeAgronomyPractice},
+		},
+		[]OntologyEdge{
+			{Source: "ROC22", Target: "ScSPS1", Type: EdgeTypeAssociatedWithGene, Weight: 2.0},
+			{Source: "ScSPS1", Target: "蔗糖分", Type: EdgeTypeHasTrait, Weight: 1.5},
+			{Source: "水肥一体化滴灌", Target: "蔗糖分", Type: EdgeTypeAffectsCrop, Weight: 2.0},
+		},
+	)
+	if CanonicalTopologyFingerprint(snapA) == CanonicalTopologyFingerprint(snapChanged) {
+		t.Fatalf("expected changed topology to yield distinct fingerprint")
+	}
+
+	var calls atomic.Int64
+	cache := NewLouvainCache(2).WithAnalyzer(func(s GraphSnapshot, res float64) LouvainInsightsReport {
+		calls.Add(1)
+		return AnalyzeLouvainInsights(s, res)
+	})
+
+	// Concurrent requests on the exact same uncached snapshot/resolution must compute once.
+	var wg sync.WaitGroup
+	for i := 0; i < 16; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			res := 0.0
+			if idx%2 == 1 {
+				res = 1.0 // 0.0 and 1.0 normalize to the same canonical resolution
+			}
+			rep, _ := cache.GetOrCompute("kb-1", snapA, res)
+			if rep.TotalNodes != 3 {
+				t.Errorf("unexpected total nodes: %d", rep.TotalNodes)
+			}
+		}(i)
+	}
+	wg.Wait()
+	if calls.Load() != 1 || cache.ComputeCount() != 1 {
+		t.Fatalf("expected exactly 1 Louvain compute under concurrent identical requests, got calls=%d computeCount=%d",
+			calls.Load(), cache.ComputeCount())
+	}
+
+	// Changing resolution invalidates cache; changing topology invalidates cache; capacity=2 evicts oldest.
+	_, hit := cache.GetOrCompute("kb-1", snapA, 1.5)
+	if hit || cache.ComputeCount() != 2 {
+		t.Fatalf("expected cache miss on new resolution, got hit=%v count=%d", hit, cache.ComputeCount())
+	}
+	_, hit = cache.GetOrCompute("kb-1", snapChanged, 1.0)
+	if hit || cache.ComputeCount() != 3 || cache.Len() != 2 {
+		t.Fatalf("expected bounded eviction keeping Len=2, got hit=%v count=%d len=%d", hit, cache.ComputeCount(), cache.Len())
+	}
+	// Oldest (snapA, 1.0) should have been evicted, while (snapA, 1.5) & (snapChanged, 1.0) remain cached.
+	_, hit = cache.GetOrCompute("kb-1", snapChanged, 1.0)
+	if !hit || cache.ComputeCount() != 3 {
+		t.Fatalf("expected cache hit on recent entry, got hit=%v count=%d", hit, cache.ComputeCount())
+	}
+	_ = fmt.Sprintf("hits=%d", cache.HitCount())
+}
+
+func TestPassageGraphIndex_SeedGraphSnapshotRecallsTwoHopNewDocWithoutCommunityRecompute(t *testing.T) {
+	snap := BuildValidatedSnapshot(
+		[]OntologyNode{
+			{Title: "ROC22", Type: NodeTypeCultivar},
+			{Title: "ScSPS1", Type: NodeTypeGeneQTL},
+			{Title: "蔗糖分", Type: NodeTypeTrait},
+		},
+		[]OntologyEdge{
+			{Source: "ROC22", Target: "ScSPS1", Type: EdgeTypeAssociatedWithGene, Weight: 2.0},
+			{Source: "ScSPS1", Target: "蔗糖分", Type: EdgeTypeHasTrait, Weight: 2.0},
+		},
+	)
+
+	idx := NewPassageGraphIndex(taxonomy.DefaultCatalog())
+	idx.SeedGraphSnapshot(snap)
+	if idx.CommunityRecomputeCount() != 0 {
+		t.Fatalf("SeedGraphSnapshot must not recompute communities")
+	}
+
+	if err := idx.AddDocumentIncremental(PassageDocument{
+		PassageID:  "pas-seed",
+		DocumentID: "doc-1",
+		Content:    "ROC22 cultivar exhibits high sugar accumulation.",
+		Entities:   []OntologyNode{{Title: "ROC22", Type: NodeTypeCultivar}},
+	}); err != nil {
+		t.Fatalf("AddDocumentIncremental pas-seed: %v", err)
+	}
+	if err := idx.AddDocumentIncremental(PassageDocument{
+		PassageID:  "pas-2hop",
+		DocumentID: "doc-2",
+		Content:    "Field measurements of sucrose trait.",
+		Entities:   []OntologyNode{{Title: "蔗糖分", Type: NodeTypeTrait}},
+	}); err != nil {
+		t.Fatalf("AddDocumentIncremental pas-2hop: %v", err)
+	}
+
+	ppr := idx.QueryPPR("ROC22", 5)
+	if ppr.CommunityRecomputes != 0 {
+		t.Fatalf("expected 0 community recomputes, got %d", ppr.CommunityRecomputes)
+	}
+	var found2Hop bool
+	for _, p := range ppr.Passages {
+		if p.PassageID == "pas-2hop" {
+			found2Hop = true
+			if p.PPRScore <= 0 || p.HopCount < 3 {
+				t.Fatalf("expected multi-hop path through ScSPS1 -> 蔗糖分 -> pas-2hop, got %+v", p)
+			}
+		}
+	}
+	if !found2Hop {
+		t.Fatalf("expected 2-hop passage pas-2hop to be recalled via snapshot edges, got %+v", ppr.Passages)
 	}
 }

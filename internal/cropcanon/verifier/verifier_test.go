@@ -222,6 +222,76 @@ func TestEvidenceRegistryKeepsPersistedGapsWithoutHistoricalEvidence(t *testing.
 	require.Equal(t, "S1", reg.RegisterSearchResults([]*types.SearchResult{{ID: "new"}})[0].CitationID)
 }
 
+func TestEvidenceRegistryReserveCitationLabelsAndResetTurn(t *testing.T) {
+	t.Run("Reserved out-of-scope labels block recycling without leaking entries", func(t *testing.T) {
+		reg := NewEvidenceRegistry()
+		reg.ReserveCitationLabels("S1", "[S2]")
+		reg.ReserveOutOfScopeReference(&types.SearchResult{
+			ID:              "oos-chunk-1",
+			KnowledgeID:     "oos-doc",
+			KnowledgeBaseID: "kb-secret",
+			Content:         "secret content",
+			Metadata:        map[string]string{"citation_id": "S1"},
+		})
+
+		require.Empty(t, reg.Entries())
+		require.Empty(t, reg.CurrentTurnEntries())
+		_, ok := reg.GetByCitationID("S1")
+		require.False(t, ok)
+		_, ok = reg.GetByChunkID("oos-chunk-1")
+		require.False(t, ok)
+
+		// Unfiltered history replay later carrying the same out-of-scope source must
+		// neither expose it nor inflate maxOrder past S2.
+		reg.SeedFromHistory([]*types.History{{KnowledgeReferences: types.References{
+			{ID: "oos-chunk-1", KnowledgeBaseID: "kb-secret", Metadata: map[string]string{"citation_id": "S1"}},
+		}}})
+		require.Empty(t, reg.Entries())
+
+		got := reg.RegisterSearchResults([]*types.SearchResult{{ID: "new-chunk-3", Content: "2024 年桂糖42号单产 108 t/ha"}})
+		require.Len(t, got, 1)
+		require.Equal(t, "S3", got[0].CitationID)
+		require.Equal(t, "[S3]", got[0].Label)
+	})
+
+	t.Run("ResetTurn clears current-turn bodies while retaining historical mappings and reservations", func(t *testing.T) {
+		reg := NewEvidenceRegistry()
+		reg.SeedFromHistory([]*types.History{{KnowledgeReferences: types.References{
+			{ID: "turn1-chunk", KnowledgeID: "doc-1", Content: "stale turn 1", Metadata: map[string]string{"citation_id": "S1"}},
+		}}})
+		reg.ReserveOutOfScopeReference(&types.SearchResult{
+			ID:       "turn2-oos",
+			Metadata: map[string]string{"citation_id": "S2"},
+		})
+
+		firstTurn := reg.RegisterSearchResults([]*types.SearchResult{{ID: "transient-turn-n", Content: "transient body"}})
+		require.Len(t, firstTurn, 1)
+		require.Equal(t, "S3", firstTurn[0].CitationID)
+		require.Len(t, reg.CurrentTurnEntries(), 1)
+
+		reg.ResetTurn()
+		require.Empty(t, reg.CurrentTurnEntries())
+		h1, ok := reg.GetByChunkID("turn1-chunk")
+		require.True(t, ok)
+		require.Empty(t, h1.Content)
+		_, ok = reg.GetByChunkID("transient-turn-n")
+		require.False(t, ok)
+
+		// Re-citing turn-1 source keeps S1; a brand-new source gets S3 (never S1 or S2).
+		nextTurn := reg.RegisterSearchResults([]*types.SearchResult{
+			{ID: "turn1-chunk", Content: "fresh turn 1"},
+			{ID: "brand-new", Content: "fresh brand new"},
+		})
+		require.Len(t, nextTurn, 2)
+		require.Equal(t, "S1", nextTurn[0].CitationID)
+		require.Equal(t, "fresh turn 1", nextTurn[0].Content)
+		require.Equal(t, "S3", nextTurn[1].CitationID)
+
+		reg.Clear()
+		require.Equal(t, "S1", reg.RegisterSearchResults([]*types.SearchResult{{ID: "after-clear"}})[0].CitationID)
+	})
+}
+
 func TestLettuceDetectClientSpanDetectionAndFailOpen(t *testing.T) {
 	ctx := context.Background()
 	entries := []*EvidenceEntry{

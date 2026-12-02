@@ -2,10 +2,14 @@
 package graphinsights
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"math"
 	"sort"
 	"strings"
+	"sync"
 )
 
 // CommunitySummary describes a single Louvain community in the agronomic graph.
@@ -67,9 +71,7 @@ type LouvainInsightsReport struct {
 // detection on a validated GraphSnapshot and compiles community density metrics,
 // cross-community bridge nodes, and sparse agronomic research gaps.
 func AnalyzeLouvainInsights(snap GraphSnapshot, resolution float64) LouvainInsightsReport {
-	if resolution <= 0 {
-		resolution = 1.0
-	}
+	resolution = NormalizeLouvainResolution(resolution)
 	report := LouvainInsightsReport{
 		TotalNodes:   len(snap.Nodes),
 		TotalEdges:   len(snap.Edges),
@@ -476,4 +478,293 @@ func synthesizeResearchGapPrompt(
 		edge, labelA, ca.DominantNodeType, ca.MeanIntraDegree, labelB, cb.DominantNodeType, cb.MeanIntraDegree, obs,
 	)
 	return topic, question
+}
+
+// DefaultLouvainCacheCapacity caps cached Louvain community reports per handler/analyzer.
+const DefaultLouvainCacheCapacity = 128
+
+// NormalizeLouvainResolution canonicalizes resolution values so default/zero or
+// invalid inputs share the canonical resolution of 1.0.
+func NormalizeLouvainResolution(resolution float64) float64 {
+	if resolution <= 0 || math.IsNaN(resolution) || math.IsInf(resolution, 0) {
+		return 1.0
+	}
+	return resolution
+}
+
+// EmptyLouvainReport returns an initialized empty LouvainInsightsReport when
+// community analysis is intentionally skipped for incremental PPR requests.
+func EmptyLouvainReport() LouvainInsightsReport {
+	return LouvainInsightsReport{
+		Communities:  []CommunitySummary{},
+		BridgeNodes:  []BridgeNode{},
+		ResearchGaps: []ResearchGap{},
+	}
+}
+
+type canonicalFingerprintNode struct {
+	Title string   `json:"t"`
+	Type  NodeType `json:"y"`
+}
+
+type canonicalFingerprintEdge struct {
+	Source string   `json:"s"`
+	Target string   `json:"d"`
+	Type   EdgeType `json:"y"`
+	Weight float64  `json:"w"`
+}
+
+type canonicalTopologyPayload struct {
+	Nodes []canonicalFingerprintNode `json:"n"`
+	Edges []canonicalFingerprintEdge `json:"e"`
+}
+
+// CanonicalTopologyFingerprint produces a deterministic, order-independent
+// SHA-256 digest of the validated snapshot topology used by Louvain clustering.
+func CanonicalTopologyFingerprint(snap GraphSnapshot) string {
+	nodes := make([]canonicalFingerprintNode, 0, len(snap.Nodes))
+	nodeSet := make(map[string]struct{}, len(snap.Nodes))
+	for _, n := range snap.Nodes {
+		title := strings.TrimSpace(n.Title)
+		if title == "" {
+			continue
+		}
+		if _, dup := nodeSet[title]; dup {
+			continue
+		}
+		nodeSet[title] = struct{}{}
+		nodes = append(nodes, canonicalFingerprintNode{Title: title, Type: n.Type})
+	}
+	sort.Slice(nodes, func(i, j int) bool {
+		if nodes[i].Title != nodes[j].Title {
+			return nodes[i].Title < nodes[j].Title
+		}
+		return nodes[i].Type < nodes[j].Type
+	})
+
+	edges := make([]canonicalFingerprintEdge, 0, len(snap.Edges))
+	for _, e := range snap.Edges {
+		src := strings.TrimSpace(e.Source)
+		dst := strings.TrimSpace(e.Target)
+		if src == "" || dst == "" || src == dst {
+			continue
+		}
+		if _, ok := nodeSet[src]; !ok {
+			continue
+		}
+		if _, ok := nodeSet[dst]; !ok {
+			continue
+		}
+		w := e.Weight
+		if w <= 0 || math.IsNaN(w) || math.IsInf(w, 0) {
+			w = 1.0
+		}
+		edges = append(edges, canonicalFingerprintEdge{
+			Source: src,
+			Target: dst,
+			Type:   e.Type,
+			Weight: w,
+		})
+	}
+	sort.Slice(edges, func(i, j int) bool {
+		if edges[i].Source != edges[j].Source {
+			return edges[i].Source < edges[j].Source
+		}
+		if edges[i].Target != edges[j].Target {
+			return edges[i].Target < edges[j].Target
+		}
+		if edges[i].Type != edges[j].Type {
+			return edges[i].Type < edges[j].Type
+		}
+		return edges[i].Weight < edges[j].Weight
+	})
+
+	raw, _ := json.Marshal(canonicalTopologyPayload{Nodes: nodes, Edges: edges})
+	sum := sha256.Sum256(raw)
+	return hex.EncodeToString(sum[:])
+}
+
+// LouvainCacheKey uniquely identifies a cached Louvain community analysis result.
+type LouvainCacheKey struct {
+	KBID                string
+	TopologyFingerprint string
+	Resolution          float64
+}
+
+type louvainCall struct {
+	wg     sync.WaitGroup
+	report LouvainInsightsReport
+}
+
+// LouvainCache is a thread-safe bounded LRU cache for Louvain community reports
+// keyed by (kbID, CanonicalTopologyFingerprint(snap), normalized resolution).
+type LouvainCache struct {
+	mu           sync.Mutex
+	capacity     int
+	entries      map[LouvainCacheKey]LouvainInsightsReport
+	order        []LouvainCacheKey
+	inflight     map[LouvainCacheKey]*louvainCall
+	computeCount int64
+	hitCount     int64
+	analyzeFn    func(GraphSnapshot, float64) LouvainInsightsReport
+}
+
+// NewLouvainCache constructs a bounded Louvain cache. Non-positive capacities
+// default to DefaultLouvainCacheCapacity.
+func NewLouvainCache(capacity int) *LouvainCache {
+	if capacity <= 0 {
+		capacity = DefaultLouvainCacheCapacity
+	}
+	return &LouvainCache{
+		capacity: capacity,
+		entries:  make(map[LouvainCacheKey]LouvainInsightsReport, capacity),
+		order:    make([]LouvainCacheKey, 0, capacity),
+		inflight: make(map[LouvainCacheKey]*louvainCall),
+	}
+}
+
+// WithAnalyzer configures the Louvain computation callback used on cache misses.
+func (c *LouvainCache) WithAnalyzer(fn func(GraphSnapshot, float64) LouvainInsightsReport) *LouvainCache {
+	c.mu.Lock()
+	c.analyzeFn = fn
+	c.mu.Unlock()
+	return c
+}
+
+// ComputeCount returns the total number of cache-miss Louvain computations executed.
+func (c *LouvainCache) ComputeCount() int64 {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.computeCount
+}
+
+// HitCount returns the total number of Louvain cache hits (including coalesced in-flight waits).
+func (c *LouvainCache) HitCount() int64 {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.hitCount
+}
+
+// Len returns the current number of cached Louvain entries.
+func (c *LouvainCache) Len() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return len(c.entries)
+}
+
+// GetOrCompute returns a cached LouvainInsightsReport or computes one via the
+// configured analyzer (defaulting to AnalyzeLouvainInsights).
+func (c *LouvainCache) GetOrCompute(
+	kbID string,
+	snap GraphSnapshot,
+	resolution float64,
+) (LouvainInsightsReport, bool) {
+	return c.GetOrComputeWith(kbID, snap, resolution, nil)
+}
+
+// GetOrComputeWith returns a cached LouvainInsightsReport or computes one on miss
+// using analyzeOverride (if non-nil) or the cache's configured analyzer.
+func (c *LouvainCache) GetOrComputeWith(
+	kbID string,
+	snap GraphSnapshot,
+	resolution float64,
+	analyzeOverride func(GraphSnapshot, float64) LouvainInsightsReport,
+) (LouvainInsightsReport, bool) {
+	res := NormalizeLouvainResolution(resolution)
+	key := LouvainCacheKey{
+		KBID:                kbID,
+		TopologyFingerprint: CanonicalTopologyFingerprint(snap),
+		Resolution:          res,
+	}
+
+	c.mu.Lock()
+	if cached, ok := c.entries[key]; ok {
+		c.touchLocked(key)
+		c.hitCount++
+		out := cloneLouvainReport(cached)
+		c.mu.Unlock()
+		return out, true
+	}
+	if call, ok := c.inflight[key]; ok {
+		c.mu.Unlock()
+		call.wg.Wait()
+		c.mu.Lock()
+		c.hitCount++
+		out := cloneLouvainReport(call.report)
+		c.mu.Unlock()
+		return out, true
+	}
+	call := &louvainCall{}
+	call.wg.Add(1)
+	c.inflight[key] = call
+	fn := analyzeOverride
+	if fn == nil {
+		fn = c.analyzeFn
+	}
+	if fn == nil {
+		fn = AnalyzeLouvainInsights
+	}
+	c.mu.Unlock()
+
+	report := fn(snap, res)
+
+	c.mu.Lock()
+	delete(c.inflight, key)
+	c.storeLocked(key, cloneLouvainReport(report))
+	c.computeCount++
+	call.report = report
+	call.wg.Done()
+	out := cloneLouvainReport(report)
+	c.mu.Unlock()
+	return out, false
+}
+
+func (c *LouvainCache) touchLocked(key LouvainCacheKey) {
+	for i, k := range c.order {
+		if k == key {
+			c.order = append(c.order[:i], c.order[i+1:]...)
+			c.order = append(c.order, key)
+			return
+		}
+	}
+}
+
+func (c *LouvainCache) storeLocked(key LouvainCacheKey, report LouvainInsightsReport) {
+	if _, exists := c.entries[key]; exists {
+		c.entries[key] = report
+		c.touchLocked(key)
+		return
+	}
+	if len(c.order) >= c.capacity && c.capacity > 0 {
+		oldest := c.order[0]
+		c.order = c.order[1:]
+		delete(c.entries, oldest)
+	}
+	c.entries[key] = report
+	c.order = append(c.order, key)
+}
+
+func cloneLouvainReport(in LouvainInsightsReport) LouvainInsightsReport {
+	out := in
+	out.Communities = make([]CommunitySummary, len(in.Communities))
+	for i, c := range in.Communities {
+		cp := c
+		cp.NodeTitles = append([]string{}, c.NodeTitles...)
+		cp.NodeTypes = append([]NodeType{}, c.NodeTypes...)
+		out.Communities[i] = cp
+	}
+	out.BridgeNodes = make([]BridgeNode, len(in.BridgeNodes))
+	for i, b := range in.BridgeNodes {
+		cp := b
+		cp.ConnectedCommunities = append([]int{}, b.ConnectedCommunities...)
+		out.BridgeNodes[i] = cp
+	}
+	out.ResearchGaps = make([]ResearchGap, len(in.ResearchGaps))
+	for i, g := range in.ResearchGaps {
+		cp := g
+		cp.FocusNodesA = append([]string{}, g.FocusNodesA...)
+		cp.FocusNodesB = append([]string{}, g.FocusNodesB...)
+		out.ResearchGaps[i] = cp
+	}
+	return out
 }

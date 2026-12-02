@@ -689,3 +689,68 @@ func extractImageCaptionsFromMessage(images types.MessageImages) string {
 	}
 	return strings.Join(parts, "\n")
 }
+
+// sessionCitationMaxPages bounds the backward cursor scan used to recover
+// persisted source-to-citation-number mappings across truncated or compacted
+// turns. At agentHistoryPageSize (200) rows per page this spans up to 20,000
+// stored messages while staying safely bounded against pathological sessions.
+const sessionCitationMaxPages = 100
+
+// loadSessionCitationReferences walks backwards through all pages of a session
+// via ListMessagesBySessionBeforeCursor (continuing past token-budget cutoffs
+// and context checkpoints) and returns stripped KnowledgeReferences per completed
+// assistant turn in chronological (oldest-first) order. Message bodies, tool
+// steps, attachments, images, and reference contents are discarded immediately
+// so dropped turns never re-enter LLM prompts or current-turn evidence.
+func loadSessionCitationReferences(
+	ctx context.Context,
+	messageRepo interfaces.MessageRepository,
+	sessionID string,
+) ([]types.References, error) {
+	if messageRepo == nil || strings.TrimSpace(sessionID) == "" {
+		return nil, nil
+	}
+	var (
+		reversed []types.References
+		before   time.Time
+		beforeID string
+	)
+	for pageIdx := 0; pageIdx < sessionCitationMaxPages; pageIdx++ {
+		page, err := messageRepo.ListMessagesBySessionBeforeCursor(
+			ctx, sessionID, before, beforeID, agentHistoryPageSize,
+		)
+		if err != nil {
+			return nil, fmt.Errorf("load session citation history: %w", err)
+		}
+		if len(page) == 0 {
+			break
+		}
+		for _, msg := range page {
+			if msg == nil || msg.Role != "assistant" || !msg.IsCompleted || len(msg.KnowledgeReferences) == 0 {
+				continue
+			}
+			stripped := make(types.References, 0, len(msg.KnowledgeReferences))
+			for _, source := range msg.KnowledgeReferences {
+				if source == nil {
+					continue
+				}
+				stripped = append(stripped, stripCitationHistorySource(source))
+			}
+			if len(stripped) > 0 {
+				reversed = append(reversed, stripped)
+			}
+		}
+		if len(page) < agentHistoryPageSize {
+			break
+		}
+		oldest := page[len(page)-1]
+		if oldest == nil || (oldest.CreatedAt.Equal(before) && oldest.ID == beforeID) {
+			break
+		}
+		before, beforeID = oldest.CreatedAt, oldest.ID
+	}
+	for i, j := 0, len(reversed)-1; i < j; i, j = i+1, j-1 {
+		reversed[i], reversed[j] = reversed[j], reversed[i]
+	}
+	return reversed, nil
+}

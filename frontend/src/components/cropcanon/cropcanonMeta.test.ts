@@ -156,7 +156,7 @@ describe('api/cropcanon — parseKnowledgeRiskMeta & detectPreflightErrorCode', 
     assert.equal(mod.detectPreflightErrorCode(null), null)
   })
 
-  it('exposes all 7 open academic platforms and 10 crop domains', () => {
+  it('exposes all 8 open academic platforms and 10 crop domains', () => {
     const platformIds = toHost((mod.ACADEMIC_OPEN_PLATFORMS as Array<{ id: string }>).map((p) => p.id))
     assert.deepEqual(platformIds, [
       'openalex',
@@ -165,6 +165,7 @@ describe('api/cropcanon — parseKnowledgeRiskMeta & detectPreflightErrorCode', 
       'europe_pmc',
       'pubmed',
       'arxiv',
+      'openaire',
       'journal_rss',
     ])
     assert.equal((mod.CROP_DOMAIN_OPTIONS as Array<unknown>).length, 10)

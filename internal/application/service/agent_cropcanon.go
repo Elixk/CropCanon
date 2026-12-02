@@ -23,23 +23,140 @@ import (
 
 // Historical bodies are not current evidence. Retain only identity + the
 // server-assigned label, then rehydrate content from this turn's tools.
+// Out-of-scope or excluded references still reserve their prior citation
+// numbers in EvidenceRegistry so later turns never recycle old [Sn] labels.
 func seedAgentCitationHistory(cm *types.ChatManage, msg *types.Message) {
 	if cm == nil || msg == nil || msg.Role != "assistant" || !msg.IsCompleted {
 		return
 	}
-	var refs types.References
-	for _, source := range msg.KnowledgeReferences {
-		if source == nil || source.ID == "" {
-			continue
-		}
-		if cm.SearchTargets.GetTenantIDForKB(source.KnowledgeBaseID) == 0 && !(cm.WebSearchEnabled && source.MatchType == types.MatchTypeWebSearch) {
-			continue
-		}
-		refs = append(refs, &types.SearchResult{ID: source.ID, KnowledgeID: source.KnowledgeID, KnowledgeBaseID: source.KnowledgeBaseID,
-			Metadata: map[string]string{"citation_id": source.Metadata["citation_id"]}})
+	seedCitationRefs(cm, msg.KnowledgeReferences, true)
+}
+
+// loadSessionCitationHistory seeds cm.History and cm.EvidenceRegistry from all
+// completed assistant turns in the session (beyond token-budget truncation and
+// compaction checkpoints) in chronological order. Used by AgentQA where
+// cm.History carries citation identities only and is never sent to the LLM.
+func loadSessionCitationHistory(
+	ctx context.Context,
+	messageRepo interfaces.MessageRepository,
+	cm *types.ChatManage,
+) error {
+	return loadSessionCitationState(ctx, messageRepo, cm, true)
+}
+
+// loadSessionCitationRegistry seeds cm.EvidenceRegistry (without mutating
+// cm.History) from all completed assistant turns in the session in
+// chronological order. Used by KnowledgeQA where cm.History is bounded by
+// MaxRounds and sent directly into LLM prompts.
+func loadSessionCitationRegistry(
+	ctx context.Context,
+	messageRepo interfaces.MessageRepository,
+	cm *types.ChatManage,
+) error {
+	return loadSessionCitationState(ctx, messageRepo, cm, false)
+}
+
+func loadSessionCitationState(
+	ctx context.Context,
+	messageRepo interfaces.MessageRepository,
+	cm *types.ChatManage,
+	appendHistory bool,
+) error {
+	if cm == nil || messageRepo == nil || strings.TrimSpace(cm.SessionID) == "" {
+		return nil
 	}
-	if len(refs) > 0 {
-		cm.History = append(cm.History, &types.History{KnowledgeReferences: refs})
+	turns, err := loadSessionCitationReferences(ctx, messageRepo, cm.SessionID)
+	if err != nil {
+		return err
+	}
+	if len(turns) == 0 {
+		return nil
+	}
+	if existingReg, ok := cm.EvidenceRegistry.(*verifier.EvidenceRegistry); ok && existingReg != nil {
+		existingReg.ResetTurn()
+	} else {
+		cm.EvidenceRegistry = verifier.NewEvidenceRegistry()
+	}
+	for _, refs := range turns {
+		seedCitationRefs(cm, refs, appendHistory)
+	}
+	return nil
+}
+
+func seedCitationRefs(cm *types.ChatManage, refsInput types.References, appendHistory bool) {
+	if cm == nil || len(refsInput) == 0 {
+		return
+	}
+	reg, ok := cm.EvidenceRegistry.(*verifier.EvidenceRegistry)
+	if !ok || reg == nil {
+		reg = verifier.NewEvidenceRegistry()
+		cm.EvidenceRegistry = reg
+	}
+	var authorizedRefs types.References
+	for _, source := range refsInput {
+		if source == nil {
+			continue
+		}
+		stripped := stripCitationHistorySource(source)
+		if !isAuthorizedCitationHistorySource(cm, source) {
+			reg.ReserveOutOfScopeReference(stripped)
+			continue
+		}
+		if source.ID == "" && source.KnowledgeID == "" {
+			reg.ReserveOutOfScopeReference(stripped)
+			continue
+		}
+		authorizedRefs = append(authorizedRefs, stripped)
+		reg.SeedFromHistory([]*types.History{{KnowledgeReferences: types.References{stripped}}})
+	}
+	if appendHistory && len(authorizedRefs) > 0 {
+		cm.History = append(cm.History, &types.History{KnowledgeReferences: authorizedRefs})
+	}
+}
+
+func isAuthorizedCitationHistorySource(cm *types.ChatManage, source *types.SearchResult) bool {
+	if cm == nil || source == nil {
+		return false
+	}
+	if source.KnowledgeID != "" && slices.Contains(cm.ExcludeKnowledgeIDs, source.KnowledgeID) {
+		return false
+	}
+	if cm.SearchTargets.GetTenantIDForKB(source.KnowledgeBaseID) != 0 {
+		return true
+	}
+	return cm.WebSearchEnabled && source.MatchType == types.MatchTypeWebSearch
+}
+
+func stripCitationHistorySource(source *types.SearchResult) *types.SearchResult {
+	if source == nil {
+		return nil
+	}
+	meta := map[string]string{}
+	if cid := strings.TrimSpace(source.Metadata["citation_id"]); cid != "" {
+		meta["citation_id"] = cid
+	} else if clabel := strings.TrimSpace(source.Metadata["citation_label"]); clabel != "" {
+		meta["citation_label"] = clabel
+	}
+	if page := strings.TrimSpace(source.Metadata["page"]); page != "" {
+		meta["page"] = page
+	}
+	var locators types.SourceLocators
+	if source.ID == "" && len(source.SourceLocators) > 0 {
+		for _, loc := range source.SourceLocators {
+			if loc.Page > 0 {
+				locators = types.SourceLocators{{Page: loc.Page}}
+				break
+			}
+		}
+	}
+	return &types.SearchResult{
+		ID:              source.ID,
+		KnowledgeID:     source.KnowledgeID,
+		KnowledgeBaseID: source.KnowledgeBaseID,
+		ChunkIndex:      source.ChunkIndex,
+		MatchType:       source.MatchType,
+		SourceLocators:  locators,
+		Metadata:        meta,
 	}
 }
 
@@ -290,7 +407,11 @@ func finalizeAgentEvidence(ctx context.Context, mgr *chatpipeline.EventManager, 
 		state.FinalAnswer, state.KnowledgeRefs = tools.TruncateToolOutput(strings.Join(computed, "\n\n"), tools.DefaultMaxToolOutput), nil
 		return nil
 	}
-	cm.EvidenceRegistry = nil
+	if existingReg, ok := cm.EvidenceRegistry.(*verifier.EvidenceRegistry); ok && existingReg != nil {
+		existingReg.ResetTurn()
+	} else {
+		cm.EvidenceRegistry = nil
+	}
 	cm.VerificationResult = nil
 	cm.VerificationAbstained, cm.VerificationEmitted = false, false
 	if err := mgr.Trigger(ctx, types.EVIDENCE_GATE, cm); err != nil {

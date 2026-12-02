@@ -6,15 +6,14 @@ package academic
 
 import (
 	"bytes"
-	"compress/zlib"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
 	"fmt"
-	"io"
 	"net/url"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 	"unicode"
@@ -27,6 +26,7 @@ const (
 	PlatformSemanticScholar = "semantic_scholar"
 	PlatformEuropePMC       = "europe_pmc"
 	PlatformPubMed          = "pubmed"
+	PlatformPMC             = "pmc"
 	PlatformArXiv           = "arxiv"
 	PlatformJournalRSS      = "journal_rss"
 	PlatformUnpaywall       = "unpaywall"
@@ -58,18 +58,16 @@ var allowedMetadataPlatforms = map[string]bool{
 	PlatformEuropePMC:       true,
 	PlatformPubMed:          true,
 	PlatformArXiv:           true,
+	PlatformOpenAIRE:        true,
 	PlatformJournalRSS:      true,
 }
 
 var allowedOAFullTextProviders = map[string]bool{
 	PlatformArXiv:     true,
+	PlatformPMC:       true,
 	PlatformEuropePMC: true,
-	PlatformPubMed:    true,
 	PlatformUnpaywall: true,
 	PlatformOpenAIRE:  true,
-	PlatformOpenAlex:  true,
-	PlatformCrossRef:  true,
-	"pmc":             true,
 }
 
 // FieldSourceProvenance records the provenance of a metadata field across merged records.
@@ -97,6 +95,7 @@ type AcademicRecord struct {
 	Keywords              []string                           `json:"keywords,omitempty"`
 	URL                   string                             `json:"url,omitempty"`
 	PDFURL                string                             `json:"pdf_url,omitempty"`
+	FullTextProvider      string                             `json:"full_text_provider,omitempty"`
 	IsOpenAccess          bool                               `json:"is_open_access"`
 	AccessStatus          string                             `json:"access_status"`
 	License               string                             `json:"license,omitempty"`
@@ -298,6 +297,15 @@ func normalizeRecordIdentifiers(rec AcademicRecord) AcademicRecord {
 	rec.ArXivID = NormalizeArXivID(rec.ArXivID)
 	rec.PMID = NormalizePMID(rec.PMID)
 	rec.Title = strings.TrimSpace(rec.Title)
+	rec.FullTextProvider = strings.ToLower(strings.TrimSpace(rec.FullTextProvider))
+	if rec.FullTextProvider != "" && !IsAllowedOAFullTextProvider(rec.FullTextProvider) {
+		rec.FullTextProvider = ""
+	}
+	if rec.FullTextProvider == "" && strings.TrimSpace(rec.PDFURL) != "" {
+		if direct := directOAFullTextProviderForURL(rec.PDFURL); direct != "" {
+			rec.FullTextProvider = direct
+		}
+	}
 	rec.ExternalID = CanonicalExternalID(rec)
 	if rec.IsOpenAccess && strings.TrimSpace(rec.PDFURL) != "" {
 		rec.AccessStatus = AccessStatusOpenAccess
@@ -305,6 +313,84 @@ func normalizeRecordIdentifiers(rec AcademicRecord) AcademicRecord {
 		rec.AccessStatus = AccessStatusNeedsInstitution
 	}
 	return rec
+}
+
+// NormalizeAliasTitle produces a punctuation-stripped, lowercased, space-normalized
+// title string for cross-sync alias deduplication.
+func NormalizeAliasTitle(title string) string {
+	var tokens []string
+	var cur strings.Builder
+	flush := func() {
+		if cur.Len() > 0 {
+			tokens = append(tokens, strings.ToLower(cur.String()))
+			cur.Reset()
+		}
+	}
+	for _, r := range title {
+		if unicode.IsLetter(r) || unicode.IsDigit(r) {
+			cur.WriteRune(r)
+		} else {
+			flush()
+		}
+	}
+	flush()
+	return strings.Join(tokens, " ")
+}
+
+func isSpecificAliasTitle(normTitle string) bool {
+	if normTitle == "" {
+		return false
+	}
+	runeCount := len([]rune(normTitle))
+	wordCount := len(strings.Fields(normTitle))
+	return wordCount >= 3 || runeCount >= 12
+}
+
+// BuildRecordAliasKeys returns all normalized cross-sync lookup keys for rec
+// in descending priority: DOI, arXiv ID, PMID, and normalized title+year.
+func BuildRecordAliasKeys(rec AcademicRecord) []string {
+	var keys []string
+	seen := make(map[string]struct{}, 5)
+	add := func(k string) {
+		if k == "" {
+			return
+		}
+		if _, ok := seen[k]; !ok {
+			seen[k] = struct{}{}
+			keys = append(keys, k)
+		}
+	}
+	if doi := NormalizeDOI(rec.DOI); doi != "" {
+		add("doi:" + doi)
+	}
+	if ax := NormalizeArXivID(rec.ArXivID); ax != "" {
+		add("arxiv:" + ax)
+	}
+	if pm := NormalizePMID(rec.PMID); pm != "" {
+		add("pmid:" + pm)
+	}
+	if normTitle := NormalizeAliasTitle(rec.Title); isSpecificAliasTitle(normTitle) {
+		add("title:" + normTitle + "|" + strconv.Itoa(rec.Year))
+	}
+	return keys
+}
+
+func hasStrongIDConflict(rec AcademicRecord, canonicalID string) bool {
+	switch {
+	case strings.HasPrefix(canonicalID, "doi:"):
+		if doi := NormalizeDOI(rec.DOI); doi != "" && canonicalID != "doi:"+doi {
+			return true
+		}
+	case strings.HasPrefix(canonicalID, "arxiv:"):
+		if ax := NormalizeArXivID(rec.ArXivID); ax != "" && canonicalID != "arxiv:"+ax {
+			return true
+		}
+	case strings.HasPrefix(canonicalID, "pmid:"):
+		if pm := NormalizePMID(rec.PMID); pm != "" && canonicalID != "pmid:"+pm {
+			return true
+		}
+	}
+	return false
 }
 
 func ensureRecordFieldSources(rec *AcademicRecord) {
@@ -384,6 +470,11 @@ func mergeIntoRecord(dst *AcademicRecord, src AcademicRecord) {
 	}
 	if dst.PDFURL == "" && src.PDFURL != "" {
 		dst.PDFURL = src.PDFURL
+		dst.FullTextProvider = src.FullTextProvider
+	} else if dst.FullTextProvider == "" && src.FullTextProvider != "" && src.PDFURL != "" {
+		// Prefer an authorized OA full-text provider URL over an unverified metadata link.
+		dst.PDFURL = src.PDFURL
+		dst.FullTextProvider = src.FullTextProvider
 	}
 	if src.IsOpenAccess {
 		dst.IsOpenAccess = true
@@ -442,9 +533,10 @@ func unionStrings(a, b []string) []string {
 //  1. Checks the %PDF-1.x / %PDF-2.x magic header and rejects HTML block pages
 //     or non-PDF payloads masquerading as PDFs;
 //  2. Computes the SHA-256 hex digest of the PDF payload;
-//  3. Verifies first-page/text title or DOI consistency (decoding UTF-16BE/LE
-//     PDF /Title strings and compressed FlateDecode streams) so mismatched or
-//     interception PDFs are rejected without falsely rejecting valid PDFs.
+//  3. Extracts real first-page PDF content stream text (bounded <= 2 MiB) plus
+//     decoded /Title metadata, rejecting mismatched wrong documents even when
+//     /Title metadata is absent or generic, and keeping scanned/image-only
+//     PDFs without text as not_checked.
 func VerifyOAPDF(data []byte, expectedTitle, expectedDOI string) (string, string, error) {
 	if len(data) < 16 {
 		return "", PDFVerifyStatusRejectedNotPDF, fmt.Errorf("%w: payload too short (%d bytes)", ErrFakeOrInvalidPDF, len(data))
@@ -474,28 +566,49 @@ func VerifyOAPDF(data []byte, expectedTitle, expectedDOI string) (string, string
 		return digest, PDFVerifyStatusRejectedNotPDF, fmt.Errorf("%w: embedded HTML block page detected", ErrFakeOrInvalidPDF)
 	}
 
-	explicitTitles := extractPDFTitleStrings(nonStreamHead)
-	searchableLower := buildSearchablePDFText(lowerNonStream, explicitTitles, headWindow)
-
+	signals := extractPDFIdentitySignals(data)
 	normDOI := NormalizeDOI(expectedDOI)
-	if normDOI != "" && strings.Contains(searchableLower, strings.ToLower(normDOI)) {
-		return digest, PDFVerifyStatusVerified, nil
-	}
-
 	titleTokens := significantTitleTokens(expectedTitle)
-	if len(titleTokens) > 0 {
-		matched := 0
-		for _, tok := range titleTokens {
-			if strings.Contains(searchableLower, tok) {
-				matched++
-			}
-		}
-		if matched > 0 && float64(matched)/float64(len(titleTokens)) >= 0.40 {
+
+	lowerPage := strings.ToLower(signals.FirstPageText)
+	pageTokens := significantTitleTokens(signals.FirstPageText)
+	substantivePage := len(pageTokens) >= 4 || countAlnumCJKRunes(signals.FirstPageText) >= 30
+
+	if substantivePage {
+		if normDOI != "" && strings.Contains(lowerPage, strings.ToLower(normDOI)) {
 			return digest, PDFVerifyStatusVerified, nil
 		}
-		// Only reject on title mismatch when an explicit decoded /Title dictionary
-		// entry contains substantive human title words with zero overlap.
-		if hasExplicitContradictingDecodedTitles(explicitTitles, titleTokens) {
+		if len(titleTokens) > 0 {
+			matched := countMatchedTitleTokens(lowerPage, titleTokens)
+			if meetsTitleVerificationThreshold(matched, len(titleTokens)) {
+				return digest, PDFVerifyStatusVerified, nil
+			}
+			overlap := float64(matched) / float64(len(titleTokens))
+			if overlap < 0.35 || (len(titleTokens) >= 2 && matched < 2) {
+				return digest, PDFVerifyStatusRejectedTitle, fmt.Errorf(
+					"%w: first-page PDF text does not match expected paper title %q",
+					ErrFakeOrInvalidPDF, expectedTitle,
+				)
+			}
+			return digest, PDFVerifyStatusNotChecked, nil
+		}
+		if normDOI != "" && strings.Contains(strings.ToLower(signals.MetadataText), strings.ToLower(normDOI)) {
+			return digest, PDFVerifyStatusVerified, nil
+		}
+		return digest, PDFVerifyStatusNotChecked, nil
+	}
+
+	// No substantive page-1 text extracted (synthetic metadata-only PDF or image/scanned PDF).
+	lowerMeta := strings.ToLower(signals.MetadataText + " " + signals.FirstPageText)
+	if normDOI != "" && strings.Contains(lowerMeta, strings.ToLower(normDOI)) {
+		return digest, PDFVerifyStatusVerified, nil
+	}
+	if len(titleTokens) > 0 {
+		matched := countMatchedTitleTokens(lowerMeta, titleTokens)
+		if meetsTitleVerificationThreshold(matched, len(titleTokens)) {
+			return digest, PDFVerifyStatusVerified, nil
+		}
+		if hasExplicitContradictingDecodedTitles(signals.ExplicitTitles, titleTokens) {
 			return digest, PDFVerifyStatusRejectedTitle, fmt.Errorf(
 				"%w: PDF /Title metadata does not match expected paper title %q",
 				ErrFakeOrInvalidPDF, expectedTitle,
@@ -504,6 +617,36 @@ func VerifyOAPDF(data []byte, expectedTitle, expectedDOI string) (string, string
 	}
 
 	return digest, PDFVerifyStatusNotChecked, nil
+}
+
+func countMatchedTitleTokens(textLower string, titleTokens []string) int {
+	matched := 0
+	for _, tok := range titleTokens {
+		if strings.Contains(textLower, tok) {
+			matched++
+		}
+	}
+	return matched
+}
+
+func meetsTitleVerificationThreshold(matched, total int) bool {
+	if total == 0 || matched == 0 {
+		return false
+	}
+	if total == 1 {
+		return matched >= 1
+	}
+	return matched >= 2 && float64(matched)/float64(total) >= 0.40
+}
+
+func countAlnumCJKRunes(s string) int {
+	count := 0
+	for _, r := range s {
+		if unicode.IsLetter(r) || unicode.IsDigit(r) {
+			count++
+		}
+	}
+	return count
 }
 
 func stripPDFBinaryStreams(data []byte) []byte {
@@ -538,67 +681,6 @@ func stripPDFBinaryStreams(data []byte) []byte {
 	return out.Bytes()
 }
 
-func buildSearchablePDFText(lowerNonStream string, explicitTitles []string, headWindow []byte) string {
-	var sb strings.Builder
-	sb.WriteString(lowerNonStream)
-	for _, t := range explicitTitles {
-		sb.WriteByte(' ')
-		sb.WriteString(strings.ToLower(t))
-	}
-	// Best-effort decompress up to 3 early FlateDecode streams (capped at 64 KiB total).
-	rest := headWindow
-	decompressedCount := 0
-	const maxDecompressedBytes = 65536
-	totalDecomp := 0
-	for len(rest) > 0 && decompressedCount < 3 && totalDecomp < maxDecompressedBytes {
-		idx := bytes.Index(rest, []byte("stream"))
-		if idx < 0 {
-			break
-		}
-		if idx >= 3 && bytes.Equal(rest[idx-3:idx], []byte("end")) {
-			rest = rest[idx+6:]
-			continue
-		}
-		dictStart := idx - 256
-		if dictStart < 0 {
-			dictStart = 0
-		}
-		dictChunk := rest[dictStart:idx]
-		after := idx + 6
-		if after < len(rest) && rest[after] == '\r' {
-			after++
-		}
-		if after < len(rest) && rest[after] == '\n' {
-			after++
-		} else {
-			rest = rest[idx+6:]
-			continue
-		}
-		endIdx := bytes.Index(rest[after:], []byte("endstream"))
-		if endIdx < 0 {
-			break
-		}
-		streamBytes := bytes.TrimRight(rest[after:after+endIdx], "\r\n ")
-		rest = rest[after+endIdx+len("endstream"):]
-		if !bytes.Contains(bytes.ToLower(dictChunk), []byte("flatedecode")) || len(streamBytes) == 0 {
-			continue
-		}
-		zr, err := zlib.NewReader(bytes.NewReader(streamBytes))
-		if err != nil {
-			continue
-		}
-		plain, _ := io.ReadAll(io.LimitReader(zr, int64(maxDecompressedBytes-totalDecomp)))
-		_ = zr.Close()
-		if len(plain) > 0 {
-			decompressedCount++
-			totalDecomp += len(plain)
-			sb.WriteByte(' ')
-			sb.WriteString(strings.ToLower(string(plain)))
-		}
-	}
-	return sb.String()
-}
-
 var pdfTitleKeyRe = regexp.MustCompile(`(?i)/Title\s*`)
 
 func extractPDFTitleStrings(nonStream []byte) []string {
@@ -630,93 +712,34 @@ func extractPDFTitleStrings(nonStream []byte) []string {
 }
 
 func readPDFLiteralString(s []byte) ([]byte, bool) {
-	if len(s) == 0 || s[0] != '(' {
-		return nil, false
-	}
-	var out []byte
-	depth := 1
-	for i := 1; i < len(s); i++ {
-		b := s[i]
-		if b == '\\' {
-			if i+1 >= len(s) {
-				break
-			}
-			next := s[i+1]
-			switch next {
-			case 'n':
-				out = append(out, '\n')
-				i++
-			case 'r':
-				out = append(out, '\r')
-				i++
-			case 't':
-				out = append(out, '\t')
-				i++
-			case 'b':
-				out = append(out, '\b')
-				i++
-			case 'f':
-				out = append(out, '\f')
-				i++
-			case '(', ')', '\\':
-				out = append(out, next)
-				i++
-			case '\r':
-				i++
-				if i+1 < len(s) && s[i+1] == '\n' {
-					i++
-				}
-			case '\n':
-				i++
-			default:
-				if next >= '0' && next <= '7' {
-					oct := int(next - '0')
-					consumed := 1
-					for consumed < 3 && i+1+consumed < len(s) {
-						d := s[i+1+consumed]
-						if d < '0' || d > '7' {
-							break
-						}
-						oct = oct*8 + int(d-'0')
-						consumed++
-					}
-					out = append(out, byte(oct))
-					i += consumed
-				} else {
-					out = append(out, next)
-					i++
-				}
-			}
-			continue
-		}
-		if b == '(' {
-			depth++
-			out = append(out, b)
-			continue
-		}
-		if b == ')' {
-			depth--
-			if depth == 0 {
-				return out, true
-			}
-			out = append(out, b)
-			continue
-		}
-		out = append(out, b)
-	}
-	return nil, false
+	raw, consumed := readPDFLiteralStringWithLen(s)
+	return raw, consumed > 0
 }
 
+const maxPDFHexBytes = 65536
+
 func readPDFHexString(s []byte) ([]byte, bool) {
+	raw, _, ok := readPDFHexStringBounded(s)
+	return raw, ok
+}
+
+// readPDFHexStringBounded decodes a <...> hex string within maxPDFHexBytes.
+// When unclosed before the cap, returned scannedLen lets callers skip the
+// scanned prefix in O(N) without quadratic re-scanning.
+func readPDFHexStringBounded(s []byte) ([]byte, int, bool) {
 	if len(s) == 0 || s[0] != '<' {
-		return nil, false
+		return nil, 0, false
 	}
-	end := bytes.IndexByte(s[1:], '>')
+	window := s[1:]
+	if len(window) > maxPDFHexBytes {
+		window = window[:maxPDFHexBytes]
+	}
+	end := bytes.IndexByte(window, '>')
 	if end < 0 {
-		return nil, false
+		return nil, 1 + len(window), false
 	}
 	var hexChars []byte
-	for _, b := range s[1 : 1+end] {
+	for _, b := range window[:end] {
 		if b == ' ' || b == '\t' || b == '\r' || b == '\n' {
 			continue
 		}
@@ -727,9 +750,9 @@ func readPDFHexString(s []byte) ([]byte, bool) {
 	}
 	raw, err := hex.DecodeString(string(hexChars))
 	if err != nil {
-		return nil, false
+		return nil, 1 + end + 1, false
 	}
-	return raw, true
+	return raw, 1 + end + 1, true
 }
 
 func decodePDFBytesToUTF8(raw []byte) string {

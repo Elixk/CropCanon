@@ -96,3 +96,49 @@ func TestGraphSearchLiveEvidenceSQL(t *testing.T) {
 	require.Error(t, err)
 	require.Nil(t, rows, "database failure is not an empty successful search")
 }
+
+func TestGraphSearchTwoHopCandidateEvidenceExcludesParseRisk(t *testing.T) {
+	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
+	require.NoError(t, err)
+	sqlDB, err := db.DB()
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, sqlDB.Close()) })
+	require.NoError(t, db.AutoMigrate(&types.Knowledge{}, &types.Chunk{}))
+
+	type seedDoc struct {
+		id       string
+		chunkID  string
+		tagID    string
+		metadata string
+		content  string
+	}
+	docs := []seedDoc{
+		{id: "doc-seed", chunkID: "chk-seed", content: "ROC22 seed chunk"},
+		{id: "doc-hop1", chunkID: "chk-hop1", content: "ScSPS1 bridge chunk"},
+		{id: "doc-hop2-clean", chunkID: "chk-hop2-clean", metadata: `{"parse_risk":false}`, content: "2-hop clean drip fertigation passage"},
+		{id: "doc-hop2-risk-tag", chunkID: "chk-hop2-risk-tag", tagID: types.DefaultParseRiskTagID, content: "quarantined by tag"},
+		{id: "doc-hop2-risk-meta", chunkID: "chk-hop2-risk-meta", metadata: `{"parse_risk":true,"risk_reasons":["garbled"]}`, content: "quarantined by metadata"},
+	}
+	for _, d := range docs {
+		require.NoError(t, db.Create(&types.Knowledge{
+			ID: d.id, TenantID: 9, KnowledgeBaseID: "kb-multi",
+			EnableStatus: "enabled", ParseStatus: types.ParseStatusCompleted,
+			Title: d.id, Metadata: types.JSON(d.metadata),
+		}).Error)
+		require.NoError(t, db.Create(&types.Chunk{
+			ID: d.chunkID, TenantID: 9, KnowledgeBaseID: "kb-multi", KnowledgeID: d.id,
+			TagID: d.tagID, Content: d.content, IsEnabled: true, IndexStatus: "ready",
+		}).Error)
+	}
+
+	repo := NewGraphSearchEvidenceRepository(db)
+	rows, err := repo.GetGraphSourceChunks(context.Background(), 9, "kb-multi", []string{
+		"chk-seed", "chk-hop1", "chk-hop2-clean", "chk-hop2-risk-tag", "chk-hop2-risk-meta",
+	})
+	require.NoError(t, err)
+	gotIDs := make([]string, 0, len(rows))
+	for _, row := range rows {
+		gotIDs = append(gotIDs, row.ID)
+	}
+	require.ElementsMatch(t, []string{"chk-seed", "chk-hop1", "chk-hop2-clean"}, gotIDs)
+}

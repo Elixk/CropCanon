@@ -37,20 +37,24 @@ type EvidenceEntry struct {
 // EvidenceRegistry maintains deterministic first-seen [S1], [S2], ... numbering
 // across multi-turn conversation history and merged retrieval chunks.
 type EvidenceRegistry struct {
-	mu          sync.RWMutex
-	entries     []*EvidenceEntry
-	byChunkKey  map[string]*EvidenceEntry
-	byCitation  map[string]*EvidenceEntry
-	turnChunkID map[string]bool
-	maxOrder    int
+	mu                  sync.RWMutex
+	entries             []*EvidenceEntry
+	byChunkKey          map[string]*EvidenceEntry
+	byCitation          map[string]*EvidenceEntry
+	turnChunkID         map[string]bool
+	reservedCitations   map[string]bool
+	reservedHistoryKeys map[string]bool
+	maxOrder            int
 }
 
 // NewEvidenceRegistry constructs an empty EvidenceRegistry.
 func NewEvidenceRegistry() *EvidenceRegistry {
 	return &EvidenceRegistry{
-		byChunkKey:  make(map[string]*EvidenceEntry),
-		byCitation:  make(map[string]*EvidenceEntry),
-		turnChunkID: make(map[string]bool),
+		byChunkKey:          make(map[string]*EvidenceEntry),
+		byCitation:          make(map[string]*EvidenceEntry),
+		turnChunkID:         make(map[string]bool),
+		reservedCitations:   make(map[string]bool),
+		reservedHistoryKeys: make(map[string]bool),
 	}
 }
 
@@ -111,14 +115,49 @@ func (r *EvidenceRegistry) RegisterSearchResults(results []*types.SearchResult) 
 	return out
 }
 
+func parseCitationLabel(raw string) (string, int, bool) {
+	clean := strings.ToUpper(strings.Trim(strings.TrimSpace(raw), "[]"))
+	if !strings.HasPrefix(clean, "S") {
+		return "", 0, false
+	}
+	n, err := strconv.Atoi(strings.TrimPrefix(clean, "S"))
+	if err != nil || n <= 0 || n >= 1_000_000 {
+		return "", 0, false
+	}
+	cid := fmt.Sprintf("S%d", n)
+	if clean != cid {
+		return "", 0, false
+	}
+	return cid, n, true
+}
+
+func citationLabelFromMetadata(meta map[string]string) string {
+	if len(meta) == 0 {
+		return ""
+	}
+	if id := strings.TrimSpace(meta["citation_id"]); id != "" {
+		return id
+	}
+	return strings.TrimSpace(meta["citation_label"])
+}
+
 func (r *EvidenceRegistry) registerOne(sr *types.SearchResult, fromHistory bool) *EvidenceEntry {
 	key := canonicalResultKey(sr)
 	if key == "" {
+		if fromHistory && sr != nil {
+			if label := citationLabelFromMetadata(sr.Metadata); label != "" {
+				r.ReserveCitationLabels(label)
+			}
+		}
 		return nil
 	}
 
 	r.mu.Lock()
 	defer r.mu.Unlock()
+
+	if fromHistory && r.reservedHistoryKeys[key] {
+		return nil
+	}
 
 	page, bbox := extractPrimaryLocator(sr)
 	title := strings.TrimSpace(sr.KnowledgeTitle)
@@ -151,10 +190,17 @@ func (r *EvidenceRegistry) registerOne(sr *types.SearchResult, fromHistory bool)
 	// Only server-persisted history may reserve an existing label. Current
 	// retrieval metadata must never choose or replace another source's ID.
 	if fromHistory {
-		label := strings.TrimSpace(sr.Metadata["citation_id"])
-		if n, err := strconv.Atoi(strings.TrimPrefix(label, "S")); err == nil && n > 0 && n < 1_000_000 && label == fmt.Sprintf("S%d", n) && r.byCitation[label] == nil {
+		label := citationLabelFromMetadata(sr.Metadata)
+		if cid, n, ok := parseCitationLabel(label); ok && r.byCitation[cid] == nil && !r.reservedCitations[cid] {
 			order = n
 		}
+	}
+	for {
+		candidate := fmt.Sprintf("S%d", order)
+		if r.byCitation[candidate] == nil && !r.reservedCitations[candidate] {
+			break
+		}
+		order++
 	}
 	if order > r.maxOrder {
 		r.maxOrder = order
@@ -265,6 +311,112 @@ func (r *EvidenceRegistry) GetByChunkID(chunkID string) (*EvidenceEntry, bool) {
 	return nil, false
 }
 
+// ReserveCitationLabels marks prior-turn citation labels (such as "S1" or "[S1]")
+// as occupied and advances maxOrder so later turns never recycle old numbers,
+// without exposing any source metadata or evidence content.
+func (r *EvidenceRegistry) ReserveCitationLabels(labels ...string) {
+	if r == nil || len(labels) == 0 {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.reservedCitations == nil {
+		r.reservedCitations = make(map[string]bool)
+	}
+	for _, raw := range labels {
+		cid, n, ok := parseCitationLabel(raw)
+		if !ok {
+			continue
+		}
+		r.reservedCitations[cid] = true
+		if n > r.maxOrder {
+			r.maxOrder = n
+		}
+	}
+}
+
+// ReserveOutOfScopeReference records any persisted citation label from an
+// out-of-scope or excluded historical reference so its citation number cannot
+// be reused, and suppresses duplicate re-registration if unfiltered chat history
+// is later passed to SeedFromHistory.
+func (r *EvidenceRegistry) ReserveOutOfScopeReference(sr *types.SearchResult) {
+	if r == nil || sr == nil {
+		return
+	}
+	label := citationLabelFromMetadata(sr.Metadata)
+	key := canonicalResultKey(sr)
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.reservedCitations == nil {
+		r.reservedCitations = make(map[string]bool)
+	}
+	if r.reservedHistoryKeys == nil {
+		r.reservedHistoryKeys = make(map[string]bool)
+	}
+	if cid, n, ok := parseCitationLabel(label); ok {
+		r.reservedCitations[cid] = true
+		if n > r.maxOrder {
+			r.maxOrder = n
+		}
+	}
+	if key != "" {
+		r.reservedHistoryKeys[key] = true
+	}
+}
+
+// ResetTurn clears current-turn active evidence while preserving seeded
+// historical source-to-citation mappings and reserved citation numbers.
+func (r *EvidenceRegistry) ResetTurn() {
+	if r == nil {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	kept := make([]*EvidenceEntry, 0, len(r.entries))
+	byKey := make(map[string]*EvidenceEntry, len(r.byChunkKey))
+	byCitation := make(map[string]*EvidenceEntry, len(r.byCitation))
+	maxOrder := 0
+	for _, e := range r.entries {
+		if e == nil || !e.FromHistory {
+			continue
+		}
+		e.Content = ""
+		e.NormalizedContent = ""
+		e.Score = 0
+		kept = append(kept, e)
+		key := ""
+		if k := strings.TrimSpace(e.ChunkID); k != "" && r.byChunkKey[k] == e {
+			key = k
+		} else {
+			for k, candidate := range r.byChunkKey {
+				if candidate == e {
+					key = k
+					break
+				}
+			}
+		}
+		if key != "" {
+			byKey[key] = e
+		}
+		if e.CitationID != "" {
+			byCitation[e.CitationID] = e
+		}
+		if e.Order > maxOrder {
+			maxOrder = e.Order
+		}
+	}
+	for cid := range r.reservedCitations {
+		if _, n, ok := parseCitationLabel(cid); ok && n > maxOrder {
+			maxOrder = n
+		}
+	}
+	r.entries = kept
+	r.byChunkKey = byKey
+	r.byCitation = byCitation
+	r.turnChunkID = make(map[string]bool)
+	r.maxOrder = maxOrder
+}
+
 // Clear removes all registered entries (used when abstention clears citations).
 func (r *EvidenceRegistry) Clear() {
 	if r == nil {
@@ -277,6 +429,8 @@ func (r *EvidenceRegistry) Clear() {
 	r.byChunkKey = make(map[string]*EvidenceEntry)
 	r.byCitation = make(map[string]*EvidenceEntry)
 	r.turnChunkID = make(map[string]bool)
+	r.reservedCitations = make(map[string]bool)
+	r.reservedHistoryKeys = make(map[string]bool)
 }
 
 func canonicalResultKey(sr *types.SearchResult) string {

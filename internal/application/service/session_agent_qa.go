@@ -226,11 +226,15 @@ func (s *sessionService) AgentQA(
 		budget := agent.HistoryTokenBudget(agentConfig)
 		llmContext, agentConfig.ContextTokenScale, err = LoadAgentHistory(
 			ctx, s.messageRepo, sessionID, budget, agentConfig.RetainRetrievalHistory,
-			func(msg *types.Message) { seedAgentCitationHistory(agentConfig.CropCanon, msg) },
 		)
 		if err != nil {
 			logger.Warnf(ctx, "Failed to load agent history from DB: %v, continuing without history", err)
 			llmContext = []chat.Message{}
+		}
+		if agentConfig.CropCanon != nil {
+			if citErr := loadSessionCitationHistory(ctx, s.messageRepo, agentConfig.CropCanon); citErr != nil {
+				logger.Warnf(ctx, "Failed to load session citation history from DB: %v, continuing without citation history", citErr)
+			}
 		}
 		logger.Infof(ctx, "Loaded %d history messages from DB (budget=%d tokens, token scale=%.2f)",
 			len(llmContext), budget, agentConfig.ContextTokenScale)

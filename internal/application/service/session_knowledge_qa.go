@@ -712,10 +712,22 @@ func (s *sessionService) KnowledgeQAByEvent(ctx context.Context,
 	var retrievalStart time.Time
 	var understandProgress *chatpipeline.StageProgress
 	var understandStart time.Time
+	citationsSeeded := false
 	for _, eventType := range eventList {
 		// A matched catalog query bypasses retrieval and free-form generation.
 		if chatManage.AgriStatsResult != nil && eventType != types.CHAT_COMPLETION && eventType != types.CHAT_COMPLETION_STREAM {
 			continue
+		}
+		// Seed session-wide citation history after DOMAIN_ROUTE (so SearchTargets and
+		// exclusions are settled) and before CHUNK_MERGE/EVIDENCE_GATE bind the
+		// registry, without altering the MaxRounds-bounded LLM chatManage.History.
+		if !citationsSeeded && (eventType == types.CHUNK_MERGE || eventType == types.EVIDENCE_GATE || eventType == types.ANSWER_VERIFY) {
+			citationsSeeded = true
+			if chatManage.MaxRounds > 0 && chatManage.NeedsRetrieval() && chatManage.EvidenceRegistry == nil {
+				if err := loadSessionCitationRegistry(ctx, s.messageRepo, chatManage); err != nil {
+					logger.Warnf(ctx, "Failed to load session citation registry for %s: %v", chatManage.SessionID, err)
+				}
+			}
 		}
 		stageStart := time.Now()
 		// Wrap each pipeline stage in a Langfuse span so the trace timeline

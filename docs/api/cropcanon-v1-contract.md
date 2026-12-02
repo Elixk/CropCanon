@@ -298,7 +298,8 @@ Quick-Answer and evaluation try `AGRI_STATS` before text recall when data analys
 - **Endpoints (`internal/router/routes_graph.go`)**:
   - `POST /api/v1/knowledge-bases/:id/graph-insights` (`Viewer+` + `KBAccessRead("id")`, API key capability `retrieve`)
   - `POST /api/v1/graph-insights` (`Viewer+`, API key capability `retrieve`, resolves KB access from `knowledge_base_id` when supplied)
-- **Handler**: `internal/handler/graph_search.go` (`GraphSearchHandler.AnalyzeAgronomicInsights`) — prunes graph nodes and edges whose backing chunks are deleted or disabled via `GetGraphSourceChunks` (matching `graphSearchService.Search` liveness) and excludes non-agronomic tags (`Person`, `Organization`, `Author`, `Institution`) via `graphinsights.IsKnownNonAgronomicTag`.
+- **Handler**: `internal/handler/graph_search.go` (`GraphSearchHandler.AnalyzeAgronomicInsights`) — prunes graph nodes and edges whose backing chunks are deleted or disabled via `GetGraphSourceChunks` (matching `graphSearchService.Search` liveness, excluding `ParseRisk` legacy/tag/metadata records) and excludes non-agronomic tags (`Person`, `Organization`, `Author`, `Institution`) via `graphinsights.IsKnownNonAgronomicTag`.
+- **Incremental Multi-Hop & Community Separation**: Neo4j candidate hydration performs bounded `1..2`-hop expansion in a single read transaction (`GraphSearchMaxSeeds` / `GraphSearchMaxRows` with `candidate_relations` truncation reporting) so newly added 2-hop documents enter PPR ranking. Louvain community computation is decoupled from incremental PPR queries via an LRU + singleflight snapshot cache keyed by `(kb_id, canonical_topology_fingerprint, resolution)` and optional `include_communities` / `skip_communities` flags (`skip_communities: true` with `include_communities: true` returns `400`).
 - **Budgets**: One JSON object, no unknown fields, body at most 2 MiB; at most 512 top-level nodes, 2048 total node records including passage entities, 4096 total edges including passage relations, 512 passages, 32 KiB per passage, 2048 query bytes and `top_k` in `0..100` (`0` selects the default). Limits also apply after persisted-graph hydration; excess/invalid data returns `400` rather than silent partial indexing.
 - **Request (`AgronomicGraphInsightsRequest`)**:
 
@@ -358,7 +359,18 @@ Quick-Answer and evaluation try `AGRI_STATS` before text recall when data analys
           "mean_intra_degree": 1.0
         }
       ],
-      "bridge_nodes": [],
+      "bridge_nodes": [
+        {
+          "title": "ROC22",
+          "type": "Cultivar",
+          "home_community_id": 0,
+          "connected_communities": [0, 1],
+          "intra_degree": 1,
+          "cross_community_degree": 1,
+          "participation_coeff": 0.5,
+          "bridge_score": 0.72
+        }
+      ],
       "research_gaps": [
         {
           "community_a": 0,
@@ -440,15 +452,15 @@ Quick-Answer and evaluation try `AGRI_STATS` before text recall when data analys
 ### 5.4 Compliant Academic Literature Connector (`internal/datasource/connector/academic/`)
 
 - **Connector Type**: `"academic"` (exposed via `GET /api/v1/datasource/types` and `POST /api/v1/datasource`)
-- **Strict Open Whitelist & Outbound SSRF Hardening (`internal/datasource/connector/academic/records.go` & `connector.go`)**:
-  - Metadata platforms (`platforms`): `"openalex"`, `"crossref"`, `"semantic_scholar"` (Semantic Scholar Graph API), `"europe_pmc"` / `"pubmed"` (Europe PMC REST API), `"arxiv"` (arXiv Atom 1.0 XML), `"journal_rss"`
-  - OA full-text providers: `"arxiv"`, `"europe_pmc"`, `"pubmed"`, `"unpaywall"` (v2 OA lookup when `unpaywall_email` is configured), `"openaire"`, `"openalex"`, `"crossref"`, `"pmc"`
-  - Outbound requests use SSRF validation during configuration and redirects. Metadata endpoint overrides and redirects must retain each platform's official HTTPS origin; journal RSS URLs are validated separately. PDF downloads have a strict `32 MiB` (`maxPDFBytes + 1`) body cap. PDFs lacking enough metadata/text to establish identity remain `not_checked` and are not attached as verified full text.
+- **Strict Open Whitelist & Outbound SSRF Hardening (`internal/datasource/connector/academic/endpoints.go`, `records.go` & `connector.go`)**:
+  - Metadata platforms (`platforms`): `"openalex"`, `"crossref"`, `"semantic_scholar"` (Semantic Scholar Graph API), `"europe_pmc"` / `"pubmed"` (Europe PMC REST API), `"arxiv"` (arXiv Atom 1.0 XML), `"openaire"` (OpenAIRE Research Graph API), `"journal_rss"`
+  - Authorized OA full-text providers (`IsAllowedOAFullTextProvider`): `"arxiv"`, `"pmc"`, `"europe_pmc"`, `"unpaywall"` (v2 OA lookup when `unpaywall_email` is configured), `"openaire"`. Metadata-only records without an authorized OA full-text provider (or whose candidate URL fails provider host/path/SSRF/grey-source checks) downgrade cleanly to `access_status: "needs_institution"` without downloading arbitrary third-party links.
+  - Outbound requests use SSRF validation during configuration and per-hop redirects. Metadata endpoint overrides and redirects must retain each platform's official HTTPS origin; journal RSS URLs are validated separately. PDF downloads have a strict `32 MiB` (`maxPDFBytes + 1`) body cap and bounded `2 MiB` pure-Go first-page content-stream decompression (`pdf_firstpage.go`). Substantive PDFs whose real first-page text mismatches the expected paper title/DOI are rejected as `rejected_title_mismatch` (even without a `/Title` metadata entry), while image-only scans lacking extractable text remain `not_checked` and are not attached as verified full text.
 - **Connector Config Schema (`academic.Config`)**:
   ```json
   {
     "query": "Saccharum officinarum ratoon stunting disease",
-    "platforms": ["openalex", "crossref", "semantic_scholar", "europe_pmc", "pubmed", "arxiv", "journal_rss"],
+    "platforms": ["openalex", "crossref", "semantic_scholar", "europe_pmc", "pubmed", "arxiv", "openaire", "journal_rss"],
     "unpaywall_email": "research-team@example.org",
     "download_oa_pdf": true,
     "max_results": 25,
@@ -456,9 +468,9 @@ Quick-Answer and evaluation try `AGRI_STATS` before text recall when data analys
   }
   ```
 - **Fetched Item Metadata (`records.go`)**:
-  - Canonical `ExternalID`: `doi:<normalized_doi>` -> `arxiv:<id>` -> `pmid:<id>`; incremental sync checks `seen_fingerprints` on metadata prior to downloading OA PDFs.
+  - Canonical `ExternalID`: `doi:<normalized_doi>` -> `arxiv:<id>` -> `pmid:<id>`; incremental sync maintains both `seen_fingerprints` and a bounded cross-sync `alias_index` (mapping normalized DOI/arXiv/PMID/title aliases back to canonical `ExternalID` with strong-ID conflict protection) before downloading OA PDFs.
   - `metadata.access_status`: `"open_access"` or `"needs_institution"` (when closed-access, OA PDF download fails, or `VerifyOAPDF` rejects an HTML paywall/interstitial or invalid PDF; metadata and abstract are preserved with cleared `pdf_url`/full-text bytes without failing the sync batch).
-  - `metadata.pdf_verification_status`: `"verified"` | `"not_checked"` | `"rejected_not_pdf"` | `"rejected_title_mismatch"` (supports UTF-16BE/UTF-16LE `/Title` strings and bounded `FlateDecode` stream decompression; populates `metadata.pdf_sha256` when verified).
+  - `metadata.pdf_verification_status`: `"verified"` | `"not_checked"` | `"rejected_not_pdf"` | `"rejected_title_mismatch"` (extracts real first-page PDF text via `/Pages -> /Page -> /Contents` including `/ObjStm`, `FlateDecode`/`ASCII85Decode`/`ASCIIHexDecode`, UTF-16BE/LE and `/ToUnicode` CMap alongside `/Title` fallback; populates `metadata.pdf_sha256` when verified).
   - `metadata.field_sources`: JSON-serialized map of field name (`title`, `abstract`, `doi`, `pdf_url`, etc.) to `[]FieldSourceProvenance` (`platform`, `source_url`, `checked_at`, `evidence_type`).
 
 ---
@@ -676,7 +688,7 @@ The M7 UI parent change (`cropcanon-ui-v1`, executing via the `design` workflow)
 4. **Agronomic Graph Insights, Topic Wiki & Academic Ingestion**:
    - Render Louvain community density (`louvain.communities`), `louvain.bridge_nodes`, `louvain.research_gaps`, and `ppr.passages` from `POST /api/v1/knowledge-bases/:id/graph-insights` using canonical `EdgeType` values (`HAS_TRAIT`, `CONFERS_RESISTANCE_TO`, `AFFECTS_CROP`, `APPLIED_TO`, `REGULATED_IN`, `ASSOCIATED_WITH_GENE`).
    - Surface Wiki Lint issues (`contradiction`, `outdated_standard`, `broken_link` with `repair_candidates`) from `GET /api/v1/knowledgebase/:kb_id/wiki/lint` and one-click Query-to-Wiki promotion via `POST /api/v1/wiki/promote-qa`.
-   - Configure open-whitelist academic literature subscriptions (`type: "academic"`, platforms `"openalex"`, `"crossref"`, `"semantic_scholar"`, `"europe_pmc"`, `"pubmed"`, `"arxiv"`, `"journal_rss"`) and display `access_status: "needs_institution"` vs `"open_access"` (with `pdf_verification_status: "verified"`).
+   - Configure open-whitelist academic literature subscriptions (`type: "academic"`, platforms `"openalex"`, `"crossref"`, `"semantic_scholar"`, `"europe_pmc"`, `"pubmed"`, `"arxiv"`, `"openaire"`, `"journal_rss"`) and display `access_status: "needs_institution"` vs `"open_access"` (with `pdf_verification_status: "verified"`).
 5. **Agronomy Bench Evaluation & Monograph Distillation Console**:
    - Import tenant-isolated `SugarcaneLit` / `AgriLit` / `CropBridge` / `Stats` benchmarks via `POST /api/v1/evaluation/datasets/import`.
    - Inspect per-case `pipeline_trace` stages and compare runs across versions via `GET /api/v1/evaluation/compare` or `POST /api/v1/evaluation/runs/compare`.

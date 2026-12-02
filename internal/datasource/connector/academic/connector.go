@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"net/url"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -24,11 +25,13 @@ import (
 )
 
 const (
-	ConnectorTypeAcademic = "academic"
-	defaultHTTPTimeout    = 25 * time.Second
-	maxRetryAfterWait     = 5 * time.Second
-	maxRateLimitAttempts  = 3
-	maxPDFBytes           = 32 << 20 // 32 MiB
+	ConnectorTypeAcademic     = "academic"
+	defaultHTTPTimeout        = 25 * time.Second
+	maxRetryAfterWait         = 5 * time.Second
+	maxRateLimitAttempts      = 3
+	maxPDFBytes               = 32 << 20 // 32 MiB
+	maxCursorSeenFingerprints = 20000
+	maxCursorAliasEntries     = 50000
 )
 
 var (
@@ -50,6 +53,7 @@ type Config struct {
 type academicCursorState struct {
 	LastSyncTime     time.Time         `json:"last_sync_time"`
 	SeenFingerprints map[string]string `json:"seen_fingerprints"`
+	AliasIndex       map[string]string `json:"alias_index,omitempty"`
 }
 
 // Connector implements datasource.Connector and datasource.StreamingConnector
@@ -227,9 +231,13 @@ func (c *Connector) syncRecords(
 	nextState := academicCursorState{
 		LastSyncTime:     time.Now().UTC(),
 		SeenFingerprints: make(map[string]string, len(prevState.SeenFingerprints)),
+		AliasIndex:       make(map[string]string, len(prevState.AliasIndex)),
 	}
 	for k, v := range prevState.SeenFingerprints {
 		nextState.SeenFingerprints[k] = v
+	}
+	for k, v := range prevState.AliasIndex {
+		nextState.AliasIndex[k] = v
 	}
 
 	var rawRecords []AcademicRecord
@@ -242,12 +250,14 @@ func (c *Connector) syncRecords(
 		rawRecords = append(rawRecords, recs...)
 	}
 
-	deduped := DeduplicateAndMergeRecords(rawRecords)
+	deduped := deduplicateRecordsWithAliases(rawRecords, prevState.AliasIndex)
 
 	var out []types.FetchedItem
 	for _, rec := range deduped {
-		// Enrich closed/missing-PDF DOI records via Unpaywall when unpaywall_email is configured.
-		if strings.TrimSpace(cfg.UnpaywallEmail) != "" && rec.DOI != "" && (!rec.IsOpenAccess || strings.TrimSpace(rec.PDFURL) == "") {
+		// Enrich closed/missing/unverified-OA DOI records via Unpaywall when unpaywall_email is configured.
+		_, hasAuthorizedOA := resolveAuthorizedOAFullTextProvider(&rec, cfg)
+		if strings.TrimSpace(cfg.UnpaywallEmail) != "" && rec.DOI != "" &&
+			(!rec.IsOpenAccess || strings.TrimSpace(rec.PDFURL) == "" || !hasAuthorizedOA) {
 			// Skip Unpaywall network call on incremental sync if non-Unpaywall record was already finalized.
 			basePreFP := computeRecordMetaFingerprint(rec, cfg.DownloadOAPDF)
 			if prevCursor == nil || prevState.SeenFingerprints[rec.ExternalID] != basePreFP {
@@ -259,40 +269,45 @@ func (c *Connector) syncRecords(
 		preFP := computeRecordMetaFingerprint(rec, cfg.DownloadOAPDF)
 		if prevCursor != nil && prevState.SeenFingerprints[rec.ExternalID] == preFP {
 			nextState.SeenFingerprints[rec.ExternalID] = preFP
+			registerRecordAliases(&nextState, rec)
 			continue
 		}
 
 		transientPDFErr := false
-		// If OA PDF download is enabled and an OA PDF URL is present, fetch and verify it.
+		// Only authorize OA PDF downloads when BOTH DownloadOAPDF == true AND
+		// the candidate URL passes explicit OA full-text provider whitelist + SSRF binding.
 		if cfg.DownloadOAPDF && rec.IsOpenAccess && strings.TrimSpace(rec.PDFURL) != "" {
-			pdfBytes, getErr := c.doGETWithRetryAfter(ctx, rec.PDFURL)
-			if getErr != nil {
-				// Preserve paper metadata/abstract with access_status="needs_institution" per contract §5.4.
-				logger.Warnf(ctx, "[Academic] OA PDF download failed for %s (%s), downgrading to needs_institution: %v",
-					rec.ExternalID, rec.PDFURL, getErr)
-				rec.AccessStatus = AccessStatusNeedsInstitution
-				rec.IsOpenAccess = false
-				rec.PDFURL = ""
-				rec.PDFBytes = nil
-				rec.PDFSHA256 = ""
-				rec.PDFVerificationStatus = PDFVerifyStatusNotChecked
-				transientPDFErr = true
+			provider, providerOK := resolveAuthorizedOAFullTextProvider(&rec, cfg)
+			if !providerOK {
+				logger.Warnf(ctx, "[Academic] blocked unverified OA PDF provider for %s (%s), downgrading to needs_institution",
+					rec.ExternalID, publicAcademicURL(rec.PDFURL))
+				downgradeRecordToNeedsInstitution(&rec, PDFVerifyStatusNotChecked, true)
+			} else if authErr := validateAuthorizedOAFullTextURL(provider, rec.PDFURL); authErr != nil {
+				logger.Warnf(ctx, "[Academic] blocked unauthorized OA PDF URL for %s (%s via %s), downgrading to needs_institution: %v",
+					rec.ExternalID, publicAcademicURL(rec.PDFURL), provider, authErr)
+				downgradeRecordToNeedsInstitution(&rec, PDFVerifyStatusNotChecked, true)
 			} else {
-				shaHex, status, verifyErr := VerifyOAPDF(pdfBytes, rec.Title, rec.DOI)
-				rec.PDFVerificationStatus = status
-				if verifyErr != nil || status != PDFVerifyStatusVerified {
-					// Reject fake/HTML-intercepted PDFs while preserving paper metadata/abstract!
-					logger.Warnf(ctx, "[Academic] rejected fake/invalid OA PDF for %s (%s), preserving metadata as needs_institution: %v",
-						rec.ExternalID, rec.PDFURL, verifyErr)
-					rec.AccessStatus = AccessStatusNeedsInstitution
-					rec.IsOpenAccess = false
-					rec.PDFURL = ""
-					rec.PDFBytes = nil
-					rec.PDFSHA256 = ""
+				rec.FullTextProvider = provider
+				pdfBytes, getErr := c.doGETWithRetryAfterAndProvider(ctx, rec.PDFURL, provider)
+				if getErr != nil {
+					// Preserve paper metadata/abstract with access_status="needs_institution" per contract §5.4.
+					logger.Warnf(ctx, "[Academic] OA PDF download failed for %s (%s), downgrading to needs_institution: %v",
+						rec.ExternalID, publicAcademicURL(rec.PDFURL), getErr)
+					downgradeRecordToNeedsInstitution(&rec, PDFVerifyStatusNotChecked, false)
+					transientPDFErr = true
 				} else {
-					rec.PDFSHA256 = shaHex
-					rec.PDFBytes = pdfBytes
-					rec.AccessStatus = AccessStatusOpenAccess
+					shaHex, status, verifyErr := VerifyOAPDF(pdfBytes, rec.Title, rec.DOI)
+					rec.PDFVerificationStatus = status
+					if verifyErr != nil || status != PDFVerifyStatusVerified {
+						// Reject fake/mismatched/unverified PDFs while preserving paper metadata/abstract!
+						logger.Warnf(ctx, "[Academic] rejected or unverified OA PDF for %s (%s), preserving metadata as needs_institution: %v",
+							rec.ExternalID, publicAcademicURL(rec.PDFURL), verifyErr)
+						downgradeRecordToNeedsInstitution(&rec, status, true)
+					} else {
+						rec.PDFSHA256 = shaHex
+						rec.PDFBytes = pdfBytes
+						rec.AccessStatus = AccessStatusOpenAccess
+					}
 				}
 			}
 		}
@@ -304,14 +319,17 @@ func (c *Connector) syncRecords(
 		}
 		if prevCursor != nil && prevState.SeenFingerprints[rec.ExternalID] == storedFP {
 			nextState.SeenFingerprints[rec.ExternalID] = storedFP
+			registerRecordAliases(&nextState, rec)
 			continue
 		}
 
 		nextState.SeenFingerprints[rec.ExternalID] = storedFP
+		registerRecordAliases(&nextState, rec)
 		if streamHandler != nil {
 			if err := streamHandler.Emit(ctx, item); err != nil {
 				return nil, nil, err
 			}
+			pruneAcademicCursorState(&nextState)
 			if err := streamHandler.Checkpoint(ctx, encodeCursor(nextState)); err != nil {
 				return nil, nil, err
 			}
@@ -320,6 +338,7 @@ func (c *Connector) syncRecords(
 		}
 	}
 
+	pruneAcademicCursorState(&nextState)
 	return out, encodeCursor(nextState), nil
 }
 
@@ -336,6 +355,8 @@ func (c *Connector) fetchPlatformMetadata(ctx context.Context, cfg Config, platf
 		return c.fetchEuropePMC(ctx, cfg, norm)
 	case PlatformArXiv:
 		return c.fetchArXiv(ctx, cfg)
+	case PlatformOpenAIRE:
+		return c.fetchOpenAIRE(ctx, cfg)
 	case PlatformJournalRSS:
 		return c.fetchJournalRSS(ctx, cfg)
 	default:
@@ -845,12 +866,15 @@ func (c *Connector) fetchEuropePMC(ctx context.Context, cfg Config, platform str
 				avail := strings.ToUpper(strings.TrimSpace(uEntry.AvailabilityCode))
 				if (style == "pdf" || strings.HasSuffix(strings.ToLower(cand), ".pdf")) && (avail == "" || avail == "OA" || avail == "F") {
 					if pdfURL == "" {
-						pdfURL = cand
+						pdfURL = upgradeOfficialOAHostHTTPS(cand)
 					}
 				} else if pageURL == "" {
 					pageURL = cand
 				}
 			}
+		}
+		if pdfURL != "" {
+			pdfURL = upgradeOfficialOAHostHTTPS(pdfURL)
 		}
 		pmid := strings.TrimSpace(it.PMID)
 		if pmid == "" && strings.EqualFold(it.Source, "MED") {
@@ -865,21 +889,22 @@ func (c *Connector) fetchEuropePMC(ctx context.Context, cfg Config, platform str
 			accessStatus = AccessStatusOpenAccess
 		}
 		out = append(out, AcademicRecord{
-			Title:           strings.TrimSpace(it.Title),
-			Authors:         authors,
-			Year:            year,
-			PublicationDate: strings.TrimSpace(it.FirstPublicationDate),
-			Venue:           venue,
-			DOI:             it.DOI,
-			PMID:            pmid,
-			PMCID:           strings.TrimSpace(it.PMCID),
-			Abstract:        abstract,
-			URL:             pageURL,
-			PDFURL:          pdfURL,
-			IsOpenAccess:    isOA,
-			AccessStatus:    accessStatus,
-			SourcePlatforms: []string{sourceTag},
-			UpdatedAt:       time.Now().UTC(),
+			Title:            strings.TrimSpace(it.Title),
+			Authors:          authors,
+			Year:             year,
+			PublicationDate:  strings.TrimSpace(it.FirstPublicationDate),
+			Venue:            venue,
+			DOI:              it.DOI,
+			PMID:             pmid,
+			PMCID:            strings.TrimSpace(it.PMCID),
+			Abstract:         abstract,
+			URL:              pageURL,
+			PDFURL:           pdfURL,
+			FullTextProvider: directOAFullTextProviderForURL(pdfURL),
+			IsOpenAccess:     isOA,
+			AccessStatus:     accessStatus,
+			SourcePlatforms:  []string{sourceTag},
+			UpdatedAt:        time.Now().UTC(),
 		})
 	}
 	return out, nil
@@ -919,6 +944,10 @@ func (c *Connector) fetchArXiv(ctx context.Context, cfg Config) ([]AcademicRecor
 			return nil, fmt.Errorf("parse arxiv json: %w", err)
 		}
 		for i := range parsed.Results {
+			parsed.Results[i].PDFURL = upgradeOfficialOAHostHTTPS(parsed.Results[i].PDFURL)
+			if parsed.Results[i].FullTextProvider == "" {
+				parsed.Results[i].FullTextProvider = directOAFullTextProviderForURL(parsed.Results[i].PDFURL)
+			}
 			parsed.Results[i].SourcePlatforms = unionStrings(parsed.Results[i].SourcePlatforms, []string{PlatformArXiv})
 		}
 		return parsed.Results, nil
@@ -967,7 +996,7 @@ func (c *Connector) fetchArXiv(ctx context.Context, cfg Config) ([]AcademicRecor
 			}
 			if strings.EqualFold(strings.TrimSpace(lk.Type), "application/pdf") || strings.HasSuffix(strings.ToLower(href), ".pdf") {
 				if pdfURL == "" {
-					pdfURL = href
+					pdfURL = upgradeOfficialOAHostHTTPS(href)
 				}
 			} else if pageURL == "" || strings.EqualFold(strings.TrimSpace(lk.Rel), "alternate") {
 				pageURL = href
@@ -978,6 +1007,9 @@ func (c *Connector) fetchArXiv(ctx context.Context, cfg Config) ([]AcademicRecor
 		}
 		if pdfURL == "" && arxivID != "" && cfg.EndpointBaseURL[PlatformArXiv] == "" {
 			pdfURL = "https://arxiv.org/pdf/" + arxivID + ".pdf"
+		}
+		if pdfURL != "" {
+			pdfURL = upgradeOfficialOAHostHTTPS(pdfURL)
 		}
 		var keywords []string
 		for _, cat := range entry.Categories {
@@ -996,24 +1028,315 @@ func (c *Connector) fetchArXiv(ctx context.Context, cfg Config) ([]AcademicRecor
 			accessStatus = AccessStatusOpenAccess
 		}
 		out = append(out, AcademicRecord{
-			Title:           title,
-			Authors:         authors,
-			Year:            pubYear,
-			PublicationDate: strings.TrimSpace(entry.Published),
-			Venue:           venue,
-			DOI:             entry.DOI,
-			ArXivID:         arxivID,
-			Abstract:        cleanFeedText(entry.Summary),
-			Keywords:        unionStrings(nil, keywords),
-			URL:             pageURL,
-			PDFURL:          pdfURL,
-			IsOpenAccess:    isOA,
-			AccessStatus:    accessStatus,
-			SourcePlatforms: []string{PlatformArXiv},
-			UpdatedAt:       pubTime,
+			Title:            title,
+			Authors:          authors,
+			Year:             pubYear,
+			PublicationDate:  strings.TrimSpace(entry.Published),
+			Venue:            venue,
+			DOI:              entry.DOI,
+			ArXivID:          arxivID,
+			Abstract:         cleanFeedText(entry.Summary),
+			Keywords:         unionStrings(nil, keywords),
+			URL:              pageURL,
+			PDFURL:           pdfURL,
+			FullTextProvider: directOAFullTextProviderForURL(pdfURL),
+			IsOpenAccess:     isOA,
+			AccessStatus:     accessStatus,
+			SourcePlatforms:  []string{PlatformArXiv},
+			UpdatedAt:        pubTime,
 		})
 	}
 	return out, nil
+}
+
+func (c *Connector) fetchOpenAIRE(ctx context.Context, cfg Config) ([]AcademicRecord, error) {
+	base := strings.TrimSpace(cfg.EndpointBaseURL[PlatformOpenAIRE])
+	if base == "" {
+		base = "https://api.openaire.eu/graph/v2/researchProducts"
+	}
+	u, err := url.Parse(base)
+	if err != nil {
+		return nil, err
+	}
+	q := u.Query()
+	limit := cfg.MaxResults
+	if limit <= 0 {
+		limit = 25
+	}
+	if strings.Contains(strings.ToLower(u.Path), "/search/") {
+		if cfg.Query != "" {
+			q.Set("keywords", cfg.Query)
+		}
+		q.Set("size", strconv.Itoa(limit))
+		q.Set("format", "json")
+	} else {
+		if cfg.Query != "" {
+			q.Set("search", cfg.Query)
+		}
+		q.Set("pageSize", strconv.Itoa(limit))
+	}
+	u.RawQuery = q.Encode()
+
+	body, err := c.doGETWithRetryAfter(ctx, u.String())
+	if err != nil {
+		return nil, err
+	}
+
+	type openAIREAccessRight struct {
+		Code  string `json:"code"`
+		Label string `json:"label"`
+	}
+	type openAIREInstance struct {
+		AccessRight *openAIREAccessRight `json:"accessRight"`
+		URLs        []string             `json:"urls"`
+		URL         string               `json:"url"`
+		PDFURL      string               `json:"pdf_url"`
+		URLForPDF   string               `json:"url_for_pdf"`
+		License     string               `json:"license"`
+	}
+	type openAIREItem struct {
+		ID              string               `json:"id"`
+		MainTitle       string               `json:"mainTitle"`
+		TitleRaw        json.RawMessage      `json:"title"`
+		Descriptions    []string             `json:"descriptions"`
+		Description     string               `json:"description"`
+		Abstract        string               `json:"abstract"`
+		PublicationDate string               `json:"publicationDate"`
+		Year            int                  `json:"year"`
+		DOI             string               `json:"doi"`
+		ArXivID         string               `json:"arxiv_id"`
+		PMID            string               `json:"pmid"`
+		PMCID           string               `json:"pmcid"`
+		Venue           string               `json:"venue"`
+		BestAccessRight *openAIREAccessRight `json:"bestAccessRight"`
+		IsOpenAccess    bool                 `json:"isOpenAccess"`
+		IsOAAlt         bool                 `json:"is_open_access"`
+		Container       *struct {
+			Name string `json:"name"`
+		} `json:"container"`
+		Journal *struct {
+			Name string `json:"name"`
+		} `json:"journal"`
+		PIDs []struct {
+			Scheme string `json:"scheme"`
+			Value  string `json:"value"`
+		} `json:"pids"`
+		Authors []struct {
+			FullName string `json:"fullName"`
+			Name     string `json:"name"`
+			Surname  string `json:"surname"`
+		} `json:"authors"`
+		Creators  []string           `json:"creators"`
+		Instances []openAIREInstance `json:"instances"`
+	}
+
+	var parsed struct {
+		Results  []openAIREItem `json:"results"`
+		Response *struct {
+			Results *struct {
+				Result []openAIREItem `json:"result"`
+			} `json:"results"`
+		} `json:"response"`
+	}
+	if err := json.Unmarshal(body, &parsed); err != nil {
+		return nil, fmt.Errorf("parse openaire json: %w", err)
+	}
+	items := parsed.Results
+	if len(items) == 0 && parsed.Response != nil && parsed.Response.Results != nil {
+		items = parsed.Response.Results.Result
+	}
+
+	isOpenCode := func(ar *openAIREAccessRight) bool {
+		if ar == nil {
+			return false
+		}
+		code := strings.ToUpper(strings.TrimSpace(ar.Code))
+		label := strings.ToUpper(strings.TrimSpace(ar.Label))
+		return code == "OPEN" || code == "OPEN_ACCESS" || label == "OPEN" || label == "OPEN ACCESS"
+	}
+	isRestrictedCode := func(ar *openAIREAccessRight) bool {
+		if ar == nil {
+			return false
+		}
+		code := strings.ToUpper(strings.TrimSpace(ar.Code))
+		return code == "CLOSED" || code == "RESTRICTED" || code == "EMBARGO"
+	}
+
+	nowUTC := time.Now().UTC()
+	out := make([]AcademicRecord, 0, len(items))
+	for _, it := range items {
+		title := strings.TrimSpace(it.MainTitle)
+		if title == "" && len(it.TitleRaw) > 0 {
+			var strTitle string
+			if err := json.Unmarshal(it.TitleRaw, &strTitle); err == nil {
+				title = strings.TrimSpace(strTitle)
+			} else {
+				var objTitle struct {
+					Value string `json:"$"`
+				}
+				if err := json.Unmarshal(it.TitleRaw, &objTitle); err == nil {
+					title = strings.TrimSpace(objTitle.Value)
+				}
+			}
+		}
+		if title == "" {
+			continue
+		}
+
+		doi, arxivID, pmid, pmcid := it.DOI, it.ArXivID, it.PMID, it.PMCID
+		for _, pid := range it.PIDs {
+			val := strings.TrimSpace(pid.Value)
+			if val == "" {
+				continue
+			}
+			switch strings.ToLower(strings.TrimSpace(pid.Scheme)) {
+			case "doi":
+				if doi == "" {
+					doi = val
+				}
+			case "arxiv":
+				if arxivID == "" {
+					arxivID = val
+				}
+			case "pmid", "pubmed":
+				if pmid == "" {
+					pmid = val
+				}
+			case "pmc", "pmcid":
+				if pmcid == "" {
+					pmcid = val
+				}
+			}
+		}
+
+		var authors []string
+		for _, a := range it.Authors {
+			name := strings.TrimSpace(a.FullName)
+			if name == "" {
+				name = strings.TrimSpace(strings.TrimSpace(a.Name + " " + a.Surname))
+			}
+			if name != "" {
+				authors = append(authors, name)
+			}
+		}
+		authors = unionStrings(authors, it.Creators)
+
+		abstract := strings.TrimSpace(it.Abstract)
+		if abstract == "" {
+			abstract = strings.TrimSpace(it.Description)
+		}
+		if abstract == "" {
+			for _, d := range it.Descriptions {
+				if trimmedDesc := strings.TrimSpace(d); trimmedDesc != "" {
+					abstract = trimmedDesc
+					break
+				}
+			}
+		}
+
+		venue := strings.TrimSpace(it.Venue)
+		if venue == "" && it.Container != nil {
+			venue = strings.TrimSpace(it.Container.Name)
+		}
+		if venue == "" && it.Journal != nil {
+			venue = strings.TrimSpace(it.Journal.Name)
+		}
+
+		year := it.Year
+		if year == 0 && len(it.PublicationDate) >= 4 {
+			if y, err := strconv.Atoi(it.PublicationDate[:4]); err == nil && y > 0 {
+				year = y
+			}
+		}
+
+		bestOpen := isOpenCode(it.BestAccessRight) || it.IsOpenAccess || it.IsOAAlt
+		foundOpenInstance := false
+		var pageURL, pdfURL, license string
+		for _, inst := range it.Instances {
+			instOpen := isOpenCode(inst.AccessRight) || (bestOpen && !isRestrictedCode(inst.AccessRight))
+			var instURLs []string
+			for _, candidate := range append([]string{inst.PDFURL, inst.URLForPDF, inst.URL}, inst.URLs...) {
+				trimmedCand := strings.TrimSpace(candidate)
+				if trimmedCand != "" {
+					instURLs = append(instURLs, trimmedCand)
+				}
+			}
+			for _, cand := range instURLs {
+				if pageURL == "" && !isOpenAIREPDFCandidateURL(cand) {
+					pageURL = cand
+				}
+				if instOpen && pdfURL == "" && (cand == strings.TrimSpace(inst.PDFURL) || cand == strings.TrimSpace(inst.URLForPDF) || isOpenAIREPDFCandidateURL(cand)) {
+					pdfURL = upgradeOfficialOAHostHTTPS(cand)
+					foundOpenInstance = true
+					if license == "" {
+						license = strings.TrimSpace(inst.License)
+					}
+				}
+			}
+		}
+		if pageURL == "" && it.ID != "" {
+			pageURL = "https://explore.openaire.eu/search/publication?articleId=" + url.QueryEscape(it.ID)
+		}
+
+		isOA := (bestOpen || foundOpenInstance) && pdfURL != "" && !isRestrictedCode(it.BestAccessRight)
+		accessStatus := AccessStatusNeedsInstitution
+		fullTextProvider := ""
+		if isOA {
+			accessStatus = AccessStatusOpenAccess
+			fullTextProvider = PlatformOpenAIRE
+		}
+
+		rec := AcademicRecord{
+			Title:            title,
+			Authors:          authors,
+			Year:             year,
+			PublicationDate:  strings.TrimSpace(it.PublicationDate),
+			Venue:            venue,
+			DOI:              doi,
+			ArXivID:          arxivID,
+			PMID:             pmid,
+			PMCID:            pmcid,
+			Abstract:         abstract,
+			URL:              pageURL,
+			PDFURL:           pdfURL,
+			FullTextProvider: fullTextProvider,
+			IsOpenAccess:     isOA,
+			AccessStatus:     accessStatus,
+			License:          license,
+			SourcePlatforms:  []string{PlatformOpenAIRE},
+			UpdatedAt:        nowUTC,
+		}
+		ensureRecordFieldSources(&rec)
+		if isOA {
+			prov := FieldSourceProvenance{
+				Platform:     PlatformOpenAIRE,
+				SourceURL:    publicAcademicURL(u.String()),
+				CheckedAt:    nowUTC.Format(time.RFC3339),
+				EvidenceType: "oa_location",
+			}
+			rec.FieldSources["pdf_url"] = []FieldSourceProvenance{prov}
+			rec.FieldSources["access_status"] = []FieldSourceProvenance{prov}
+		}
+		out = append(out, rec)
+	}
+	return out, nil
+}
+
+func isOpenAIREPDFCandidateURL(raw string) bool {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil {
+		return false
+	}
+	if directOAFullTextProviderForURL(raw) != "" {
+		return true
+	}
+	lowerPath := strings.ToLower(u.Path)
+	lowerRaw := strings.ToLower(raw)
+	return strings.HasSuffix(lowerPath, ".pdf") ||
+		strings.Contains(lowerPath, "/pdf/") ||
+		strings.Contains(lowerPath, "/files/") ||
+		strings.Contains(lowerPath, "/bitstream/") ||
+		strings.Contains(lowerRaw, "download")
 }
 
 func (c *Connector) enrichRecordWithUnpaywall(ctx context.Context, cfg Config, rec *AcademicRecord) {
@@ -1065,7 +1388,8 @@ func (c *Connector) enrichRecordWithUnpaywall(ctx context.Context, cfg Config, r
 	if pdfURL == "" {
 		return
 	}
-	rec.PDFURL = pdfURL
+	rec.PDFURL = upgradeOfficialOAHostHTTPS(pdfURL)
+	rec.FullTextProvider = PlatformUnpaywall
 	rec.IsOpenAccess = true
 	rec.AccessStatus = AccessStatusOpenAccess
 	if rec.License == "" && license != "" {
@@ -1452,7 +1776,16 @@ func parseFeedTimestamp(values ...string) (time.Time, int) {
 }
 
 func (c *Connector) doGETWithRetryAfter(ctx context.Context, targetURL string) ([]byte, error) {
+	return c.doGETWithRetryAfterAndProvider(ctx, targetURL, "")
+}
+
+func (c *Connector) doGETWithRetryAfterAndProvider(ctx context.Context, targetURL, oaProvider string) ([]byte, error) {
 	publicURL := publicAcademicURL(targetURL)
+	if oaProvider != "" {
+		if err := validateAuthorizedOAFullTextURL(oaProvider, targetURL); err != nil {
+			return nil, err
+		}
+	}
 	if err := utils.ValidateURLForSSRF(targetURL); err != nil {
 		return nil, fmt.Errorf("SSRF validation failed for %s: %w", publicURL, err)
 	}
@@ -1460,11 +1793,11 @@ func (c *Connector) doGETWithRetryAfter(ctx context.Context, targetURL string) (
 	if client == nil {
 		client = datasource.NewConnectorHTTPClient(defaultHTTPTimeout)
 	}
-	// API provenance stays on the official origin even after redirects. PDF
-	// downloads may move between safe public origins; SSRF validation remains.
+	// API provenance stays on the official origin even after redirects. OA PDF
+	// downloads enforce per-hop HTTPS, grey-source, SSRF, and provider rules.
 	origin, _ := url.Parse(targetURL)
 	pinned := false
-	for _, platform := range []string{PlatformOpenAlex, PlatformCrossRef, PlatformSemanticScholar, PlatformEuropePMC, PlatformPubMed, PlatformArXiv, PlatformUnpaywall} {
+	for _, platform := range []string{PlatformOpenAlex, PlatformCrossRef, PlatformSemanticScholar, PlatformEuropePMC, PlatformPubMed, PlatformArXiv, PlatformUnpaywall, PlatformOpenAIRE} {
 		if origin != nil && strings.EqualFold(origin.Hostname(), academicEndpointHost(platform)) {
 			pinned = true
 		}
@@ -1475,7 +1808,11 @@ func (c *Connector) doGETWithRetryAfter(ctx context.Context, targetURL string) (
 		if len(via) >= 10 {
 			return fmt.Errorf("too many academic redirects")
 		}
-		if pinned && (req.URL.Scheme != "https" || !strings.EqualFold(req.URL.Host, origin.Host)) {
+		if oaProvider != "" {
+			if err := isAllowedOAPDFRedirectTarget(oaProvider, req.URL); err != nil {
+				return err
+			}
+		} else if pinned && (req.URL.Scheme != "https" || !strings.EqualFold(req.URL.Host, origin.Host)) {
 			return fmt.Errorf("academic metadata redirect changed origin")
 		}
 		if err := utils.ValidateURLForSSRF(req.URL.String()); err != nil {
@@ -1539,6 +1876,321 @@ func (c *Connector) doGETWithRetryAfter(ctx context.Context, targetURL string) (
 	return nil, lastErr
 }
 
+func upgradeOfficialOAHostHTTPS(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil {
+		return trimmed
+	}
+	if strings.EqualFold(u.Scheme, "http") {
+		if _, ok := officialOAFullTextHosts[strings.ToLower(u.Hostname())]; ok {
+			u.Scheme = "https"
+			return u.String()
+		}
+	}
+	return trimmed
+}
+
+func resolveAuthorizedOAFullTextProvider(rec *AcademicRecord, cfg Config) (string, bool) {
+	if rec == nil || !rec.IsOpenAccess || strings.TrimSpace(rec.PDFURL) == "" {
+		return "", false
+	}
+	if direct := directOAFullTextProviderForURL(rec.PDFURL); direct != "" {
+		// Preserve explicit OpenAIRE/Unpaywall provenance when present, otherwise bind to direct host provider.
+		p := strings.ToLower(strings.TrimSpace(rec.FullTextProvider))
+		if (p == PlatformUnpaywall && strings.TrimSpace(cfg.UnpaywallEmail) != "" && hasRecordPlatformProvenance(rec, PlatformUnpaywall)) ||
+			(p == PlatformOpenAIRE && hasRecordPlatformProvenance(rec, PlatformOpenAIRE)) {
+			return p, true
+		}
+		return direct, true
+	}
+	p := strings.ToLower(strings.TrimSpace(rec.FullTextProvider))
+	switch p {
+	case PlatformUnpaywall:
+		if strings.TrimSpace(cfg.UnpaywallEmail) != "" && hasRecordPlatformProvenance(rec, PlatformUnpaywall) {
+			return PlatformUnpaywall, true
+		}
+	case PlatformOpenAIRE:
+		if hasRecordPlatformProvenance(rec, PlatformOpenAIRE) {
+			return PlatformOpenAIRE, true
+		}
+	}
+	return "", false
+}
+
+func hasRecordPlatformProvenance(rec *AcademicRecord, platform string) bool {
+	if rec == nil {
+		return false
+	}
+	for _, sp := range rec.SourcePlatforms {
+		if strings.EqualFold(strings.TrimSpace(sp), platform) {
+			return true
+		}
+	}
+	if rec.FieldSources != nil {
+		for _, p := range rec.FieldSources["pdf_url"] {
+			if strings.EqualFold(strings.TrimSpace(p.Platform), platform) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func downgradeRecordToNeedsInstitution(rec *AcademicRecord, verifyStatus string, clearPDFProvenance bool) {
+	if rec == nil {
+		return
+	}
+	rec.AccessStatus = AccessStatusNeedsInstitution
+	rec.IsOpenAccess = false
+	rec.PDFURL = ""
+	rec.PDFBytes = nil
+	rec.PDFSHA256 = ""
+	rec.FullTextProvider = ""
+	rec.PDFVerificationStatus = verifyStatus
+	if clearPDFProvenance && rec.FieldSources != nil {
+		delete(rec.FieldSources, "pdf_url")
+	}
+}
+
+type canonicalKnownStrongIDs struct {
+	dois     map[string]map[string]struct{}
+	arxivIDs map[string]map[string]struct{}
+	pmids    map[string]map[string]struct{}
+}
+
+func buildCanonicalKnownStrongIDs(aliasIndex map[string]string) canonicalKnownStrongIDs {
+	known := canonicalKnownStrongIDs{
+		dois:     make(map[string]map[string]struct{}),
+		arxivIDs: make(map[string]map[string]struct{}),
+		pmids:    make(map[string]map[string]struct{}),
+	}
+	add := func(m map[string]map[string]struct{}, canonical, val string) {
+		if canonical == "" || val == "" {
+			return
+		}
+		set := m[canonical]
+		if set == nil {
+			set = make(map[string]struct{}, 1)
+			m[canonical] = set
+		}
+		set[val] = struct{}{}
+	}
+	for k, canonical := range aliasIndex {
+		switch {
+		case strings.HasPrefix(k, "doi:"):
+			add(known.dois, canonical, strings.TrimPrefix(k, "doi:"))
+		case strings.HasPrefix(k, "arxiv:"):
+			add(known.arxivIDs, canonical, strings.TrimPrefix(k, "arxiv:"))
+		case strings.HasPrefix(k, "pmid:"):
+			add(known.pmids, canonical, strings.TrimPrefix(k, "pmid:"))
+		}
+	}
+	return known
+}
+
+func hasCrossSyncIDConflict(rec AcademicRecord, canonical string, known canonicalKnownStrongIDs) bool {
+	if hasStrongIDConflict(rec, canonical) {
+		return true
+	}
+	if doi := NormalizeDOI(rec.DOI); doi != "" {
+		if set := known.dois[canonical]; len(set) > 0 {
+			if _, ok := set[doi]; !ok {
+				return true
+			}
+		}
+	}
+	if ax := NormalizeArXivID(rec.ArXivID); ax != "" {
+		if set := known.arxivIDs[canonical]; len(set) > 0 {
+			if _, ok := set[ax]; !ok {
+				return true
+			}
+		}
+	}
+	if pm := NormalizePMID(rec.PMID); pm != "" {
+		if set := known.pmids[canonical]; len(set) > 0 {
+			if _, ok := set[pm]; !ok {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func singleMapKey(m map[string]struct{}) string {
+	if len(m) != 1 {
+		return ""
+	}
+	for k := range m {
+		return k
+	}
+	return ""
+}
+
+func hasRecordStrongIDConflict(a, b AcademicRecord) bool {
+	if da, db := NormalizeDOI(a.DOI), NormalizeDOI(b.DOI); da != "" && db != "" && da != db {
+		return true
+	}
+	if xa, xb := NormalizeArXivID(a.ArXivID), NormalizeArXivID(b.ArXivID); xa != "" && xb != "" && xa != xb {
+		return true
+	}
+	if pa, pb := NormalizePMID(a.PMID), NormalizePMID(b.PMID); pa != "" && pb != "" && pa != pb {
+		return true
+	}
+	return false
+}
+
+func recordCanonicalStrongIDs(known *canonicalKnownStrongIDs, canonicalID string, rec AcademicRecord) {
+	if known == nil || canonicalID == "" {
+		return
+	}
+	add := func(m map[string]map[string]struct{}, val string) {
+		if val == "" {
+			return
+		}
+		set := m[canonicalID]
+		if set == nil {
+			set = make(map[string]struct{}, 1)
+			m[canonicalID] = set
+		}
+		set[val] = struct{}{}
+	}
+	add(known.dois, NormalizeDOI(rec.DOI))
+	add(known.arxivIDs, NormalizeArXivID(rec.ArXivID))
+	add(known.pmids, NormalizePMID(rec.PMID))
+}
+
+func deduplicateRecordsWithAliases(rawRecords []AcademicRecord, prevAliasIndex map[string]string) []AcademicRecord {
+	deduped := DeduplicateAndMergeRecords(rawRecords)
+	if len(deduped) == 0 || len(prevAliasIndex) == 0 {
+		return deduped
+	}
+	known := buildCanonicalKnownStrongIDs(prevAliasIndex)
+	merged := make([]AcademicRecord, 0, len(deduped))
+	posByCanonical := make(map[string]int, len(deduped))
+	for _, rec := range deduped {
+		canonicalID := resolveCrossSyncCanonicalIDWithKnown(rec, prevAliasIndex, known)
+		if canonicalID != "" && canonicalID != rec.ExternalID {
+			rec.ExternalID = canonicalID
+			if rec.DOI == "" {
+				rec.DOI = singleMapKey(known.dois[canonicalID])
+			}
+			if rec.ArXivID == "" {
+				rec.ArXivID = singleMapKey(known.arxivIDs[canonicalID])
+			}
+			if rec.PMID == "" {
+				rec.PMID = singleMapKey(known.pmids[canonicalID])
+			}
+		}
+		if idx, exists := posByCanonical[rec.ExternalID]; exists && !hasRecordStrongIDConflict(merged[idx], rec) {
+			mergeIntoRecord(&merged[idx], rec)
+			merged[idx].ExternalID = rec.ExternalID
+			recordCanonicalStrongIDs(&known, merged[idx].ExternalID, merged[idx])
+			continue
+		} else if exists {
+			// Guard against same-batch strong-ID collision on an earlier alias match.
+			rec.ExternalID = CanonicalExternalID(rec)
+		}
+		if idx, exists := posByCanonical[rec.ExternalID]; exists && !hasRecordStrongIDConflict(merged[idx], rec) {
+			mergeIntoRecord(&merged[idx], rec)
+			merged[idx].ExternalID = rec.ExternalID
+			recordCanonicalStrongIDs(&known, merged[idx].ExternalID, merged[idx])
+		} else {
+			posByCanonical[rec.ExternalID] = len(merged)
+			merged = append(merged, rec)
+			recordCanonicalStrongIDs(&known, rec.ExternalID, rec)
+		}
+	}
+	return merged
+}
+
+func resolveCrossSyncCanonicalID(rec AcademicRecord, aliasIndex map[string]string) string {
+	return resolveCrossSyncCanonicalIDWithKnown(rec, aliasIndex, buildCanonicalKnownStrongIDs(aliasIndex))
+}
+
+func resolveCrossSyncCanonicalIDWithKnown(rec AcademicRecord, aliasIndex map[string]string, known canonicalKnownStrongIDs) string {
+	if len(aliasIndex) == 0 {
+		return rec.ExternalID
+	}
+	if existing, ok := aliasIndex[rec.ExternalID]; ok && existing != "" {
+		return existing
+	}
+	if doi := NormalizeDOI(rec.DOI); doi != "" {
+		if existing, ok := aliasIndex["doi:"+doi]; ok && existing != "" {
+			return existing
+		}
+	}
+	if ax := NormalizeArXivID(rec.ArXivID); ax != "" {
+		if existing, ok := aliasIndex["arxiv:"+ax]; ok && existing != "" {
+			return existing
+		}
+	}
+	if pm := NormalizePMID(rec.PMID); pm != "" {
+		if existing, ok := aliasIndex["pmid:"+pm]; ok && existing != "" {
+			return existing
+		}
+	}
+	if normTitle := NormalizeAliasTitle(rec.Title); isSpecificAliasTitle(normTitle) {
+		key := "title:" + normTitle + "|" + strconv.Itoa(rec.Year)
+		if existing, ok := aliasIndex[key]; ok && existing != "" && !hasCrossSyncIDConflict(rec, existing, known) {
+			return existing
+		}
+	}
+	return rec.ExternalID
+}
+
+func registerRecordAliases(state *academicCursorState, rec AcademicRecord) {
+	if state == nil || rec.ExternalID == "" {
+		return
+	}
+	if state.AliasIndex == nil {
+		state.AliasIndex = make(map[string]string)
+	}
+	state.AliasIndex[rec.ExternalID] = rec.ExternalID
+	for _, key := range BuildRecordAliasKeys(rec) {
+		state.AliasIndex[key] = rec.ExternalID
+	}
+}
+
+func pruneAcademicCursorState(state *academicCursorState) {
+	if state == nil {
+		return
+	}
+	if len(state.SeenFingerprints) > maxCursorSeenFingerprints {
+		keys := make([]string, 0, len(state.SeenFingerprints))
+		for k := range state.SeenFingerprints {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		excess := len(keys) - maxCursorSeenFingerprints
+		for i := 0; i < excess; i++ {
+			delete(state.SeenFingerprints, keys[i])
+		}
+	}
+	if len(state.AliasIndex) > maxCursorAliasEntries {
+		// Sweep ALL dead aliases deterministically before sorted-key truncation.
+		for alias, target := range state.AliasIndex {
+			if _, live := state.SeenFingerprints[target]; !live {
+				delete(state.AliasIndex, alias)
+			}
+		}
+		if len(state.AliasIndex) > maxCursorAliasEntries {
+			keys := make([]string, 0, len(state.AliasIndex))
+			for k := range state.AliasIndex {
+				keys = append(keys, k)
+			}
+			sort.Strings(keys)
+			excess := len(keys) - maxCursorAliasEntries
+			for i := 0; i < excess; i++ {
+				delete(state.AliasIndex, keys[i])
+			}
+		}
+	}
+}
+
 func publicAcademicURL(raw string) string {
 	parsed, err := url.Parse(raw)
 	if err != nil {
@@ -1551,7 +2203,7 @@ func publicAcademicURL(raw string) string {
 
 func computeRecordMetaFingerprint(rec AcademicRecord, downloadOAPDF bool) string {
 	h := sha256.New()
-	_, _ = fmt.Fprintf(h, "%s|%s|%s|%s|%s|%s|%s|%d|%t|%s|%t",
+	_, _ = fmt.Fprintf(h, "%s|%s|%s|%s|%s|%s|%s|%d|%t|%s|%s|%t",
 		rec.ExternalID,
 		rec.Title,
 		rec.Abstract,
@@ -1562,6 +2214,7 @@ func computeRecordMetaFingerprint(rec AcademicRecord, downloadOAPDF bool) string
 		rec.Year,
 		rec.IsOpenAccess,
 		strings.TrimSpace(rec.PDFURL),
+		strings.TrimSpace(rec.FullTextProvider),
 		downloadOAPDF,
 	)
 	return hex.EncodeToString(h.Sum(nil))
@@ -1629,6 +2282,9 @@ func buildFetchedItem(rec AcademicRecord) types.FetchedItem {
 	}
 	if rec.PDFVerificationStatus != "" {
 		meta["pdf_verification_status"] = rec.PDFVerificationStatus
+	}
+	if rec.FullTextProvider != "" && len(rec.PDFBytes) > 0 && rec.PDFVerificationStatus == PDFVerifyStatusVerified {
+		meta["full_text_provider"] = rec.FullTextProvider
 	}
 
 	if len(rec.PDFBytes) > 0 && rec.PDFVerificationStatus == PDFVerifyStatusVerified {
@@ -1721,6 +2377,7 @@ func parseConfig(dsCfg *types.DataSourceConfig) (Config, error) {
 func decodeCursor(c *types.SyncCursor) academicCursorState {
 	state := academicCursorState{
 		SeenFingerprints: make(map[string]string),
+		AliasIndex:       make(map[string]string),
 	}
 	if c == nil || len(c.ConnectorCursor) == 0 {
 		return state
@@ -1732,6 +2389,9 @@ func decodeCursor(c *types.SyncCursor) academicCursorState {
 	_ = json.Unmarshal(raw, &state)
 	if state.SeenFingerprints == nil {
 		state.SeenFingerprints = make(map[string]string)
+	}
+	if state.AliasIndex == nil {
+		state.AliasIndex = make(map[string]string)
 	}
 	return state
 }

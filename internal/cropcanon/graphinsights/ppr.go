@@ -7,6 +7,8 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/Tencent/WeKnora/internal/cropcanon/taxonomy"
 )
@@ -116,6 +118,22 @@ func (idx *PassageGraphIndex) CommunityRecomputeCount() int {
 	return idx.communityRecomputes
 }
 
+// SeedGraphSnapshot registers validated ontology entities, taxonomy synonym
+// edges, and directed fact edges into the PPR graph without adding passage
+// nodes or recomputing Louvain communities. Multi-hop edges from the snapshot
+// therefore participate in PPR random walks without fabricating passage links.
+func (idx *PassageGraphIndex) SeedGraphSnapshot(snap GraphSnapshot) {
+	idx.mu.Lock()
+	defer idx.mu.Unlock()
+
+	for _, ent := range snap.Nodes {
+		idx.registerEntityLocked(ent, "")
+	}
+	for _, rel := range snap.Edges {
+		idx.addFactEdgeLocked(rel, "")
+	}
+}
+
 // AddDocumentIncremental incrementally inserts a single passage document, its
 // validated agronomic entities, directed fact edges, passage-containment edges,
 // and taxonomy-driven synonym edges into the PPR graph without recomputing
@@ -138,53 +156,17 @@ func (idx *PassageGraphIndex) AddDocumentIncremental(doc PassageDocument) error 
 	// Collect and validate entities from explicit list + automatic taxonomy scan on content.
 	docEntityKeys := make([]string, 0, len(doc.Entities)+4)
 	seenInDoc := make(map[string]struct{})
-
-	registerEntity := func(raw OntologyNode) (string, OntologyNode, bool) {
-		title := strings.TrimSpace(raw.Title)
-		if title == "" {
-			return "", OntologyNode{}, false
-		}
-		nt, ontoID, ok := InferNodeTypeFromText(title, string(raw.Type), raw.Description, idx.catalog)
-		if !ok {
-			return "", OntologyNode{}, false
-		}
-		raw.Title = title
-		raw.Type = nt
-		if raw.OntologyID == "" {
-			raw.OntologyID = ontoID
-		}
-		if raw.ID == "" {
-			raw.ID = title
-		}
-		eKey := normalizeEntityKey(title)
-		existing, exists := idx.entities[eKey]
-		if !exists {
-			idx.entities[eKey] = raw
-			existing = raw
-		} else if existing.OntologyID == "" && raw.OntologyID != "" {
-			existing.OntologyID = raw.OntologyID
-			idx.entities[eKey] = existing
-		}
-
-		eVertex := entityVertexKey(eKey)
-		idx.ensureVertexLocked(eVertex)
-
-		// Connect passage node <-> entity node (HippoRAG-2 passage containment edge).
-		idx.addUndirectedEdgeLocked(pVertex, eVertex, idx.passageEdgeWeight, "PASSAGE_CONTAINS")
-
-		// Wire taxonomy synonym edges across bilingual / scientific / abbreviation surface forms.
-		idx.wireSynonymEdgesForEntityLocked(eKey, existing)
-
+	recordDocEntity := func(eKey string) {
 		if _, seen := seenInDoc[eKey]; !seen {
 			seenInDoc[eKey] = struct{}{}
 			docEntityKeys = append(docEntityKeys, eKey)
 		}
-		return eKey, existing, true
 	}
 
 	validDocEntities := make([]OntologyNode, 0, len(doc.Entities))
 	for _, ent := range doc.Entities {
-		if _, validated, ok := registerEntity(ent); ok {
+		if eKey, validated, ok := idx.registerEntityLocked(ent, pVertex); ok {
+			recordDocEntity(eKey)
 			validDocEntities = append(validDocEntities, validated)
 		}
 	}
@@ -198,15 +180,39 @@ func (idx *PassageGraphIndex) AddDocumentIncremental(doc PassageDocument) error 
 			if nt == "" {
 				continue
 			}
-			_, validated, ok := registerEntity(OntologyNode{
+			eKey, validated, ok := idx.registerEntityLocked(OntologyNode{
 				ID:         surface,
 				Title:      surface,
 				Type:       nt,
 				Crop:       entry.Crop,
 				OntologyID: entry.OntologyID,
-			})
+			}, pVertex)
 			if ok {
+				recordDocEntity(eKey)
 				validDocEntities = append(validDocEntities, validated)
+			}
+		}
+	}
+
+	// Link content mentions of pre-registered snapshot entities when passage had no
+	// explicit entity mapping for them.
+	if strings.TrimSpace(doc.Content) != "" && len(idx.entities) > 0 {
+		lowerContent := strings.ToLower(doc.Content)
+		entityKeys := make([]string, 0, len(idx.entities))
+		for k := range idx.entities {
+			entityKeys = append(entityKeys, k)
+		}
+		sort.Strings(entityKeys)
+		for _, eKey := range entityKeys {
+			if _, seen := seenInDoc[eKey]; seen || utf8.RuneCountInString(eKey) < 2 {
+				continue
+			}
+			if strings.Contains(lowerContent, eKey) {
+				ent := idx.entities[eKey]
+				if _, validated, ok := idx.registerEntityLocked(ent, pVertex); ok {
+					recordDocEntity(eKey)
+					validDocEntities = append(validDocEntities, validated)
+				}
 			}
 		}
 	}
@@ -214,42 +220,11 @@ func (idx *PassageGraphIndex) AddDocumentIncremental(doc PassageDocument) error 
 	// Validate and insert directed fact edges.
 	validDocRelations := make([]OntologyEdge, 0, len(doc.Relations))
 	for _, rel := range doc.Relations {
-		srcTitle := strings.TrimSpace(rel.Source)
-		tgtTitle := strings.TrimSpace(rel.Target)
-		if srcTitle == "" || tgtTitle == "" || strings.EqualFold(srcTitle, tgtTitle) {
-			continue
+		if validated, ok := idx.addFactEdgeLocked(rel, pVertex); ok {
+			validDocRelations = append(validDocRelations, validated)
+			recordDocEntity(normalizeEntityKey(validated.Source))
+			recordDocEntity(normalizeEntityKey(validated.Target))
 		}
-		srcKey := normalizeEntityKey(srcTitle)
-		tgtKey := normalizeEntityKey(tgtTitle)
-		srcEnt, okSrc := idx.entities[srcKey]
-		tgtEnt, okTgt := idx.entities[tgtKey]
-		if !okSrc || !okTgt {
-			continue
-		}
-		et, ok := InferEdgeTypeFromText(string(rel.Type), rel.Description, srcEnt.Type, tgtEnt.Type)
-		if !ok {
-			continue
-		}
-		rel.Type = et
-		rel.Source = srcEnt.Title
-		rel.Target = tgtEnt.Title
-		weight := rel.Weight
-		if weight <= 0 {
-			if rel.Strength > 0 {
-				weight = DefaultFactEdgeBaseWeight * (1.0 + float64(rel.Strength)/10.0)
-			} else {
-				weight = DefaultFactEdgeBaseWeight
-			}
-		}
-		rel.Weight = weight
-		validDocRelations = append(validDocRelations, rel)
-
-		srcV := entityVertexKey(srcKey)
-		tgtV := entityVertexKey(tgtKey)
-		idx.addUndirectedEdgeLocked(srcV, tgtV, weight, string(et))
-		// Ensure both fact endpoints are linked to their supporting passage node.
-		idx.addUndirectedEdgeLocked(pVertex, srcV, idx.passageEdgeWeight, "PASSAGE_CONTAINS")
-		idx.addUndirectedEdgeLocked(pVertex, tgtV, idx.passageEdgeWeight, "PASSAGE_CONTAINS")
 	}
 
 	doc.Entities = validDocEntities
@@ -257,6 +232,82 @@ func (idx *PassageGraphIndex) AddDocumentIncremental(doc PassageDocument) error 
 	idx.passages[pid] = doc
 	idx.passageEntities[pid] = docEntityKeys
 	return nil
+}
+
+func (idx *PassageGraphIndex) registerEntityLocked(raw OntologyNode, pVertex string) (string, OntologyNode, bool) {
+	title := strings.TrimSpace(raw.Title)
+	if title == "" {
+		return "", OntologyNode{}, false
+	}
+	nt, ontoID, ok := InferNodeTypeFromText(title, string(raw.Type), raw.Description, idx.catalog)
+	if !ok {
+		return "", OntologyNode{}, false
+	}
+	raw.Title = title
+	raw.Type = nt
+	if raw.OntologyID == "" {
+		raw.OntologyID = ontoID
+	}
+	if raw.ID == "" {
+		raw.ID = title
+	}
+	eKey := normalizeEntityKey(title)
+	existing, exists := idx.entities[eKey]
+	if !exists {
+		idx.entities[eKey] = raw
+		existing = raw
+	} else if existing.OntologyID == "" && raw.OntologyID != "" {
+		existing.OntologyID = raw.OntologyID
+		idx.entities[eKey] = existing
+	}
+
+	eVertex := entityVertexKey(eKey)
+	idx.ensureVertexLocked(eVertex)
+	if pVertex != "" {
+		idx.addUndirectedEdgeLocked(pVertex, eVertex, idx.passageEdgeWeight, "PASSAGE_CONTAINS")
+	}
+	idx.wireSynonymEdgesForEntityLocked(eKey, existing)
+	return eKey, existing, true
+}
+
+func (idx *PassageGraphIndex) addFactEdgeLocked(rel OntologyEdge, pVertex string) (OntologyEdge, bool) {
+	srcTitle := strings.TrimSpace(rel.Source)
+	tgtTitle := strings.TrimSpace(rel.Target)
+	if srcTitle == "" || tgtTitle == "" || strings.EqualFold(srcTitle, tgtTitle) {
+		return OntologyEdge{}, false
+	}
+	srcKey := normalizeEntityKey(srcTitle)
+	tgtKey := normalizeEntityKey(tgtTitle)
+	srcEnt, okSrc := idx.entities[srcKey]
+	tgtEnt, okTgt := idx.entities[tgtKey]
+	if !okSrc || !okTgt {
+		return OntologyEdge{}, false
+	}
+	et, ok := InferEdgeTypeFromText(string(rel.Type), rel.Description, srcEnt.Type, tgtEnt.Type)
+	if !ok {
+		return OntologyEdge{}, false
+	}
+	rel.Type = et
+	rel.Source = srcEnt.Title
+	rel.Target = tgtEnt.Title
+	weight := rel.Weight
+	if weight <= 0 {
+		if rel.Strength > 0 {
+			weight = DefaultFactEdgeBaseWeight * (1.0 + float64(rel.Strength)/10.0)
+		} else {
+			weight = DefaultFactEdgeBaseWeight
+		}
+	}
+	rel.Weight = weight
+
+	srcV := entityVertexKey(srcKey)
+	tgtV := entityVertexKey(tgtKey)
+	idx.addUndirectedEdgeLocked(srcV, tgtV, weight, string(et))
+	if pVertex != "" {
+		idx.addUndirectedEdgeLocked(pVertex, srcV, idx.passageEdgeWeight, "PASSAGE_CONTAINS")
+		idx.addUndirectedEdgeLocked(pVertex, tgtV, idx.passageEdgeWeight, "PASSAGE_CONTAINS")
+	}
+	return rel, true
 }
 
 // QueryPPR executes Personalized PageRank over the heterogeneous entity +
@@ -288,15 +339,30 @@ func (idx *PassageGraphIndex) QueryPPR(query string, topK int) PPRQueryResult {
 	seenSeedEntity := make(map[string]struct{})
 
 	lowerQuery := strings.ToLower(strings.TrimSpace(query))
+	queryTokens := splitPPRQueryTokens(lowerQuery)
 
-	// 1a. Direct lexical match against indexed entity titles.
+	// 1a. Direct lexical match against indexed entity titles, plus partial token
+	// match (lower weight) when an entity name extends a query term.
 	for eKey, ent := range idx.entities {
-		if strings.Contains(lowerQuery, strings.ToLower(ent.Title)) {
+		lowerTitle := strings.ToLower(ent.Title)
+		if strings.Contains(lowerQuery, lowerTitle) {
 			v := entityVertexKey(eKey)
 			seedWeights[v] = math.Max(seedWeights[v], taxonomy.ExactQueryWeight)
 			if _, ok := seenSeedEntity[eKey]; !ok {
 				seenSeedEntity[eKey] = struct{}{}
 				seedEntityKeys = append(seedEntityKeys, eKey)
+			}
+			continue
+		}
+		for _, tok := range queryTokens {
+			if utf8.RuneCountInString(tok) >= 2 && strings.Contains(eKey, tok) {
+				v := entityVertexKey(eKey)
+				seedWeights[v] = math.Max(seedWeights[v], taxonomy.DefaultAliasWeight)
+				if _, ok := seenSeedEntity[eKey]; !ok {
+					seenSeedEntity[eKey] = struct{}{}
+					seedEntityKeys = append(seedEntityKeys, eKey)
+				}
+				break
 			}
 		}
 	}
@@ -345,7 +411,17 @@ func (idx *PassageGraphIndex) QueryPPR(query string, topK int) PPRQueryResult {
 	// 1c. Fallback token match if no entity matched directly.
 	if len(seedWeights) == 0 {
 		for pid, pdoc := range idx.passages {
-			if strings.Contains(strings.ToLower(pdoc.Content), lowerQuery) {
+			lowerContent := strings.ToLower(pdoc.Content)
+			matched := strings.Contains(lowerContent, lowerQuery)
+			if !matched {
+				for _, tok := range queryTokens {
+					if utf8.RuneCountInString(tok) >= 2 && strings.Contains(lowerContent, tok) {
+						matched = true
+						break
+					}
+				}
+			}
+			if matched {
 				seedWeights[passageVertexKey(pid)] = 0.25
 			}
 		}
@@ -686,4 +762,24 @@ func categoryToNodeType(cat taxonomy.Category) NodeType {
 	default:
 		return ""
 	}
+}
+
+func splitPPRQueryTokens(lowerQuery string) []string {
+	fields := strings.FieldsFunc(lowerQuery, func(r rune) bool {
+		return unicode.IsSpace(r) || unicode.IsPunct(r)
+	})
+	seen := make(map[string]struct{}, len(fields))
+	out := make([]string, 0, len(fields))
+	for _, f := range fields {
+		f = strings.TrimSpace(f)
+		if f == "" {
+			continue
+		}
+		if _, ok := seen[f]; ok {
+			continue
+		}
+		seen[f] = struct{}{}
+		out = append(out, f)
+	}
+	return out
 }

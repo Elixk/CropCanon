@@ -806,6 +806,7 @@ const ALLOWED_ACADEMIC_PLATFORM_IDS = new Set([
   'europe_pmc',
   'pubmed',
   'arxiv',
+  'openaire',
   'journal_rss',
 ])
 

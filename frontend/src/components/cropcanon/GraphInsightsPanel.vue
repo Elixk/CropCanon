@@ -292,7 +292,13 @@
 
         <div v-if="bridgeNodes.length" class="cc-bridge-strip">
           <span class="cc-bridge-strip__label">跨社区桥接实体：</span>
-          <span v-for="b in bridgeNodes" :key="b" class="cc-bridge-tag">{{ b }}</span>
+          <span
+            v-for="(b, idx) in bridgeNodes"
+            :key="typeof b === 'string' ? b : `${b.title}-${b.home_community_id ?? idx}`"
+            class="cc-bridge-tag"
+          >
+            {{ typeof b === 'string' ? b : b.title }}
+          </span>
         </div>
       </article>
     </div>

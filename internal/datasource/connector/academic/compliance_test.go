@@ -88,7 +88,6 @@ func TestAcademicConnector_OpenAlexCrossRefDedupFakePDFAndCursor(t *testing.T) {
 
 	mux := http.NewServeMux()
 
-	var srvURL string
 	mux.HandleFunc("/openalex", func(w http.ResponseWriter, r *http.Request) {
 		callNum := atomic.AddInt32(&openAlexCalls, 1)
 		if callNum == 1 {
@@ -108,10 +107,10 @@ func TestAcademicConnector_OpenAlexCrossRefDedupFakePDFAndCursor(t *testing.T) {
 				"open_access": map[string]interface{}{
 					"is_oa":     true,
 					"oa_status": "gold",
-					"oa_url":    srvURL + "/pdf/valid.pdf",
+					"oa_url":    "https://europepmc.org/pdf/valid.pdf",
 				},
 				"best_oa_location": map[string]interface{}{
-					"pdf_url": srvURL + "/pdf/valid.pdf",
+					"pdf_url": "https://europepmc.org/pdf/valid.pdf",
 					"license": "cc-by",
 				},
 				"authorships": []map[string]interface{}{
@@ -137,7 +136,7 @@ func TestAcademicConnector_OpenAlexCrossRefDedupFakePDFAndCursor(t *testing.T) {
 				"publication_year": 2024,
 				"open_access": map[string]interface{}{
 					"is_oa":  true,
-					"oa_url": srvURL + "/pdf/fake-html.pdf",
+					"oa_url": "https://europepmc.org/pdf/fake-html.pdf",
 				},
 			},
 		}
@@ -176,7 +175,7 @@ func TestAcademicConnector_OpenAlexCrossRefDedupFakePDFAndCursor(t *testing.T) {
 						},
 						"is_oa": true,
 						"link": []map[string]interface{}{
-							{"URL": srvURL + "/pdf/valid.pdf", "content-type": "application/pdf"},
+							{"URL": "https://europepmc.org/pdf/valid.pdf", "content-type": "application/pdf"},
 						},
 					},
 				},
@@ -201,7 +200,6 @@ func TestAcademicConnector_OpenAlexCrossRefDedupFakePDFAndCursor(t *testing.T) {
 
 	srv := httptest.NewServer(mux)
 	defer srv.Close()
-	srvURL = srv.URL
 
 	conn := NewConnector()
 	reg := datasource.NewConnectorRegistry()
@@ -506,7 +504,7 @@ func TestAcademicConnector_SemanticScholarEuropePMCArXivUnpaywallAndUTF16PDF(t *
 								{
 									"documentStyle":    "pdf",
 									"availabilityCode": "OA",
-									"url":              srvURL + "/pdf/utf16-title.pdf",
+									"url":              "https://europepmc.org/pdf/utf16-title.pdf",
 								},
 							},
 						},
@@ -531,7 +529,7 @@ func TestAcademicConnector_SemanticScholarEuropePMCArXivUnpaywallAndUTF16PDF(t *
     <summary>Atom XML entry from arXiv API describing 3D canopy phenotyping.</summary>
     <author><name>Ming Zhao</name></author>
     <link href="http://arxiv.org/abs/2408.05432v1" rel="alternate" type="text/html"/>
-    <link title="pdf" href="` + srvURL + `/pdf/arxiv-failed.pdf" rel="related" type="application/pdf"/>
+    <link title="pdf" href="https://arxiv.org/pdf/arxiv-failed.pdf" rel="related" type="application/pdf"/>
   </entry>
 </feed>`))
 	})
@@ -544,7 +542,7 @@ func TestAcademicConnector_SemanticScholarEuropePMCArXivUnpaywallAndUTF16PDF(t *
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"is_oa": true,
 			"best_oa_location": map[string]any{
-				"url_for_pdf": srvURL + "/pdf/unpaywall-gt42.pdf",
+				"url_for_pdf": "https://oa-repo.example.org/pdf/unpaywall-gt42.pdf",
 				"license":     "cc-by",
 			},
 		})
@@ -707,7 +705,17 @@ func TestAcademicConnector_SSRFValidationRejectsPrivateLoopbackAndMetadataTarget
 type fixtureRoundTripper func(*http.Request) (*http.Response, error)
 
 func (f fixtureRoundTripper) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func utilsResetSSRFWhitelistForAcademicTest() {
+	utils.ResetSSRFWhitelistForTest()
+}
+
 func routeAcademicFixture(t *testing.T, conn *Connector, cfg *types.DataSourceConfig, server *httptest.Server) {
+	t.Helper()
+	routeAcademicFixtureWithHosts(t, conn, cfg, server, "oa-repo.example.org")
+}
+
+func routeAcademicFixtureWithHosts(t *testing.T, conn *Connector, cfg *types.DataSourceConfig, server *httptest.Server, extraHosts ...string) {
 	t.Helper()
 	bases, ok := cfg.Settings["endpoint_base_url"].(map[string]string)
 	if !ok {
@@ -731,8 +739,16 @@ func routeAcademicFixture(t *testing.T, conn *Connector, cfg *types.DataSourceCo
 		hosts[host] = true
 		bases[platform] = u.String()
 	}
-	// The metadata transport is wholly local; avoid resolving official names
-	// through the host's DNS/proxy. This is test-scoped, restored before other
+	for host := range officialOAFullTextHosts {
+		hosts[host] = true
+	}
+	for _, extra := range extraHosts {
+		if trimmed := strings.ToLower(strings.TrimSpace(extra)); trimmed != "" {
+			hosts[trimmed] = true
+		}
+	}
+	// The metadata and OA fixture transport is wholly local; avoid resolving official
+	// names through the host's DNS/proxy. This is test-scoped, restored before other
 	// SSRF tests, and does not add any production exception.
 	oldWhitelist := os.Getenv("SSRF_WHITELIST")
 	whitelist := oldWhitelist

@@ -405,6 +405,18 @@ export interface PPRPassageRank {
   ppr_score: number
   matched_entities?: string[]
   hop_count?: number
+  multi_hop_path?: string[]
+}
+
+export interface LouvainBridgeNode {
+  title: string
+  type?: string
+  home_community_id?: number
+  connected_communities?: number[]
+  intra_degree?: number
+  cross_community_degree?: number
+  participation_coeff?: number
+  bridge_score?: number
 }
 
 export interface AgronomicGraphInsightsRequest {
@@ -415,6 +427,8 @@ export interface AgronomicGraphInsightsRequest {
   query?: string
   top_k?: number
   resolution?: number
+  include_communities?: boolean
+  skip_communities?: boolean
 }
 
 export interface AgronomicGraphInsightsData {
@@ -432,7 +446,7 @@ export interface AgronomicGraphInsightsData {
     total_edges: number
     modularity: number
     communities: LouvainCommunity[]
-    bridge_nodes?: string[]
+    bridge_nodes?: Array<LouvainBridgeNode | string>
     research_gaps: ResearchGap[]
   }
   ppr?: {
@@ -440,6 +454,7 @@ export interface AgronomicGraphInsightsData {
     seed_entities?: string[]
     iterations?: number
     converged?: boolean
+    community_recomputes?: number
     total_entity_nodes?: number
     total_passage_nodes?: number
     total_synonym_edges?: number
@@ -542,6 +557,7 @@ export const ACADEMIC_OPEN_PLATFORMS = [
   { id: 'europe_pmc', label: 'Europe PMC', descZh: '生命科学与农业开放全文' },
   { id: 'pubmed', label: 'PubMed', descZh: '生物与植保期刊摘要索引' },
   { id: 'arxiv', label: 'arXiv', descZh: '农业 AI 与定量生物学预印本' },
+  { id: 'openaire', label: 'OpenAIRE', descZh: '欧盟开放科研图谱与 OA 全文' },
   { id: 'journal_rss', label: 'Journal RSS', descZh: '合规期刊官方 RSS 订阅' },
 ] as const
 

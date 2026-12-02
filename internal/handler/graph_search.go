@@ -8,6 +8,10 @@ import (
 	"net/http"
 	"slices"
 	"strings"
+	"sync"
+	"sync/atomic"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/Tencent/WeKnora/internal/cropcanon/graphinsights"
 	"github.com/Tencent/WeKnora/internal/cropcanon/taxonomy"
@@ -22,10 +26,14 @@ import (
 
 // GraphSearchHandler exposes a read-only JSON view of one authorized KB graph.
 type GraphSearchHandler struct {
-	kbHandler    *KnowledgeBaseHandler
-	service      interfaces.GraphSearchService
-	graphRepo    interfaces.GraphSearchRepository
-	evidenceRepo interfaces.GraphSearchEvidenceRepository
+	kbHandler           *KnowledgeBaseHandler
+	service             interfaces.GraphSearchService
+	graphRepo           interfaces.GraphSearchRepository
+	evidenceRepo        interfaces.GraphSearchEvidenceRepository
+	louvainOnce         sync.Once
+	louvainCache        *graphinsights.LouvainCache
+	louvainComputeCount atomic.Int64
+	analyzeLouvain      func(graphinsights.GraphSnapshot, float64) graphinsights.LouvainInsightsReport
 }
 
 // NewGraphSearchHandler reuses the standard KB access resolver.
@@ -60,6 +68,63 @@ func (h *GraphSearchHandler) WithGraphRepository(repo interfaces.GraphSearchRepo
 func (h *GraphSearchHandler) WithEvidenceRepository(repo interfaces.GraphSearchEvidenceRepository) *GraphSearchHandler {
 	h.evidenceRepo = repo
 	return h
+}
+
+// WithLouvainAnalyzer overrides the Louvain community analyzer callback (defaulting
+// to graphinsights.AnalyzeLouvainInsights). Intended for tests observing compute counts.
+func (h *GraphSearchHandler) WithLouvainAnalyzer(
+	fn func(graphinsights.GraphSnapshot, float64) graphinsights.LouvainInsightsReport,
+) *GraphSearchHandler {
+	h.analyzeLouvain = fn
+	return h
+}
+
+// WithLouvainCacheCapacity configures a custom bounded Louvain cache capacity.
+func (h *GraphSearchHandler) WithLouvainCacheCapacity(capacity int) *GraphSearchHandler {
+	h.louvainOnce.Do(func() {
+		h.louvainCache = graphinsights.NewLouvainCache(capacity)
+	})
+	return h
+}
+
+// LouvainComputeCount returns how many times Louvain community analysis ran on
+// cache misses (skipping incremental PPR requests and cache hits).
+func (h *GraphSearchHandler) LouvainComputeCount() int64 {
+	return h.louvainComputeCount.Load()
+}
+
+// LouvainCacheHits returns how many Louvain requests were served from cache.
+func (h *GraphSearchHandler) LouvainCacheHits() int64 {
+	return h.getLouvainCache().HitCount()
+}
+
+func (h *GraphSearchHandler) getLouvainCache() *graphinsights.LouvainCache {
+	h.louvainOnce.Do(func() {
+		if h.louvainCache == nil {
+			h.louvainCache = graphinsights.NewLouvainCache(graphinsights.DefaultLouvainCacheCapacity)
+		}
+	})
+	return h.louvainCache
+}
+
+func (h *GraphSearchHandler) getOrComputeLouvain(
+	kbID string,
+	snap graphinsights.GraphSnapshot,
+	resolution float64,
+) (graphinsights.LouvainInsightsReport, bool) {
+	fn := h.analyzeLouvain
+	if fn == nil {
+		fn = graphinsights.AnalyzeLouvainInsights
+	}
+	return h.getLouvainCache().GetOrComputeWith(
+		kbID,
+		snap,
+		resolution,
+		func(s graphinsights.GraphSnapshot, res float64) graphinsights.LouvainInsightsReport {
+			h.louvainComputeCount.Add(1)
+			return fn(s, res)
+		},
+	)
 }
 
 // Search godoc
@@ -117,14 +182,36 @@ func (h *GraphSearchHandler) Search(c *gin.Context) {
 // AgronomicGraphInsightsRequest is the payload for read-only agronomic ontology
 // Louvain research-gap insights and HippoRAG-2 passage-node PPR evaluation.
 type AgronomicGraphInsightsRequest struct {
-	KnowledgeBaseID string                          `json:"knowledge_base_id,omitempty"`
-	Nodes           []graphinsights.OntologyNode    `json:"nodes"`
-	Edges           []graphinsights.OntologyEdge    `json:"edges"`
-	Passages        []graphinsights.PassageDocument `json:"passages,omitempty"`
-	Query           string                          `json:"query,omitempty"`
-	TopK            int                             `json:"top_k,omitempty"`
-	Resolution      float64                         `json:"resolution,omitempty"`
+	KnowledgeBaseID    string                          `json:"knowledge_base_id,omitempty"`
+	Nodes              []graphinsights.OntologyNode    `json:"nodes"`
+	Edges              []graphinsights.OntologyEdge    `json:"edges"`
+	Passages           []graphinsights.PassageDocument `json:"passages,omitempty"`
+	Query              string                          `json:"query,omitempty"`
+	TopK               int                             `json:"top_k,omitempty"`
+	Resolution         float64                         `json:"resolution,omitempty"`
+	IncludeCommunities *bool                           `json:"include_communities,omitempty"`
+	SkipCommunities    bool                            `json:"skip_communities,omitempty"`
 }
+
+func (r AgronomicGraphInsightsRequest) shouldComputeCommunities() (bool, error) {
+	if r.SkipCommunities && r.IncludeCommunities != nil && *r.IncludeCommunities {
+		return false, fmt.Errorf("skip_communities and include_communities cannot both be true")
+	}
+	if r.SkipCommunities {
+		return false, nil
+	}
+	if r.IncludeCommunities != nil {
+		return *r.IncludeCommunities, nil
+	}
+	return true, nil
+}
+
+const (
+	maxGraphInsightsNodes      = 512
+	maxGraphInsightsTotalNodes = 2048
+	maxGraphInsightsTotalEdges = 4096
+	maxGraphInsightsPassages   = 512
+)
 
 func (r AgronomicGraphInsightsRequest) validateBudget() error {
 	// Body bytes alone do not bound community/PPR work: many tiny entities
@@ -137,7 +224,7 @@ func (r AgronomicGraphInsightsRequest) validateBudget() error {
 			return fmt.Errorf("passage content exceeds 32 KiB")
 		}
 	}
-	if len(r.Nodes) > 512 || nodes > 2048 || edges > 4096 || len(r.Passages) > 512 || len(r.Query) > 2048 || r.TopK < 0 || r.TopK > 100 {
+	if len(r.Nodes) > maxGraphInsightsNodes || nodes > maxGraphInsightsTotalNodes || edges > maxGraphInsightsTotalEdges || len(r.Passages) > maxGraphInsightsPassages || len(r.Query) > 2048 || r.TopK < 0 || r.TopK > 100 {
 		return fmt.Errorf("graph insights exceeds structural/query budget")
 	}
 	return nil
@@ -181,6 +268,11 @@ func (h *GraphSearchHandler) AnalyzeAgronomicInsights(c *gin.Context) {
 		}
 	}
 	if err := req.validateBudget(); err != nil {
+		_ = c.Error(apperrors.NewBadRequestError(err.Error()))
+		return
+	}
+	includeCommunities, err := req.shouldComputeCommunities()
+	if err != nil {
 		_ = c.Error(apperrors.NewBadRequestError(err.Error()))
 		return
 	}
@@ -238,7 +330,7 @@ func (h *GraphSearchHandler) AnalyzeAgronomicInsights(c *gin.Context) {
 		return
 	}
 	snap := graphinsights.BuildValidatedSnapshot(req.Nodes, req.Edges)
-	louvain := graphinsights.AnalyzeLouvainInsights(snap, req.Resolution)
+	louvain := h.runLouvainInsights(includeCommunities, kbID, snap, req.Resolution)
 
 	resp := AgronomicGraphInsightsResponse{
 		KnowledgeBaseID:   kbID,
@@ -248,26 +340,56 @@ func (h *GraphSearchHandler) AnalyzeAgronomicInsights(c *gin.Context) {
 		Louvain:           louvain,
 	}
 
-	if len(req.Passages) > 0 || req.Query != "" {
-		idx := graphinsights.NewPassageGraphIndex(taxonomy.DefaultCatalog())
-		for _, pdoc := range req.Passages {
-			if err := c.Request.Context().Err(); err != nil {
+	if len(req.Passages) > 0 || strings.TrimSpace(req.Query) != "" {
+		pprRes, err := runIncrementalPPR(c.Request.Context(), snap, req.Passages, req.Query, req.TopK)
+		if err != nil {
+			if c.Request.Context().Err() != nil {
 				return
 			}
-			if err := idx.AddDocumentIncremental(pdoc); err != nil {
-				_ = c.Error(apperrors.NewBadRequestError("Invalid passage in graph insights request"))
-				return
-			}
+			_ = c.Error(apperrors.NewBadRequestError("Invalid passage in graph insights request"))
+			return
 		}
-		topK := req.TopK
-		if topK <= 0 {
-			topK = 5
-		}
-		pprRes := idx.QueryPPR(req.Query, topK)
-		resp.PPR = &pprRes
+		resp.PPR = pprRes
 	}
 
 	c.JSON(http.StatusOK, gin.H{"success": true, "data": resp})
+}
+
+func (h *GraphSearchHandler) runLouvainInsights(
+	includeCommunities bool,
+	kbID string,
+	snap graphinsights.GraphSnapshot,
+	resolution float64,
+) graphinsights.LouvainInsightsReport {
+	if !includeCommunities {
+		return graphinsights.EmptyLouvainReport()
+	}
+	report, _ := h.getOrComputeLouvain(kbID, snap, resolution)
+	return report
+}
+
+func runIncrementalPPR(
+	ctx context.Context,
+	snap graphinsights.GraphSnapshot,
+	passages []graphinsights.PassageDocument,
+	query string,
+	topK int,
+) (*graphinsights.PPRQueryResult, error) {
+	idx := graphinsights.NewPassageGraphIndex(taxonomy.DefaultCatalog())
+	idx.SeedGraphSnapshot(snap)
+	for _, pdoc := range passages {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if err := idx.AddDocumentIncremental(pdoc); err != nil {
+			return nil, err
+		}
+	}
+	if topK <= 0 {
+		topK = 5
+	}
+	pprRes := idx.QueryPPR(query, topK)
+	return &pprRes, nil
 }
 
 func (h *GraphSearchHandler) populateRequestFromKBGraph(
@@ -289,17 +411,20 @@ func (h *GraphSearchHandler) populateRequestFromKBGraph(
 	}
 
 	cat := taxonomy.DefaultCatalog()
+	existingPassageEntities, existingPassageRelations := countPassageGraphBudget(req.Passages)
+	nodeBudget := maxGraphInsightsNodes
+	if rem := maxGraphInsightsTotalNodes - existingPassageEntities; rem < nodeBudget {
+		nodeBudget = max(0, rem)
+	}
+	edgeBudget := max(0, maxGraphInsightsTotalEdges-existingPassageRelations)
+
 	if h.graphRepo != nil {
 		if h.evidenceRepo == nil {
 			return nil, apperrors.NewServiceUnavailableError("Graph source validation is not configured")
 		}
-		candidates, err := h.graphRepo.SearchGraph(ctx, types.NameSpace{KnowledgeBase: kb.ID}, strings.TrimSpace(req.Query))
+		candidates, err := searchGraphCandidatesForInsights(ctx, h.graphRepo, kb.ID, req.Query, cat)
 		if err != nil {
-			logger.ErrorWithFields(ctx, err, nil)
-			return nil, apperrors.NewServiceUnavailableError("Knowledge graph query is temporarily unavailable")
-		}
-		if candidates == nil || candidates.Graph == nil {
-			return nil, apperrors.NewServiceUnavailableError("Knowledge graph backend is not configured")
+			return nil, err
 		}
 		for _, r := range candidates.TruncationReasons {
 			mark(r)
@@ -379,6 +504,10 @@ func (h *GraphSearchHandler) populateRequestFromKBGraph(
 				if !allLive {
 					continue
 				}
+				if len(liveNodes) >= nodeBudget {
+					mark("max_nodes")
+					break
+				}
 				liveNodes = append(liveNodes, n)
 				if n.ID != "" {
 					liveNodeIDs[n.ID] = true
@@ -404,6 +533,10 @@ func (h *GraphSearchHandler) populateRequestFromKBGraph(
 				srcOK := (r.SourceID != "" && liveNodeIDs[r.SourceID]) || (strings.TrimSpace(r.Node1) != "" && liveNodeNames[strings.TrimSpace(r.Node1)])
 				tgtOK := (r.TargetID != "" && liveNodeIDs[r.TargetID]) || (strings.TrimSpace(r.Node2) != "" && liveNodeNames[strings.TrimSpace(r.Node2)])
 				if srcOK && tgtOK {
+					if len(liveRels) >= edgeBudget {
+						mark("candidate_relations")
+						break
+					}
 					liveRels = append(liveRels, r)
 				}
 			}
@@ -417,7 +550,15 @@ func (h *GraphSearchHandler) populateRequestFromKBGraph(
 		req.Nodes = nodes
 		req.Edges = edges
 		if len(req.Passages) == 0 && len(verifiedChunks) > 0 {
-			req.Passages = buildPassagesFromSourceChunks(verifiedChunks, nodes, edges)
+			req.Passages = buildPassagesFromSourceChunksBounded(
+				verifiedChunks,
+				nodes,
+				edges,
+				maxGraphInsightsPassages,
+				maxGraphInsightsTotalNodes-len(nodes),
+				maxGraphInsightsTotalEdges-len(edges),
+				mark,
+			)
 		}
 		return reasons, nil
 	}
@@ -434,8 +575,12 @@ func (h *GraphSearchHandler) populateRequestFromKBGraph(
 			mark("graph_search_truncated")
 		}
 		idToTitle := make(map[string]string, len(res.Entities))
-		nodes := make([]graphinsights.OntologyNode, 0, len(res.Entities))
+		nodes := make([]graphinsights.OntologyNode, 0, min(len(res.Entities), nodeBudget))
 		for _, ent := range res.Entities {
+			if len(nodes) >= nodeBudget {
+				mark("max_nodes")
+				break
+			}
 			nt, desc := extractNodeTypeAndDescription(ent.Name, ent.Attributes, cat)
 			idToTitle[ent.ID] = ent.Name
 			nodes = append(nodes, graphinsights.OntologyNode{
@@ -446,8 +591,12 @@ func (h *GraphSearchHandler) populateRequestFromKBGraph(
 				ChunkIDs:    ent.SourceChunkIDs,
 			})
 		}
-		edges := make([]graphinsights.OntologyEdge, 0, len(res.Relationships))
+		edges := make([]graphinsights.OntologyEdge, 0, min(len(res.Relationships), edgeBudget))
 		for _, rel := range res.Relationships {
+			if len(edges) >= edgeBudget {
+				mark("candidate_relations")
+				break
+			}
 			src := idToTitle[rel.SourceID]
 			if src == "" {
 				src = rel.SourceID
@@ -468,7 +617,15 @@ func (h *GraphSearchHandler) populateRequestFromKBGraph(
 		req.Nodes = nodes
 		req.Edges = edges
 		if len(req.Passages) == 0 && len(res.SourceChunks) > 0 {
-			req.Passages = buildPassagesFromSourceChunks(res.SourceChunks, nodes, edges)
+			req.Passages = buildPassagesFromSourceChunksBounded(
+				res.SourceChunks,
+				nodes,
+				edges,
+				maxGraphInsightsPassages,
+				maxGraphInsightsTotalNodes-len(nodes),
+				maxGraphInsightsTotalEdges-len(edges),
+				mark,
+			)
 		}
 		return reasons, nil
 	}
@@ -576,13 +733,47 @@ func extractNodeTypeAndDescription(
 	return graphinsights.NodeType(explicitType), desc
 }
 
+func countPassageGraphBudget(passages []graphinsights.PassageDocument) (entities int, relations int) {
+	for _, p := range passages {
+		entities += len(p.Entities)
+		relations += len(p.Relations)
+	}
+	return entities, relations
+}
+
 func buildPassagesFromSourceChunks(
 	chunks []types.GraphSearchSourceChunk,
 	nodes []graphinsights.OntologyNode,
 	edges []graphinsights.OntologyEdge,
 ) []graphinsights.PassageDocument {
-	if len(chunks) == 0 {
+	return buildPassagesFromSourceChunksBounded(
+		chunks,
+		nodes,
+		edges,
+		maxGraphInsightsPassages,
+		max(0, maxGraphInsightsTotalNodes-len(nodes)),
+		max(0, maxGraphInsightsTotalEdges-len(edges)),
+		nil,
+	)
+}
+
+func buildPassagesFromSourceChunksBounded(
+	chunks []types.GraphSearchSourceChunk,
+	nodes []graphinsights.OntologyNode,
+	edges []graphinsights.OntologyEdge,
+	maxPassages int,
+	maxEntities int,
+	maxRelations int,
+	mark func(string),
+) []graphinsights.PassageDocument {
+	if len(chunks) == 0 || maxPassages <= 0 {
 		return nil
+	}
+	if maxEntities < 0 {
+		maxEntities = 0
+	}
+	if maxRelations < 0 {
+		maxRelations = 0
 	}
 	nodesByChunk := make(map[string][]graphinsights.OntologyNode)
 	for _, n := range nodes {
@@ -590,9 +781,25 @@ func buildPassagesFromSourceChunks(
 			nodesByChunk[cid] = append(nodesByChunk[cid], n)
 		}
 	}
-	out := make([]graphinsights.PassageDocument, 0, len(chunks))
+	remEntities := maxEntities
+	remRelations := maxRelations
+	out := make([]graphinsights.PassageDocument, 0, min(len(chunks), maxPassages))
 	for _, ch := range chunks {
+		if len(out) >= maxPassages {
+			if mark != nil {
+				mark("max_source_chunks")
+			}
+			break
+		}
 		ents := nodesByChunk[ch.ID]
+		if len(ents) > remEntities {
+			ents = ents[:remEntities]
+			if mark != nil {
+				mark("max_nodes")
+			}
+		}
+		remEntities -= len(ents)
+
 		entSet := make(map[string]struct{}, len(ents))
 		for _, e := range ents {
 			entSet[e.Title] = struct{}{}
@@ -602,9 +809,16 @@ func buildPassagesFromSourceChunks(
 			_, okS := entSet[edge.Source]
 			_, okT := entSet[edge.Target]
 			if okS && okT {
+				if len(rels) >= remRelations {
+					if mark != nil {
+						mark("candidate_relations")
+					}
+					break
+				}
 				rels = append(rels, edge)
 			}
 		}
+		remRelations -= len(rels)
 		out = append(out, graphinsights.PassageDocument{
 			PassageID:  ch.ID,
 			DocumentID: ch.KnowledgeID,
@@ -614,4 +828,211 @@ func buildPassagesFromSourceChunks(
 		})
 	}
 	return out
+}
+
+const maxGraphInsightsFallbackTerms = 5
+
+func searchGraphCandidatesForInsights(
+	ctx context.Context,
+	repo interfaces.GraphSearchRepository,
+	kbID string,
+	rawQuery string,
+	cat *taxonomy.Catalog,
+) (*types.GraphSearchCandidates, error) {
+	ns := types.NameSpace{KnowledgeBase: kbID}
+	trimmed := strings.TrimSpace(rawQuery)
+	primary, err := repo.SearchGraph(ctx, ns, trimmed)
+	if err != nil {
+		logger.ErrorWithFields(ctx, err, nil)
+		return nil, apperrors.NewServiceUnavailableError("Knowledge graph query is temporarily unavailable")
+	}
+	if primary == nil || primary.Graph == nil {
+		return nil, apperrors.NewServiceUnavailableError("Knowledge graph backend is not configured")
+	}
+	if trimmed == "" || (len(primary.Graph.Node) > 0 && !hasMultipleQueryTokens(trimmed)) {
+		if len(primary.Graph.Node) <= maxGraphInsightsNodes && len(primary.Graph.Relation) <= maxGraphInsightsTotalEdges {
+			return primary, nil
+		}
+		return cloneGraphSearchCandidates(primary), nil
+	}
+
+	extraTerms := extractGraphCandidateQueryTerms(trimmed, cat, maxGraphInsightsFallbackTerms)
+	if len(extraTerms) == 0 {
+		if len(primary.Graph.Node) <= maxGraphInsightsNodes && len(primary.Graph.Relation) <= maxGraphInsightsTotalEdges {
+			return primary, nil
+		}
+		return cloneGraphSearchCandidates(primary), nil
+	}
+	merged := cloneGraphSearchCandidates(primary)
+	for _, term := range extraTerms {
+		next, err := repo.SearchGraph(ctx, ns, term)
+		if err != nil {
+			logger.ErrorWithFields(ctx, err, nil)
+			return nil, apperrors.NewServiceUnavailableError("Knowledge graph query is temporarily unavailable")
+		}
+		if next == nil || next.Graph == nil {
+			return nil, apperrors.NewServiceUnavailableError("Knowledge graph backend is not configured")
+		}
+		mergeGraphSearchCandidates(merged, next)
+	}
+	return merged, nil
+}
+
+func hasMultipleQueryTokens(query string) bool {
+	return len(splitGraphInsightQueryTokens(query)) > 1
+}
+
+func splitGraphInsightQueryTokens(query string) []string {
+	parts := strings.FieldsFunc(query, func(r rune) bool {
+		return unicode.IsSpace(r) || unicode.IsPunct(r) || unicode.IsSymbol(r)
+	})
+	out := make([]string, 0, len(parts))
+	for _, p := range parts {
+		p = strings.TrimSpace(p)
+		if p != "" {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
+func extractGraphCandidateQueryTerms(query string, cat *taxonomy.Catalog, limit int) []string {
+	if limit <= 0 {
+		return nil
+	}
+	stopwords := map[string]struct{}{
+		"and": {}, "the": {}, "for": {}, "with": {}, "from": {}, "into": {},
+		"的": {}, "与": {}, "及": {}, "和": {}, "在": {}, "中": {}, "对": {},
+	}
+	seen := map[string]struct{}{
+		strings.ToLower(strings.TrimSpace(query)): {},
+	}
+	var out []string
+	add := func(term string) {
+		if len(out) >= limit {
+			return
+		}
+		t := strings.TrimSpace(term)
+		if t == "" || utf8.RuneCountInString(t) < 2 {
+			return
+		}
+		key := strings.ToLower(t)
+		if _, stop := stopwords[key]; stop {
+			return
+		}
+		if _, dup := seen[key]; dup {
+			return
+		}
+		seen[key] = struct{}{}
+		out = append(out, t)
+	}
+
+	for _, tok := range splitGraphInsightQueryTokens(query) {
+		if len(out) >= limit {
+			break
+		}
+		add(tok)
+	}
+	if cat != nil && len(out) < limit {
+		entries, hitForms := cat.MatchText(query)
+		for i, entry := range entries {
+			if len(out) >= limit {
+				break
+			}
+			add(hitForms[i])
+			add(entry.Canonical)
+			if len(entry.ChineseTerms) > 0 {
+				add(entry.ChineseTerms[0])
+			}
+			if len(entry.EnglishTerms) > 0 {
+				add(entry.EnglishTerms[0])
+			}
+			if len(entry.Abbreviations) > 0 {
+				add(entry.Abbreviations[0])
+			}
+		}
+	}
+	return out
+}
+
+func cloneGraphSearchCandidates(src *types.GraphSearchCandidates) *types.GraphSearchCandidates {
+	out := &types.GraphSearchCandidates{
+		Graph:             &types.GraphData{},
+		TruncationReasons: append([]string{}, src.TruncationReasons...),
+	}
+	mergeGraphSearchCandidates(out, src)
+	return out
+}
+
+func mergeGraphSearchCandidates(dst, src *types.GraphSearchCandidates) {
+	if dst == nil || src == nil || src.Graph == nil {
+		return
+	}
+	if dst.Graph == nil {
+		dst.Graph = &types.GraphData{}
+	}
+	markReason := func(reason string) {
+		if reason != "" && !slices.Contains(dst.TruncationReasons, reason) {
+			dst.TruncationReasons = append(dst.TruncationReasons, reason)
+		}
+	}
+	for _, r := range src.TruncationReasons {
+		markReason(r)
+	}
+	seenNodes := make(map[string]struct{}, len(dst.Graph.Node))
+	for _, n := range dst.Graph.Node {
+		if n != nil {
+			seenNodes[graphCandidateNodeKey(n)] = struct{}{}
+		}
+	}
+	for _, n := range src.Graph.Node {
+		if n == nil {
+			continue
+		}
+		key := graphCandidateNodeKey(n)
+		if _, ok := seenNodes[key]; ok {
+			continue
+		}
+		if len(dst.Graph.Node) >= maxGraphInsightsNodes {
+			markReason("max_nodes")
+			break
+		}
+		seenNodes[key] = struct{}{}
+		dst.Graph.Node = append(dst.Graph.Node, n)
+	}
+	seenRels := make(map[string]struct{}, len(dst.Graph.Relation))
+	for _, r := range dst.Graph.Relation {
+		if r != nil {
+			seenRels[graphCandidateRelKey(r)] = struct{}{}
+		}
+	}
+	for _, r := range src.Graph.Relation {
+		if r == nil {
+			continue
+		}
+		key := graphCandidateRelKey(r)
+		if _, ok := seenRels[key]; ok {
+			continue
+		}
+		if len(dst.Graph.Relation) >= maxGraphInsightsTotalEdges {
+			markReason("candidate_relations")
+			break
+		}
+		seenRels[key] = struct{}{}
+		dst.Graph.Relation = append(dst.Graph.Relation, r)
+	}
+}
+
+func graphCandidateNodeKey(n *types.GraphNode) string {
+	if n.ID != "" {
+		return "id:" + n.ID
+	}
+	return "nk:" + n.KnowledgeID + "\x00" + strings.TrimSpace(n.Name)
+}
+
+func graphCandidateRelKey(r *types.GraphRelation) string {
+	if r.ID != "" {
+		return "id:" + r.ID
+	}
+	return "rel:" + r.SourceID + "\x00" + r.TargetID + "\x00" + r.Type
 }
