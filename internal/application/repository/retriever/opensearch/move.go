@@ -26,7 +26,7 @@ func (r *Repository) MoveKnowledgeIndices(
 		}}},
 		"script": map[string]any{
 			"lang":   "painless",
-			"source": "ctx._source.knowledge_base_id = params.target; ctx._source.tag_id = '';",
+			"source": "ctx._source.knowledge_base_id = params.target; if (ctx._source.tag_id != 'parse_risk') { ctx._source.tag_id = ''; };",
 			"params": map[string]any{"target": targetKB},
 		},
 	})

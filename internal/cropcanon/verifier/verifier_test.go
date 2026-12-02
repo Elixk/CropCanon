@@ -13,6 +13,37 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestNumericClaimsKeepYearMetricAndSignTogether(t *testing.T) {
+	entries := []*EvidenceEntry{{CitationID: "S1", Content: "2020 年甘蔗产量为 80 t/ha。\n2021 年甘蔗产量为 90 t/ha。\n2021 年甘蔗糖分变化为 -5%。"}}
+	for _, claim := range []string{
+		"2020 年甘蔗产量为 90 t/ha [S1]。",
+		"2021 年甘蔗糖分变化为 5% [S1]。",
+	} {
+		res := VerifyAnswer(context.Background(), "甘蔗试验结果", claim, entries, VerifyOptions{})
+		require.Equal(t, StatusUnsupported, res.Status, claim)
+	}
+	res := VerifyAnswer(context.Background(), "甘蔗试验结果", "2021 年甘蔗产量为 90 t/ha [S1]。", entries, VerifyOptions{})
+	require.Equal(t, StatusSupported, res.Status)
+}
+
+func TestSameUnitNumericClaimsBindToTheirOwnLocalLabels(t *testing.T) {
+	entries := []*EvidenceEntry{{CitationID: "S1", Content: "甘蔗茎糖分为 14%，叶糖分为 8%。"}}
+	for _, tc := range []struct {
+		name, claim string
+		want        VerificationStatus
+	}{
+		{"same order", "甘蔗茎糖分为 14%，叶糖分为 8% [S1]。", StatusSupported},
+		{"swapped values", "甘蔗茎糖分为 8%，叶糖分为 14% [S1]。", StatusUnsupported},
+		{"single wrong value", "甘蔗茎糖分为 8% [S1]。", StatusUnsupported},
+		{"single correct value with explicit conversion", "甘蔗茎糖分为 140‰ [S1]。", StatusSupported},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			result := VerifyAnswer(t.Context(), "甘蔗茎和叶的糖分", tc.claim, entries, VerifyOptions{})
+			require.Equal(t, tc.want, result.Status, "%+v", result.Conflicts)
+		})
+	}
+}
+
 func TestFourHallucinationStubsAndSupportedClaims(t *testing.T) {
 	ctx := context.Background()
 
@@ -173,6 +204,24 @@ func TestEvidenceRegistryStableMultiTurnNumbering(t *testing.T) {
 	require.Equal(t, []float64{0.1, 0.2, 0.8, 0.4}, entries[1].BBox)
 }
 
+func TestEvidenceRegistryKeepsPersistedGapsWithoutHistoricalEvidence(t *testing.T) {
+	reg := NewEvidenceRegistry()
+	reg.SeedFromHistory([]*types.History{{KnowledgeReferences: types.References{
+		{ID: "old", Content: "stale value", Metadata: map[string]string{"citation_id": "S7"}},
+	}}})
+	require.Empty(t, reg.CurrentTurnEntries())
+	old, ok := reg.GetByCitationID("S7")
+	require.True(t, ok)
+	require.Empty(t, old.Content)
+	got := reg.RegisterSearchResults([]*types.SearchResult{{ID: "old", Content: "fresh value"}, {ID: "new", Metadata: map[string]string{"citation_id": "S1"}}})
+	require.Equal(t, "S7", got[0].CitationID)
+	require.Equal(t, "fresh value", got[0].Content)
+	require.Equal(t, "S8", got[1].CitationID)
+	require.Len(t, reg.CurrentTurnEntries(), 2)
+	reg.Clear()
+	require.Equal(t, "S1", reg.RegisterSearchResults([]*types.SearchResult{{ID: "new"}})[0].CitationID)
+}
+
 func TestLettuceDetectClientSpanDetectionAndFailOpen(t *testing.T) {
 	ctx := context.Background()
 	entries := []*EvidenceEntry{
@@ -272,4 +321,23 @@ func TestModelContextExpandedKBCitationProtocolCompatibility(t *testing.T) {
 		require.NotEmpty(t, res.Conflicts)
 		require.Equal(t, ConflictMissingEvidence, res.Conflicts[0].Type)
 	})
+}
+
+func TestNumericUnitDimensionsAndExplicitConversions(t *testing.T) {
+	for _, tc := range []struct {
+		claim, evidence string
+		want            bool
+	}{
+		{"80 mg/kg", "80 kg/ha", false}, {"120 kg/ha", "120 t/ha", false},
+		{"120000 kg/ha", "120 t/ha", true}, {"8000 kg/mu", "120 t/ha", true},
+		{"5%", "5‰", false}, {"0.5%", "5‰", true}, {"-5%", "5%", false},
+		{"100000", "100", false}, {"10万", "100000", true},
+	} {
+		t.Run(tc.claim+"_"+tc.evidence, func(t *testing.T) {
+			cn := extractNumbers(tc.claim)
+			require.Len(t, cn, 1)
+			got, _, _ := matchNumberAgainstEvidence(cn[0], extractNumbers(tc.evidence), 0.01)
+			require.Equal(t, tc.want, got)
+		})
+	}
 }

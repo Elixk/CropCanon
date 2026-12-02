@@ -7,6 +7,18 @@ import vue from '@vitejs/plugin-vue'
 import { createSSRApp, h, type Component } from 'vue'
 import { renderToString } from 'vue/server-renderer'
 
+test('statistics clear removes all steer segments of the matching turn only', () => {
+  const rows = [
+    { role: 'assistant', assistant_message_id: 'm', agristats: { matched: true } },
+    { role: 'assistant', assistant_message_id: 'm', agristats: { matched: true } },
+    { role: 'assistant', assistant_message_id: 'other', agristats: { matched: true } },
+  ]
+  assert.equal(applyCropCanonStreamEvent(rows, { response_type: 'agristats', assistant_message_id: 'm', data: { agristats: null, cleared: true } }), true)
+  assert.equal(rows[0].agristats, undefined)
+  assert.equal(rows[1].agristats, undefined)
+  assert.deepEqual(rows[2].agristats, { matched: true })
+})
+
 type MockFetchEvent = {
   url: string
   options: {
@@ -331,6 +343,7 @@ test('applyCropCanonStreamEvent attaches verification and clears references on a
     role: 'assistant',
     is_completed: false,
     knowledge_references: [{ id: 'chunk-1', knowledge_title: '水稻氮肥试验' }],
+    agristats: { matched: true, rows: [[1]] },
   }
   const messagesList = [msg]
 
@@ -375,6 +388,9 @@ test('applyCropCanonStreamEvent attaches verification and clears references on a
   assert.equal(msg.verification.abstained, true)
   assert.deepEqual(msg.knowledge_references, [])
   assert.deepEqual(clearedIds, ['msg-1'])
+  assert.equal(msg.agristats, undefined)
+  applyCropCanonStreamEvent(messagesList, { response_type: 'agristats', id: 'req-1', data: { agristats: { matched: true } } })
+  assert.equal(msg.agristats, undefined)
 
   // Stale references event arriving after abstention cannot re-populate references
   const handledLateRefs = applyCropCanonStreamEvent(messagesList, {
@@ -386,6 +402,23 @@ test('applyCropCanonStreamEvent attaches verification and clears references on a
   })
   assert.equal(handledLateRefs, true)
   assert.deepEqual(msg.knowledge_references, [])
+})
+
+test('an old turn verification cannot clear or annotate the current turn', () => {
+  const old: Record<string, any> = { id: 'old-message', request_id: 'old-request', role: 'assistant', is_completed: true, knowledge_references: [{ id: 'old-source' }] }
+  const current: Record<string, any> = { id: 'new-message', request_id: 'new-request', role: 'assistant', is_completed: false, knowledge_references: [{ id: 'new-source' }] }
+  applyCropCanonStreamEvent([old, current], {
+    id: 'old-request', response_type: 'verification',
+    data: { verification: { status: 'abstained', abstained: true, citations_cleared: true } },
+  }, { currentAssistantMessageId: 'new-message' })
+  assert.equal(old.verification?.status, 'abstained')
+  assert.deepEqual(old.knowledge_references, [])
+  assert.equal(current.verification, undefined)
+  assert.deepEqual(current.knowledge_references, [{ id: 'new-source' }])
+  applyCropCanonStreamEvent([old, current], {
+    id: 'unknown-request', response_type: 'references', data: { references: [] },
+  }, { currentAssistantMessageId: 'new-message' })
+  assert.deepEqual(current.knowledge_references, [{ id: 'new-source' }])
 })
 
 test('applyCropCanonStreamEvent clears references on empty references array and keeps non-empty pass-through', () => {

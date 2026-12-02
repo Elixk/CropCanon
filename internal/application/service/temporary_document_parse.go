@@ -200,7 +200,7 @@ func (s *temporaryDocumentService) parse(
 		tenant.ParserEngineConfig != nil {
 		request.ParserEngineOverrides = tenant.ParserEngineConfig.ToOverridesMap()
 	}
-	deps := docparser.ReaderDeps{Overrides: request.ParserEngineOverrides, Remote: s.documentReader}
+	deps := docparser.ReaderDeps{Overrides: request.ParserEngineOverrides, Remote: s.documentReader, RequireQualityInspection: s.requireQualityInspection}
 	if s.tenantService != nil {
 		deps.WeKnoraCloudCredentials = s.tenantService.GetWeKnoraCloudCredentials
 	}
@@ -211,6 +211,15 @@ func (s *temporaryDocumentService) parse(
 	result, err := reader.Read(ctx, request)
 	if err != nil {
 		return "", nil, nil, fmt.Errorf("parse document: %w", err)
+	}
+	if result == nil {
+		return "", nil, nil, fmt.Errorf("document parser returned no result")
+	}
+	if result.Error != "" {
+		return "", nil, nil, fmt.Errorf("parse document: %s", result.Error)
+	}
+	if s.requireQualityInspection && strings.EqualFold(result.Metadata["parse_risk"], "true") {
+		return "", nil, nil, fmt.Errorf("ParseRisk: document quality is quarantined; import into a knowledge base for authorized audit")
 	}
 	if result != nil && result.MarkdownContent != "" {
 		result.MarkdownContent = chunker.NormalizeLineEndings(result.MarkdownContent)

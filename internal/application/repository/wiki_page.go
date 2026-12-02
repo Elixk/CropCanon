@@ -1518,8 +1518,12 @@ func (r *wikiPageRepository) SearchAcross(
 	whereArgs = append(whereArgs, kbIDs)
 	whereArgs = append(whereArgs, matchArgs...)
 
+	search := r.db.WithContext(ctx)
+	if types.WikiContentOnlySearch(ctx) {
+		search = search.Where("page_type <> ?", types.WikiPageTypeIndex)
+	}
 	var pages []*types.WikiPage
-	if err := r.db.WithContext(ctx).
+	if err := search.
 		Select("*, "+rankExpr, matchArgs...).
 		Where("knowledge_base_id IN ? AND "+matchClause, whereArgs...).
 		Where("status != ?", "archived").

@@ -87,7 +87,11 @@ func TestReadVisionPageToolWithInspectorAndStoredImages(t *testing.T) {
 		Page:     3,
 		Question: "Verify ROC22 Brix in Table 2",
 	})
-	res, execErr := tool.Execute(context.Background(), args)
+	denied, deniedErr := tool.Execute(context.Background(), args)
+	require.Error(t, deniedErr)
+	require.False(t, denied.Success)
+	auditCtx := types.WithQARuntimeOptions(context.Background(), types.QARuntimeOptions{AuditMode: true})
+	res, execErr := tool.Execute(auditCtx, args)
 	require.NoError(t, execErr)
 	require.True(t, res.Success)
 	require.Equal(t, "stored_page_images", res.Data["source"])
@@ -108,7 +112,7 @@ func TestReadVisionPageToolWithInspectorAndStoredImages(t *testing.T) {
 			}, nil
 		}),
 	)
-	res2, execErr2 := toolWithVLM.Execute(context.Background(), args)
+	res2, execErr2 := toolWithVLM.Execute(auditCtx, args)
 	require.NoError(t, execErr2)
 	require.True(t, res2.Success)
 	require.Equal(t, "vlm_inspector", res2.Data["source"])
@@ -124,6 +128,35 @@ func TestReadVisionPageToolWithInspectorAndStoredImages(t *testing.T) {
 	deniedRes, deniedErr := outOfScopeTool.Execute(context.Background(), args)
 	require.Error(t, deniedErr)
 	require.False(t, deniedRes.Success)
+}
+
+func TestVisionAuditReportsCanonicalLegacyRiskMetadata(t *testing.T) {
+	for _, metadata := range []string{`{"parse_risk":"yes"}`, `{"parse_risk":1}`, `{"risk_reasons":["scan_unreadable"]}`} {
+		k := &types.Knowledge{ID: "d", TenantID: 1, KnowledgeBaseID: "kb", Metadata: types.JSON(metadata)}
+		targets := types.SearchTargets{{KnowledgeBaseID: "kb", TenantID: 1, Type: types.SearchTargetTypeKnowledgeBase}}
+		tool := NewReadVisionPageTool(&readDocKnowledgeService{docs: map[string]*types.Knowledge{"d": k}}, &visionTestChunkService{repo: &readDocChunkRepo{}}, targets)
+		ctx := types.WithQARuntimeOptions(context.Background(), types.QARuntimeOptions{AuditMode: true})
+		r, err := tool.Execute(ctx, json.RawMessage(`{"id":"d","page":1}`))
+		require.NoError(t, err)
+		require.Equal(t, true, r.Data["parse_risk"])
+	}
+}
+
+func TestVisionDoesNotAttributeMixedPageChunkOrImagesToRequestedPage(t *testing.T) {
+	k := &types.Knowledge{ID: "d", TenantID: 1, KnowledgeBaseID: "kb", Title: "Trials"}
+	targets := types.SearchTargets{{KnowledgeBaseID: "kb", TenantID: 1, Type: types.SearchTargetTypeKnowledgeBase}}
+	chunks := []*types.Chunk{{ID: "other", KnowledgeID: "d", KnowledgeBaseID: "kb", TenantID: 1, IsEnabled: true,
+		Content: "page four fact 88%", SourceLocators: types.SourceLocators{{Page: 3}, {Page: 4}},
+		ImageInfo: `[{"url":"scan_page_3.jpg","caption":"page three image"},{"url":"scan_page_4.jpg","caption":"page four image"}]`}}
+	tool := NewReadVisionPageTool(&readDocKnowledgeService{docs: map[string]*types.Knowledge{"d": k}}, &visionTestChunkService{repo: &readDocChunkRepo{ordered: chunks}}, targets)
+	r, err := tool.Execute(WithEvidenceCollection(context.Background()), json.RawMessage(`{"id":"d","page":3}`))
+	require.NoError(t, err)
+	require.Equal(t, k.Title, r.Data["title"])
+	require.Contains(t, r.Output, "page three image")
+	require.NotContains(t, r.Output, "page four")
+	require.Equal(t, []string{"scan_page_3.jpg"}, r.Data["image_urls"])
+	require.Empty(t, r.Evidence)
+	require.Len(t, r.ReplayEvidence, 1)
 }
 
 func TestReadVisionPageAndDocOutlinePaginateBeyondFirstBatchAndTruncateUTF8Runes(t *testing.T) {

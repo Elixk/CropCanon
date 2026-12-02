@@ -318,16 +318,15 @@ func BuildContainer(container *dig.Container) *dig.Container {
 	must(container.Provide(service.NewWikiLintService))
 	must(container.Provide(service.NewEmbedChannelService))
 	must(container.Provide(service.NewMCPEndpointService))
-	must(container.Provide(func(cleaner interfaces.ResourceCleaner) *agristats.Engine {
+	must(container.Provide(func(cleaner interfaces.ResourceCleaner) (*agristats.Engine, error) {
 		engine, err := agristats.LoadEngineFromEnv()
 		if err != nil {
-			logger.Warnf(ctx, "[Container] Failed to load shared agristats catalog from env: %v", err)
-			return nil
+			return nil, fmt.Errorf("load configured agristats catalog: %w", err)
 		}
 		if engine != nil {
 			cleaner.RegisterWithName("AgriStatsEngine", engine.Close)
 		}
-		return engine
+		return engine, nil
 	}))
 	must(container.Provide(mcpserver.NewServerWithAgriStatsEngine))
 
@@ -666,7 +665,11 @@ func BuildContainer(container *dig.Container) *dig.Container {
 		}
 		cfgSvc.WithUserMachineReleaser(cleaner)
 	}))
-	must(container.Invoke(startTenantSkillReaper))
+	must(container.Invoke(func(cfg *config.Config, svc *service.TenantSkillService, cleaner interfaces.ResourceCleaner) {
+		if handler.ResolveEdition(cfg.Edition) != handler.EditionCropCanon {
+			startTenantSkillReaper(svc, cleaner)
+		}
+	}))
 	logger.Debugf(ctx, "[Container] Tenant skill reaper registered")
 	must(
 		container.Invoke(
@@ -689,7 +692,11 @@ func BuildContainer(container *dig.Container) *dig.Container {
 			sessions, service.NewResolverForkSnapshotDeleter(resolver, mgr),
 		)
 	}))
-	must(container.Invoke(startForkSnapshotReaper))
+	must(container.Invoke(func(cfg *config.Config, svc *service.ForkSnapshotReaper, cleaner interfaces.ResourceCleaner) {
+		if handler.ResolveEdition(cfg.Edition) != handler.EditionCropCanon {
+			startForkSnapshotReaper(svc, cleaner)
+		}
+	}))
 	logger.Debugf(ctx, "[Container] Fork snapshot reaper registered")
 	must(container.Provide(func(
 		svc *sandboxalloc.Service, cleaner *sandboxalloc.WorkspaceCleaner,
@@ -701,7 +708,11 @@ func BuildContainer(container *dig.Container) *dig.Container {
 		}
 		return sandboxalloc.NewUserMachineGC(svc, cleaner, configs, client)
 	}))
-	must(container.Invoke(startUserMachineGC))
+	must(container.Invoke(func(cfg *config.Config, svc *sandboxalloc.UserMachineGC, cleaner interfaces.ResourceCleaner) {
+		if handler.ResolveEdition(cfg.Edition) != handler.EditionCropCanon {
+			startUserMachineGC(svc, cleaner)
+		}
+	}))
 	logger.Debugf(ctx, "[Container] User machine GC registered")
 
 	// HTTP handlers layer
@@ -727,9 +738,9 @@ func BuildContainer(container *dig.Container) *dig.Container {
 		return handler.NewSandboxSkillHandler(s, streams)
 	}))
 	must(container.Provide(handler.NewMeEnvVarHandler))
-	must(container.Provide(func() *bookdistill.Distiller {
+	must(container.Provide(func(models interfaces.ModelService) *bookdistill.Distiller {
 		cpRoot := strings.TrimSpace(os.Getenv("CROPCANON_BOOKDISTILL_CHECKPOINT_DIR"))
-		return bookdistill.NewDistiller(nil, cpRoot)
+		return bookdistill.NewDistiller(service.NewBookDistillModelBackend(models), cpRoot)
 	}))
 	must(container.Provide(handler.NewEvaluationHandlerWithDistiller))
 	must(container.Provide(handler.NewInitializationHandler))
@@ -811,7 +822,11 @@ func BuildContainer(container *dig.Container) *dig.Container {
 	// Data source handler
 	must(container.Provide(handler.NewDataSourceHandler))
 	// Wiki page handler
-	must(container.Provide(handler.NewWikiPageHandler))
+	must(container.Provide(func(wiki interfaces.WikiPageService, kb interfaces.KnowledgeBaseService,
+		lint *service.WikiLintService, audit interfaces.AuditLogService, memory interfaces.MemoryService,
+		messages interfaces.MessageService) *handler.WikiPageHandler {
+		return handler.NewWikiPageHandler(wiki, kb, lint, audit, memory).WithMessageService(messages)
+	}))
 	// IM integration
 	logger.Debugf(ctx, "[Container] Registering IM integration...")
 	must(container.Provide(imPkg.NewService))
@@ -1165,6 +1180,16 @@ func initDatabase(cfg *config.Config) (*gorm.DB, error) {
 		}
 	} else {
 		logger.Infof(context.Background(), "Auto-migration is disabled (AUTO_MIGRATE=false)")
+	}
+	if strings.EqualFold(cfg.Edition, "cropcanon") {
+		entries, err := cfg.CropCanonBuiltinModels()
+		if err != nil {
+			return nil, err
+		}
+		types.ValidateModelParameters = modelruntime.ValidateRow
+		if err := types.ReconcileCropCanonModels(context.Background(), db, entries); err != nil {
+			return nil, fmt.Errorf("load CropCanon model gateways: %w", err)
+		}
 	}
 
 	// Get underlying SQL DB object
@@ -2193,6 +2218,10 @@ func startHousekeepingService(svc *service.HousekeepingService, cleaner interfac
 // registers cleanup. Best-effort: a startup error is logged but does NOT abort
 // the container — the rest of the system stays usable.
 func startTenantSkillReaper(svc *service.TenantSkillService, cleaner interfaces.ResourceCleaner) {
+	if handler.ResolveEdition("") == handler.EditionCropCanon {
+		return
+	}
+
 	if svc == nil {
 		return
 	}
@@ -2208,6 +2237,10 @@ func startTenantSkillReaper(svc *service.TenantSkillService, cleaner interfaces.
 // startForkSnapshotReaper collects snapshots of forks that were never opened.
 // Best-effort: a wiring gap is logged but does NOT abort the container.
 func startForkSnapshotReaper(reaper *service.ForkSnapshotReaper, cleaner interfaces.ResourceCleaner) {
+	if handler.ResolveEdition("") == handler.EditionCropCanon {
+		return
+	}
+
 	if reaper == nil {
 		logger.Warnf(context.Background(), "[Container] fork snapshot reaper unavailable")
 		return
@@ -2265,6 +2298,10 @@ func startAgentPromptReaper(runs *service.SuspendedRunService, cleaner interface
 // startUserMachineGC reclaims empty user machines hourly. Every replica runs
 // the ticker; the Redis lock inside RunOnce lets one of them scan.
 func startUserMachineGC(gc *sandboxalloc.UserMachineGC, cleaner interfaces.ResourceCleaner) {
+	if handler.ResolveEdition("") == handler.EditionCropCanon {
+		return
+	}
+
 	if gc == nil || cleaner == nil {
 		logger.Warnf(context.Background(), "[Container] user machine GC unavailable")
 		return

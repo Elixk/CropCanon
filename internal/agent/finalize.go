@@ -8,6 +8,7 @@ import (
 	"github.com/Tencent/WeKnora/internal/agent/compaction"
 	agenttools "github.com/Tencent/WeKnora/internal/agent/tools"
 	"github.com/Tencent/WeKnora/internal/common"
+	"github.com/Tencent/WeKnora/internal/cropcanon/agristats"
 	"github.com/Tencent/WeKnora/internal/event"
 	"github.com/Tencent/WeKnora/internal/logger"
 	"github.com/Tencent/WeKnora/internal/models/chat"
@@ -22,6 +23,10 @@ func (e *AgentEngine) streamFinalAnswerToEventBus(
 	sessionID string,
 	conversation []chat.Message,
 ) error {
+	if e.answerPolicy != nil && !e.policySynthesis {
+		// Final synthesis is deferred until the evidence gate has passed.
+		return nil
+	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -91,7 +96,7 @@ func (e *AgentEngine) streamFinalAnswerToEventBus(
 				}
 				_, answerContent := splitter.Feed(chunk.Content)
 				if splitter.TakeAnswerReset() {
-					_ = e.eventBus.Emit(
+					_ = e.emitEvent(
 						ctx,
 						event.Event{
 							ID: answerID, Type: event.EventAgentFinalAnswer, SessionID: sessionID,
@@ -112,7 +117,7 @@ func (e *AgentEngine) streamFinalAnswerToEventBus(
 				}
 				if answerContent != "" {
 					logger.Debugf(ctx, "[Agent][FinalAnswer] Emitting answer chunk: %d chars", len(answerContent))
-					_ = e.eventBus.Emit(ctx, event.Event{
+					_ = e.emitEvent(ctx, event.Event{
 						ID:        answerID,
 						Type:      event.EventAgentFinalAnswer,
 						SessionID: sessionID,
@@ -155,7 +160,7 @@ func (e *AgentEngine) streamFinalAnswerToEventBus(
 		}
 		messages = compacted
 		if answerStreamed {
-			_ = e.eventBus.Emit(ctx, event.Event{
+			_ = e.emitEvent(ctx, event.Event{
 				ID: answerID, Type: event.EventAgentFinalAnswer, SessionID: sessionID,
 				Data: event.AgentFinalAnswerData{Replace: true},
 			})
@@ -171,8 +176,11 @@ func (e *AgentEngine) streamFinalAnswerToEventBus(
 		})
 		return err
 	}
+	if e.policySynthesis && (llmResult == nil || !providerDone || !isNaturalStopFinishReason(llmResult.FinishReason)) {
+		return fmt.Errorf("verified synthesis did not finish normally")
+	}
 	_, tail := splitter.Flush()
-	_ = e.eventBus.Emit(ctx, event.Event{
+	_ = e.emitEvent(ctx, event.Event{
 		ID: answerID, Type: event.EventAgentFinalAnswer, SessionID: sessionID,
 		Data: event.AgentFinalAnswerData{Content: terminalContent + tail, Done: true},
 	})
@@ -275,6 +283,34 @@ func (e *AgentEngine) handleMaxIterations(
 func (e *AgentEngine) emitCompletionEvent(
 	ctx context.Context, state *types.AgentState, sessionID, messageID string, startTime time.Time,
 ) {
+	if e.config != nil && e.config.CropCanon != nil && state.Suspended == nil {
+		// Publish one answer-level card after tool execution/clarification has
+		// settled. Intermediate charts still exist in their own tool results.
+		selected := agenttools.LatestAgriStatsToolResult(state.RoundSteps, len(state.PendingSteerMessages) > 0)
+		if e.answerPolicy != nil && (selected == nil || selected.SummaryMarkdown != state.FinalAnswer) {
+			selected = nil
+		}
+		if direct, ok := e.config.CropCanon.AgriStatsResult.(*agristats.AgriStatsResult); ok && direct != nil && direct.Matched && direct.SummaryMarkdown == state.FinalAnswer {
+			selected = direct
+		}
+		if state.FinalAnswer == "" || ctx.Err() != nil {
+			selected = nil
+		}
+		payload := event.AgriStatsData{Clear: selected == nil}
+		if selected != nil {
+			payload.Result = selected
+		}
+		e.emitEvent(ctx, event.Event{ID: generateEventID("agristats-final"), Type: event.EventAgriStats, SessionID: sessionID, Data: payload})
+	}
+	if e.answerPolicy != nil {
+		state.RoundSteps = e.policySteps(state.RoundSteps)
+		if state.SuspendedStep != nil {
+			state.SuspendedStep.Thought = ""
+		}
+		if !e.policyPublished {
+			state.FinalAnswer, state.KnowledgeRefs = "", nil
+		}
+	}
 	steps := state.RoundSteps
 	if state.SuspendedStep != nil {
 		steps = append(append([]types.AgentStep(nil), steps...), *state.SuspendedStep)
@@ -296,6 +332,13 @@ func (e *AgentEngine) emitCompletionEvent(
 		knowledgeRefsInterface = append(knowledgeRefsInterface, ref)
 	}
 
+	if e.answerPolicy != nil {
+		steps = e.policySteps(steps)
+		for i := range steps {
+			steps[i].ReasoningContent, steps[i].ReasoningSignature, steps[i].ReasoningMetadata = "", "", nil
+		}
+		steps = agenttools.SanitizeAgentStepsForStorage(steps)
+	}
 	data := event.AgentCompleteData{
 		Artifacts:       e.collaborationArtifacts(),
 		FinalAnswer:     state.FinalAnswer,
@@ -316,7 +359,7 @@ func (e *AgentEngine) emitCompletionEvent(
 	if state.Suspended != nil {
 		data.Suspended = state.Suspended
 	}
-	e.eventBus.Emit(ctx, event.Event{
+	e.emitEvent(ctx, event.Event{
 		ID:        generateEventID("complete"),
 		Type:      event.EventAgentComplete,
 		SessionID: sessionID,

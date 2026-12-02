@@ -1445,11 +1445,17 @@ func (s *agentService) registerTools(
 				config.SearchTargets,
 				rerankModel,
 				s.cfg,
-			).WithContextImages(config.ChatModelSupportsVision)
+			).WithContextImages(config.ChatModelSupportsVision).WithCropCanon(config.CropCanon, config.ExpandKnowledge)
 		case tools.ToolReadDocument:
 			toolToRegister = tools.NewReadDocumentTool(s.knowledgeService, s.chunkService, config.SearchTargets)
 		case tools.ToolReadVisionPage:
-			toolToRegister = tools.NewReadVisionPageTool(s.knowledgeService, s.chunkService, config.SearchTargets)
+			visionTool := tools.NewReadVisionPageTool(s.knowledgeService, s.chunkService, config.SearchTargets)
+			if config.CropCanon != nil && config.VLMModelID != "" {
+				if reader, ok := s.knowledgeService.(cropCanonPDFPageReader); ok {
+					visionTool.WithVisionInspector(s.cropCanonVisionInspector(reader, config))
+				}
+			}
+			toolToRegister = visionTool
 		case tools.ToolDocOutline:
 			toolToRegister = tools.NewDocOutlineTool(s.knowledgeService, s.chunkService, config.SearchTargets)
 		case tools.ToolListDocuments:
@@ -1460,6 +1466,7 @@ func (s *agentService) registerTools(
 				chunkRepo = s.chunkService.GetRepository()
 			}
 			toolToRegister = tools.NewQueryKnowledgeGraphTool(s.knowledgeBaseService, config.SearchTargets).
+				WithCropCanon(config.CropCanon).
 				WithKnowledgeScope(s.knowledgeService).
 				WithGraph(s.graphRepo, chunkRepo)
 		case tools.ToolSearchConversations:

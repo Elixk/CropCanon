@@ -16,6 +16,8 @@ import (
 // RunSnapshotVersion is the format version written into RunSnapshot.
 const RunSnapshotVersion = 1
 
+const maxRunSnapshotBytes = 4 << 20
+
 // CollaborationDelivery keeps mailbox input at its original round boundary.
 // It is model context, not a user-visible execution step.
 type CollaborationDelivery struct {
@@ -76,6 +78,9 @@ type PendingCall struct {
 
 // DecodeRunSnapshot parses a saved snapshot, rejecting unknown versions.
 func DecodeRunSnapshot(data []byte) (*RunSnapshot, error) {
+	if len(data) > maxRunSnapshotBytes {
+		return nil, fmt.Errorf("run snapshot exceeds 4 MiB")
+	}
 	var snap RunSnapshot
 	if err := json.Unmarshal(data, &snap); err != nil {
 		return nil, fmt.Errorf("decode run snapshot: %w", err)
@@ -209,12 +214,23 @@ func (e *AgentEngine) snapshotFunc(i int, toolName string) func() ([]byte, int, 
 		if err != nil {
 			return nil, 0, err
 		}
-		data, err := json.Marshal(snap)
+		data, err := encodeRunSnapshot(snap)
 		if err != nil {
 			return nil, 0, fmt.Errorf("encode run snapshot: %w", err)
 		}
 		return stripJSONNUL(data), RunSnapshotVersion, nil
 	}
+}
+
+func encodeRunSnapshot(snap *RunSnapshot) ([]byte, error) {
+	data, err := json.Marshal(snap)
+	if err != nil {
+		return nil, err
+	}
+	if len(data) > maxRunSnapshotBytes {
+		return nil, fmt.Errorf("run snapshot exceeds 4 MiB; narrow the task before pausing")
+	}
+	return data, nil
 }
 
 // stripJSONNUL drops \u0000 escapes from encoded JSON; PostgreSQL rejects
@@ -255,6 +271,7 @@ func (e *AgentEngine) snapshot(blocked int) (*RunSnapshot, error) {
 		return nil, fmt.Errorf("blocked call %d outside round of %d calls", blocked, len(r.calls))
 	}
 	step := r.step
+	step = e.policySteps([]types.AgentStep{step})[0]
 	step.ToolCalls = nil
 	calls := make([]PendingCall, len(r.calls))
 	for i, tc := range r.calls {
@@ -282,7 +299,7 @@ func (e *AgentEngine) snapshot(blocked int) (*RunSnapshot, error) {
 		Query:                   p.query,
 		ImageURLs:               p.imageURLs,
 		UserMessages:            maps.Clone(p.userMessages),
-		CompletedSteps:          append([]types.AgentStep(nil), p.state.RoundSteps...),
+		CompletedSteps:          e.policySteps(p.state.RoundSteps),
 		KnowledgeRefs:           append([]*types.SearchResult(nil), p.state.KnowledgeRefs...),
 		CurrentRound:            p.state.CurrentRound,
 		TurnUsage:               p.state.TurnUsage,

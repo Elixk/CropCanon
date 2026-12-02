@@ -42,6 +42,12 @@ func (r *graphSearchEvidenceRepository) GetGraphSourceChunks(
 		Where("c.tenant_id = ? AND c.knowledge_base_id = ? AND c.id IN ?", tenantID, kbID, ids).
 		Where("c.deleted_at IS NULL AND k.deleted_at IS NULL AND c.is_enabled = ?", true).
 		Where("k.enable_status = ? AND k.parse_status <> ?", "enabled", types.ParseStatusDeleting).
+		Where("COALESCE(c.tag_id, '') <> ?", types.DefaultParseRiskTagID).
+		Where("LOWER(TRIM(COALESCE(CAST(k.metadata ->> 'parse_risk' AS TEXT), ''), ?)) NOT IN ('true', '1', 'yes')", " \t\n\r").
+		// Legacy rows may have only reasons. An explicitly clean assessment may
+		// retain diagnostic reasons without being quarantined.
+		Where(`(TRIM(COALESCE(CAST(k.metadata ->> 'parse_risk' AS TEXT), ''), ?) <> ''
+			OR REPLACE(TRIM(COALESCE(CAST(k.metadata ->> 'risk_reasons' AS TEXT), ''), ?), ' ', '') IN ('', '[]', 'null'))`, " \t\n\r", " \t\n\r").
 		Where("(c.index_status = ? OR c.index_status = ?)", "ready", "").
 		Order("c.id").Scan(&rows).Error
 	if err != nil {

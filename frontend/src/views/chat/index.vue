@@ -1942,8 +1942,9 @@ onChunk((data) => {
                 loading.value = false;
                 attachStreamDebugToMessage(msg);
             },
-            onReferencesCleared: () => {
-                referencesDrawer.close();
+            onReferencesCleared: (msg) => {
+                const messageIds = [msg.id, msg.assistant_message_id].filter(Boolean).map(String);
+                if (messageIds.includes(referencesDrawer.messageId.value)) referencesDrawer.close();
             },
         })
     ) {

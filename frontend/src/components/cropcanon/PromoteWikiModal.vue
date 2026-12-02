@@ -111,6 +111,8 @@ import { useChatResourcesStore } from '@/stores/chatResources'
 const props = withDefaults(
   defineProps<{
     visible: boolean
+    sessionId: string
+    messageId: string
     question?: string
     answer?: string
     verification?: VerificationResult | null
@@ -173,7 +175,7 @@ const deriveDefaultTitle = (question: string, answer: string): string => {
 const normalizedSources = computed<WikiPromoteSource[]>(() => {
   const refs = Array.isArray(props.references) ? props.references : []
   const mapped: WikiPromoteSource[] = refs.map((ref, index) => {
-    const rawLabel = String(ref?.citation_id || ref?.label || `S${index + 1}`)
+    const rawLabel = String(ref?.metadata?.citation_id || ref?.citation_id || ref?.label || `S${index + 1}`)
       .replace(/^\[|\]$/g, '')
       .trim()
     const title = String(
@@ -226,7 +228,7 @@ const mappingEntries = computed<Array<[string, number]>>(() => {
 })
 
 const canSubmit = computed(
-  () =>
+  () => !!props.sessionId && !!props.messageId &&
     Boolean(selectedKbId.value) &&
     Boolean(titleInput.value.trim()) &&
     Boolean(String(props.answer || '').trim()),
@@ -271,6 +273,8 @@ const handleSubmit = async () => {
       .filter(Boolean)
 
     const res = await promoteQAToWiki({
+      session_id: props.sessionId,
+      message_id: props.messageId,
       knowledge_base_id: selectedKbId.value,
       question: String(props.question || titleInput.value).trim(),
       title: titleInput.value.trim(),

@@ -292,6 +292,14 @@ func (r *ToolRegistry) execute(ctx context.Context, tool types.Tool, args json.R
 	if utf8.RuneCountInString(result.Error) > maxOutput {
 		result.Error = TruncateToolOutput(result.Error, maxOutput)
 	}
+	if collectEvidence(ctx) && isBoundedEvidenceRead(name) {
+		encoded, err := json.Marshal(result)
+		if err != nil || len(encoded) > 1<<20 {
+			// Bound structured Data and private evidence, not only Output.
+			// Fail explicitly so a huge outline cannot poison a later snapshot.
+			result = &types.ToolResult{Success: false, Error: "structured tool result exceeds 1 MiB or cannot be serialized; request a smaller page or section"}
+		}
+	}
 
 	fields := map[string]interface{}{
 		"tool": name,
@@ -313,6 +321,20 @@ func (r *ToolRegistry) execute(ctx context.Context, tool types.Tool, args json.R
 	}
 
 	return result, execErr
+}
+
+// Only known read-only evidence tools may be failed after execution. A mutation
+// or unknown MCP tool may already have committed; reporting failure invites a
+// duplicate write. Its presentation is truncated above without changing success.
+func isBoundedEvidenceRead(name string) bool {
+	switch name {
+	case ToolSearchKnowledge, ToolReadDocument, ToolReadVisionPage, ToolDocOutline,
+		ToolListDocuments, ToolQueryKnowledgeGraph, ToolDataSchema, ToolDataAnalysis,
+		ToolWebSearch, ToolWebFetch, ToolWikiSearch, ToolWikiReadPage:
+		return true
+	default:
+		return false
+	}
 }
 
 // executeRecovered runs one tool and turns a panic into a failed result. Tools

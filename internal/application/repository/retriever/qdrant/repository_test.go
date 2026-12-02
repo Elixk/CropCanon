@@ -920,7 +920,7 @@ func TestPointWritesWaitForApplication(t *testing.T) {
 		{"tags", 2, func(ctx context.Context, repo *qdrantRepository) error {
 			return repo.BatchUpdateChunkTagID(ctx, map[string]string{"one": "tag-a", "two": "tag-b"})
 		}},
-		{"move", 1, func(ctx context.Context, repo *qdrantRepository) error {
+		{"move", 2, func(ctx context.Context, repo *qdrantRepository) error {
 			return repo.MoveKnowledgeIndices(ctx, "kb-src", "kb-dst", "know-1", nil, 4, "doc")
 		}},
 	}

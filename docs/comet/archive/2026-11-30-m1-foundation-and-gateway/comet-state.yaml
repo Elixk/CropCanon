@@ -138,7 +138,7 @@ verification:
             ./internal/models/parity && go test -count=1 -run
             TestTruncatePromptTokensIsReachableFromTheEditor
             ./internal/models/parity && go build ./cmd/server"'; git archive
-            --format=tar HEAD | ssh -o BatchMode=yes linux5 $cmd; exit
+            --format=tar HEAD | ssh -o BatchMode=yes <private-hostname> $cmd; exit
             $LASTEXITCODE
           truncated: false
       argv_truncated: false
@@ -156,7 +156,7 @@ verification:
         - text: -Command
           truncated: false
         - text: Get-Content -Raw deploy/docker-compose.cropcanon.yml | ssh -o
-            BatchMode=yes linux5 "docker compose -f - config -q"; exit
+            BatchMode=yes <private-hostname> "docker compose -f - config -q"; exit
             $LASTEXITCODE
           truncated: false
       argv_truncated: false

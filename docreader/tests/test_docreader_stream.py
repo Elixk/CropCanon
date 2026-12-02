@@ -37,6 +37,40 @@ class _NoopPreprocessRunner:
 
 
 class ReadStreamPDFTest(unittest.TestCase):
+    def test_cropcanon_inspection_renders_only_requested_original_page(self):
+        service = DocReaderServicer(preprocess_runner=_NoopPreprocessRunner())
+        self.addCleanup(service.close)
+        request = ReadRequest(
+            file_content=_scanned_pdf(2),
+            file_name="inspection.pdf",
+            file_type="cropcanon-pdf-page",
+            config=ReadConfig(parser_engine_overrides={"page": "2"}),
+        )
+        for wire in ("unary", "stream"):
+            with self.subTest(wire=wire):
+                if wire == "unary":
+                    reply = service.Read(request, None)
+                    self.assertFalse(reply.error)
+                    self.assertEqual(reply.metadata["cropcanon_rendered_page"], "2")
+                    self.assertEqual(len(reply.image_refs), 1)
+                    page = reply.image_refs[0]
+                else:
+                    frames = list(service.ReadStream(request, None))
+                    self.assertEqual(len(frames), 2)
+                    self.assertEqual(frames[0].meta.metadata["cropcanon_rendered_page"], "2")
+                    self.assertEqual(frames[0].meta.image_count, 1)
+                    page = frames[1].image
+                self.assertEqual(page.mime_type, "image/jpeg")
+                with Image.open(io.BytesIO(page.image_data)) as decoded:
+                    self.assertLess(max(decoded.getpixel((20, 20))), 20)  # page 2 is black; page 1 is white
+
+        request.config.parser_engine_overrides["page"] = "3"
+        frames = list(service.ReadStream(request, None))
+        self.assertEqual(len(frames), 1)
+        self.assertIn("page count", frames[0].meta.error)
+        request.file_content = b"<html>not a PDF</html>"
+        self.assertIn("ERR_PDF_INVALID_MAGIC", service.Read(request, None).error)
+
     def test_metadata_precedes_lazy_scanned_page_rendering(self):
         config = ReadConfig()
         config.parser_engine_overrides["pdf_force_scanned"] = "true"

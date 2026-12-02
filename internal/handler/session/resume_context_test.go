@@ -3,6 +3,7 @@ package session
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"path/filepath"
 	"testing"
 	"time"
@@ -15,6 +16,50 @@ import (
 	"github.com/Tencent/WeKnora/internal/types/interfaces"
 	"github.com/stretchr/testify/require"
 )
+
+type resumeAuditService struct {
+	resumeSessionService
+	denied  bool
+	options types.QARuntimeOptions
+}
+
+func (s *resumeAuditService) ValidateQAAuditScope(ctx context.Context, req *types.QARequest) error {
+	s.options, _ = types.QARuntimeOptionsFromContext(ctx)
+	if s.denied {
+		return fmt.Errorf("audit access revoked")
+	}
+	return nil
+}
+
+func TestBuildResumeRequestRestoresAndReauthorizesCropCanonControls(t *testing.T) {
+	for _, denied := range []bool{false, true} {
+		t.Run(fmt.Sprint(denied), func(t *testing.T) {
+			c, ctx := newResolveAgentTestContext(1)
+			messages := &resumeMessages{rows: map[string]*types.Message{"m": {ID: "m", SessionID: "s", RunState: types.MessageRunStateAwaitingInput}}}
+			broker := hitl.NewBroker(nil, nil)
+			opts := types.QARuntimeOptions{AuditMode: true, CropScope: []string{"sugarcane"}, EnableMultiHop: new(true), EnableVerification: new(false)}
+			request, err := json.Marshal(types.ResumableAgentRequest{AgentID: "a", RuntimeOptions: opts})
+			require.NoError(t, err)
+			snapshot, err := json.Marshal(agent.RunSnapshot{Version: agent.RunSnapshotVersion, Request: request})
+			require.NoError(t, err)
+			require.NoError(t, broker.Suspensions().Save(ctx, &types.AgentRunSuspension{AssistantMessageID: "m", PromptID: "p", Snapshot: types.JSON(snapshot)}))
+			sessions := &resumeAuditService{denied: denied}
+			h := &Handler{promptBroker: broker, messageService: messages, sessionService: sessions,
+				streamManager: stream.NewMemoryStreamManager(), customAgentService: &resolveOwnAgentStub{agent: &types.CustomAgent{ID: "a"}}}
+			req, _, err := h.buildResumeRequest(ctx, c, &types.AgentPrompt{ID: "p", SessionID: "s", AssistantMessageID: "m"})
+			require.Equal(t, opts, sessions.options)
+			if denied {
+				require.ErrorContains(t, err, "revoked")
+				require.Nil(t, req)
+				require.Equal(t, types.MessageRunStateAwaitingInput, messages.rows["m"].RunState)
+			} else {
+				require.NoError(t, err)
+				require.Equal(t, opts, req.qaRuntimeOpts)
+				require.True(t, types.AuditModeFromContext(req.ctx))
+			}
+		})
+	}
+}
 
 type resumeMessages struct {
 	interfaces.MessageService

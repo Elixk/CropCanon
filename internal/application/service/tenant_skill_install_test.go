@@ -866,6 +866,7 @@ func TestReinstallSkillRerunsTheStoredArchive(t *testing.T) {
 
 	require.NoError(t, err)
 	require.Equal(t, "sk-1", id, "a retry upgrades the same row, it does not fork a second one")
+	fx.awaitSkillSettled(t, id)
 	require.Positive(t, fx.getFileCalls.Load(),
 		"the retry must come from the stored archive, not from a re-upload")
 }
@@ -2231,6 +2232,7 @@ func (f *installFixture) seedReadySkillWithSHA(sha256, snapshotID string) {
 }
 
 type installConfigRepo struct {
+	mu        sync.Mutex
 	fx        *installFixture
 	entity    *types.TenantSandboxConfigEntity
 	saved     *types.TenantSandboxConfigEntity
@@ -2250,34 +2252,25 @@ func (r *installConfigRepo) Create(context.Context, *types.TenantSandboxConfigEn
 func (r *installConfigRepo) GetByID(
 	_ context.Context, tenantID uint64, id string,
 ) (*types.TenantSandboxConfigEntity, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
 	if r.entity == nil || r.entity.TenantID != tenantID || r.entity.ID != id {
 		return nil, nil
 	}
-	cp := *r.entity
-	if r.entity.Config != nil {
-		cfg := *r.entity.Config
-		if r.entity.Config.E2B != nil {
-			e2b := *r.entity.Config.E2B
-			cfg.E2B = &e2b
-		}
-		if r.entity.Config.Cube != nil {
-			cube := *r.entity.Config.Cube
-			cfg.Cube = &cube
-		}
-		if r.entity.Config.SkillImage != nil {
-			image := *r.entity.Config.SkillImage
-			cfg.SkillImage = &image
-		}
-		cp.Config = &cfg
-	}
+	cp := cloneInstallConfig(r.entity)
 	r.reads++
 	if r.reads == 1 && r.editAfterFirstRead != nil {
-		r.editAfterFirstRead(r.entity)
+		edit := r.editAfterFirstRead
+		updated := cloneInstallConfig(r.entity)
+		r.mu.Unlock()
+		edit(updated)
+		r.mu.Lock()
+		r.entity = updated
 	}
 	if r.reads == 1 && r.fx != nil && r.fx.cancelDuringConfigRead != nil {
 		r.fx.cancelDuringConfigRead()
 	}
-	return &cp, nil
+	return cp, nil
 }
 
 func (r *installConfigRepo) ListByTenant(context.Context, uint64) ([]*types.TenantSandboxConfigEntity, error) {
@@ -2287,16 +2280,19 @@ func (r *installConfigRepo) ListByTenant(context.Context, uint64) ([]*types.Tena
 // ListAll returns the one config this fixture holds, so a housekeeping scan
 // sees the same config the install and removal tests act on.
 func (r *installConfigRepo) ListAll(context.Context) ([]*types.TenantSandboxConfigEntity, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
 	if r.entity == nil {
 		return nil, nil
 	}
-	cp := *r.entity
-	return []*types.TenantSandboxConfigEntity{&cp}, nil
+	return []*types.TenantSandboxConfigEntity{cloneInstallConfig(r.entity)}, nil
 }
 
 // Update honours the context because the real gorm repository does: the
 // pointer switch is the one write a lost lock must not be able to complete.
 func (r *installConfigRepo) Update(ctx context.Context, e *types.TenantSandboxConfigEntity) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -2307,9 +2303,8 @@ func (r *installConfigRepo) Update(ctx context.Context, e *types.TenantSandboxCo
 	if r.fx != nil {
 		r.fx.record("switch-pointer")
 	}
-	cp := *e
-	r.saved = &cp
-	r.entity = &cp
+	r.saved = cloneInstallConfig(e)
+	r.entity = cloneInstallConfig(e)
 	return nil
 }
 
@@ -3527,4 +3522,21 @@ func (f *installFixture) currentInstallMessageID() string {
 		return ""
 	}
 	return row.InstallMessageID
+}
+
+// JSON round-trip is confined to the fake repository and models DB row
+// isolation, including every nested config field without pointer aliases.
+func cloneInstallConfig(e *types.TenantSandboxConfigEntity) *types.TenantSandboxConfigEntity {
+	if e == nil {
+		return nil
+	}
+	data, err := json.Marshal(e)
+	if err != nil {
+		panic(err)
+	}
+	var cp types.TenantSandboxConfigEntity
+	if err := json.Unmarshal(data, &cp); err != nil {
+		panic(err)
+	}
+	return &cp
 }

@@ -2765,10 +2765,9 @@ class PDFParser(BaseParser):
         )
 
     def _route(self, content: bytes) -> Document:
-        # Serialize all pdfium work: see _PDFIUM_LOCK. Holding it for the whole
-        # route (both the text pass and the render pass) is what prevents the
-        # concurrent-upload deadlock; the trailing markdown assembly is cheap
-        # pure-Python so keeping it inside the lock costs nothing meaningful.
+        # Serialize PDFium calls; _route_locked releases the lock only while
+        # the VLM consumes already-rendered bytes, then reacquires before any
+        # further PDFium call or resource close.
         with _PDFIUM_LOCK:
             document, _scanned_indices = self._route_locked(content)
         return document
@@ -2906,11 +2905,17 @@ class PDFParser(BaseParser):
                     for i in blind_indices
                     if i in rendered_blind
                 ]
-                vlm_outcome = transcribe_blind_pages_with_half_split(
-                    page_items,
-                    vlm_transcriber,
-                    batch_size=self._vlm_batch_size,
-                )
+                # Rendered JPEG bytes no longer touch PDFium. Let other
+                # documents use the library while the remote model is waiting.
+                _PDFIUM_LOCK.release()
+                try:
+                    vlm_outcome = transcribe_blind_pages_with_half_split(
+                        page_items,
+                        vlm_transcriber,
+                        batch_size=self._vlm_batch_size,
+                    )
+                finally:
+                    _PDFIUM_LOCK.acquire()
                 vlm_recovered = vlm_outcome["recovered"]
                 vlm_failed = vlm_outcome["failed"]
                 vlm_split_events = vlm_outcome["split_events"]

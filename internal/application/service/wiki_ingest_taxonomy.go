@@ -533,6 +533,7 @@ func (c *WikiFoldCache) FoldDocumentWithCache(
 
 		if secOK {
 			cachedSec.SectionID = fmt.Sprintf("S%d", idx+1)
+			cachedSec.Depth = sec.depth
 			cachedSec.CacheHit = true
 			foldedSections = append(foldedSections, cachedSec)
 			continue

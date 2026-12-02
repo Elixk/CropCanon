@@ -129,6 +129,7 @@ func TestInstallSkillStoresTheArchiveOnTheCatalog(t *testing.T) {
 
 	id, err := fx.svc.InstallSkill(ctx, 7, "cfg-1", archive)
 	require.NoError(t, err)
+	fx.awaitSkillSettled(t, id)
 
 	cat, err := fx.skillRepo.GetCatalogByName(ctx, 7, "pdf-tools")
 	require.NoError(t, err)
@@ -155,6 +156,7 @@ func TestRemovingLastSandboxInstallKeepsTheCatalogArchive(t *testing.T) {
 	})
 	id, err := fx.svc.InstallSkill(ctx, 7, "cfg-1", archive)
 	require.NoError(t, err)
+	fx.awaitSkillSettled(t, id)
 	skill, err := fx.skillRepo.GetSkill(ctx, 7, "cfg-1", id)
 	require.NoError(t, err)
 	skill.Status = types.SkillStatusRemoving
@@ -214,6 +216,7 @@ func TestInstallCatalogToConfigsReportsPartialFailure(t *testing.T) {
 	require.NoError(t, err)
 	require.NotNil(t, result)
 	require.Contains(t, result.Installs, "cfg-1")
+	fx.awaitSkillSettled(t, result.Installs["cfg-1"])
 	require.Equal(t, "sandbox config not found", result.Errors["missing"])
 	require.Equal(t, 1, fx.savedBundles,
 		"installing onto a sandbox must reuse the zip already stored on the catalog")
@@ -318,6 +321,7 @@ func TestRegisterCatalogKeepsTheReplacedZipForInstallsStillOnIt(t *testing.T) {
 	require.NoError(t, err)
 	skillID, err := fx.svc.InstallSkill(ctx, 7, "cfg-1", first)
 	require.NoError(t, err)
+	fx.awaitSkillSettled(t, skillID)
 	installed, err := fx.skillRepo.GetSkill(ctx, 7, "cfg-1", skillID)
 	require.NoError(t, err)
 	require.Empty(t, installed.BundleRef, "a fresh install reads the definition's copy")
@@ -360,14 +364,17 @@ func TestRegisterCatalogDoesNotMoveTheDefinitionWhenPinFails(t *testing.T) {
 	})
 	skillID, err := fx.svc.InstallSkill(ctx, 7, "cfg-1", first)
 	require.NoError(t, err)
+	fx.awaitSkillSettled(t, skillID)
 	installed, err := fx.skillRepo.GetSkill(ctx, 7, "cfg-1", skillID)
 	require.NoError(t, err)
 	catalogID := installed.CatalogID
 	firstRef := fx.catalogRefFor(t, catalogID)
 
+	fx.skillRepo.mu.Lock()
 	fx.skillRepo.updateFailsWhen = func(e *types.TenantSkillEntity) bool {
 		return strings.TrimSpace(e.BundleRef) == firstRef
 	}
+	fx.skillRepo.mu.Unlock()
 
 	second := zipBundle(t, map[string]string{
 		"SKILL.md":           validSkillMD,
@@ -434,6 +441,7 @@ func TestRemovingThePinnedInstallReclaimsTheReplacedZip(t *testing.T) {
 	})
 	skillID, err := fx.svc.InstallSkill(ctx, 7, "cfg-1", first)
 	require.NoError(t, err)
+	fx.awaitSkillSettled(t, skillID)
 	installed, err := fx.skillRepo.GetSkill(ctx, 7, "cfg-1", skillID)
 	require.NoError(t, err)
 	catalogID := installed.CatalogID
@@ -620,7 +628,9 @@ func (f *installFixture) awaitSkillSettled(t *testing.T, skillID string) {
 	t.Helper()
 	require.Eventually(t, func() bool {
 		row, err := f.skillRepo.GetSkill(context.Background(), 7, "cfg-1", skillID)
-		return err == nil && row != nil && row.Status != types.SkillStatusInstalling
+		// Ready is written before old-archive cleanup. Wait for the registered
+		// worker to exit as well, so assertions observe the entire operation.
+		return err == nil && row != nil && row.Status != types.SkillStatusInstalling && f.svc.lookupSkillRun(7, "cfg-1", skillID) == nil
 	}, 5*time.Second, 10*time.Millisecond)
 }
 

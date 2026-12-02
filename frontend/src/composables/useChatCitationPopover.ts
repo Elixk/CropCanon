@@ -9,6 +9,7 @@ export { clearCitationChunkCache } from '@/utils/citationChunkCache'
 export type { CitationFloatState } from './useCitationPopover'
 
 export type ChatCitationPopoverOptions = {
+  messageId?: () => string | undefined
   getKnowledgeReferences?: () => CitationKnowledgeRef[] | null | undefined
   embedChannelId?: () => string | undefined
   embedToken?: () => string | undefined
@@ -19,6 +20,7 @@ export function useChatCitationPopover(rootRef: Ref<HTMLElement | null>, options
   const { t } = useI18n()
   return useCitationPopover(rootRef, {
     mode: 'chat',
+    getMessageId: options?.messageId,
     getKnowledgeReferences: options?.getKnowledgeReferences,
     getCacheScope: () => {
       const channel = options?.embedChannelId?.()

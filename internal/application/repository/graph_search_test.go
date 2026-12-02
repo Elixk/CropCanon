@@ -22,7 +22,7 @@ func TestGraphSearchLiveEvidenceSQL(t *testing.T) {
 	require.NoError(t, db.AutoMigrate(&types.Knowledge{}, &types.Chunk{}))
 	for _, name := range []string{
 		"live", "chunk-deleted", "doc-deleted", "chunk-disabled", "doc-disabled",
-		"deleting", "wrong-tenant", "wrong-kb", "wrong-parent", "indexing", "long",
+		"deleting", "wrong-tenant", "wrong-kb", "wrong-parent", "indexing", "long", "risk-chunk", "risk-document", "risk-legacy", "risk-reasons",
 	} {
 		doc := &types.Knowledge{
 			ID: name, TenantID: 7, KnowledgeBaseID: "kb",
@@ -33,6 +33,16 @@ func TestGraphSearchLiveEvidenceSQL(t *testing.T) {
 			Content: "内容", IsEnabled: true, IndexStatus: "ready",
 		}
 		switch name {
+		case "risk-chunk":
+			chunk.TagID = types.DefaultParseRiskTagID
+		case "risk-document":
+			doc.Metadata = types.JSON(`{"parse_risk":true}`)
+		case "risk-legacy":
+			doc.Metadata = types.JSON(`{"parse_risk":" \tYES "}`)
+		case "risk-reasons":
+			doc.Metadata = types.JSON(`{"risk_reasons":["legacy unreadable page"]}`)
+		case "live":
+			doc.Metadata = types.JSON(`{"parse_risk":false,"risk_reasons":["repair succeeded"]}`)
 		case "chunk-deleted":
 			chunk.DeletedAt = gorm.DeletedAt{Time: time.Now(), Valid: true}
 		case "doc-deleted":
@@ -63,7 +73,7 @@ func TestGraphSearchLiveEvidenceSQL(t *testing.T) {
 	repo := NewGraphSearchEvidenceRepository(db)
 	ids := []string{
 		"live", "chunk-deleted", "doc-deleted", "chunk-disabled", "doc-disabled",
-		"deleting", "wrong-tenant", "wrong-kb", "wrong-parent", "indexing", "missing", "long",
+		"deleting", "wrong-tenant", "wrong-kb", "wrong-parent", "indexing", "missing", "long", "risk-chunk", "risk-document", "risk-legacy", "risk-reasons",
 	}
 	rows, err := repo.GetGraphSourceChunks(context.Background(), 7, "kb", ids)
 	require.NoError(t, err)

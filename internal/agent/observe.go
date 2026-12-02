@@ -152,7 +152,7 @@ func (e *AgentEngine) runCompaction(
 func (e *AgentEngine) emitContextCompacted(
 	ctx context.Context, result *compaction.Result, round int,
 ) {
-	_ = e.eventBus.Emit(ctx, event.Event{
+	_ = e.emitEvent(ctx, event.Event{
 		ID:        generateEventID("compaction"),
 		Type:      event.EventContextCompacted,
 		SessionID: e.sessionID,
@@ -402,7 +402,7 @@ func (e *AgentEngine) analyzeResponse(
 		}
 
 		answerID := generateEventID("answer")
-		e.eventBus.Emit(ctx, event.Event{
+		e.emitEvent(ctx, event.Event{
 			ID:        answerID,
 			Type:      event.EventAgentFinalAnswer,
 			SessionID: sessionID,
@@ -411,7 +411,7 @@ func (e *AgentEngine) analyzeResponse(
 				Done:    false,
 			},
 		})
-		e.eventBus.Emit(ctx, event.Event{
+		e.emitEvent(ctx, event.Event{
 			ID:        answerID,
 			Type:      event.EventAgentFinalAnswer,
 			SessionID: sessionID,
@@ -473,7 +473,7 @@ func (e *AgentEngine) analyzeResponse(
 		} else {
 			answerID = generateEventID("answer")
 			if response.Content != "" && !e.holdCollaborationAnswer {
-				e.eventBus.Emit(ctx, event.Event{
+				e.emitEvent(ctx, event.Event{
 					ID:        answerID,
 					Type:      event.EventAgentFinalAnswer,
 					SessionID: sessionID,
@@ -545,7 +545,7 @@ func (e *AgentEngine) analyzeResponse(
 		}
 		if (!response.AnswerStreamed || answerID == "") && !e.holdCollaborationAnswer {
 			answerID = generateEventID("answer")
-			_ = e.eventBus.Emit(ctx, event.Event{
+			_ = e.emitEvent(ctx, event.Event{
 				ID:        answerID,
 				Type:      event.EventAgentFinalAnswer,
 				SessionID: sessionID,

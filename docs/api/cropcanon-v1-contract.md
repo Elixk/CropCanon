@@ -4,13 +4,17 @@ doc_type: contract
 
 # CropCanon v1 Backend API, SSE & Schema Contract
 
-This contract freezes the backend interfaces implemented across M1–M6 of `CropCanon` (built on `WeKnora v0.9.0`, MIT) for downstream consumption by the M7 UI redesign (`cropcanon-ui-v1`). All endpoints, HTTP methods, JSON field names, enums, and Server-Sent Events (SSE) payloads below correspond verbatim to the production Go and Python (`docreader`) implementations.
+This contract defines the backend interfaces of `CropCanon` (built on `WeKnora v0.9.0`, MIT) consumed by the M7 UI. Examples describe wire shapes, not evidence that external integrations have passed end-to-end testing. Implementation limits are explicit below.
 
 ---
 
 ## 1. M1 — Deployment Capabilities, Model Providers & Built-in Agents
 
 ### 1.1 Deployment Capabilities (`GET /api/v1/system/capabilities`)
+
+`deploy/docker-compose.cropcanon.yml` binds published ports to `127.0.0.1`. Operators must provide `CROPCANON_DB_PASSWORD`, `CROPCANON_REDIS_PASSWORD`, `CROPCANON_MINIO_ROOT_PASSWORD`, `CROPCANON_NEO4J_PASSWORD`, a persistent 32-byte `SYSTEM_AES_KEY` (or `CROPCANON_SYSTEM_AES_KEY`) and an existing `CROPCANON_AGRISTATS_DIR`; no weak default service passwords are supplied. Keep the AES key across restarts: removing/rotating it without reconfiguring stored credentials makes those credentials unavailable. Public access requires an explicitly configured reverse proxy. This changes deployment prerequisites, not running services automatically.
+
+CropCanon startup consumes the environment-expanded `models` templates and reconciles only rows owned by `managed_by: "cropcanon"`. Manual/YAML model overrides and operator-selected defaults are preserved. Template validation fails before writes. The two native gateway providers require encryption for nonempty credentials, including `extra_config.gateway_token` and `extra_config.auth_token`; model registration is not a connectivity probe.
 
 - **Handler**: `internal/handler/deployment_capabilities.go` (`SystemHandler.GetDeploymentCapabilities`)
 - **Auth**: Any authenticated JWT user (`Viewer+`) or valid workspace API key.
@@ -94,9 +98,13 @@ Every ingested `Knowledge` document and recalled `SearchResult.Metadata` exposes
   - When `audit_mode: false` (default): `ExcludeTagIDs` automatically includes `"parse_risk"` and is pushed down into both PostgreSQL ParadeDB BM25 (`KeywordsRetrieve`) and `pgvector` (`VectorRetrieve`) `WHERE` clauses prior to `LIMIT` (plus SQLite/other retriever drivers and defense-in-depth post-filtering in `assembleSearchResults`), guaranteeing zero leakage.
   - When `audit_mode: true`: `"parse_risk"` is not excluded, and recalled results include `metadata.parse_risk = "true"`, `metadata.parse_quality_score`, and `metadata.risk_reasons`. Requests setting `audit_mode: true` on `POST /api/v1/knowledge-bases/:id/hybrid-search` or chat endpoints require workspace `Admin+`, KB creator `Contributor+`, or `FullAccess`/`Ingest` API key privileges (regular viewers receive `403 Forbidden`).
 - **External Parser Engines (`GET /api/v1/system/parser-engines` & `POST /api/v1/system/parser-engines/check`)**: Exposes `grobid` (`internal/infrastructure/docparser/grobid_converter.go`, TEI XML academic structure & `References` stripping) and `mineru` alongside `docreader`.
+  - CropCanon native GROBID/MinerU/MinerUCloud PDF ingestion first invokes the builtin docreader quality assessment; missing assessment or preflight failure prevents native parsing. This incurs a second parser pass. Temporary attachments reject parser errors and `parse_risk=true` instead of injecting quarantined content into chat; authorized inspection requires knowledge-base ingestion.
 - **On-Demand Visual Page Inspection Tool (`read_vision_page` in `internal/agent/tools/read_vision_page.go`)**:
   - Input schema (`ReadVisionPageInput`): `{"id": "doc://1 or knowledge_id", "page": 3, "question": "Verify Table 2 sucrose values"}` (`id` and `page` required).
   - Output (`PageVisionObservation`): `knowledge_id`, `title`, `page`, `page_class`, `image_urls`, `vision_summary`, `ocr_text`, `text_excerpt`, `parse_risk`, `risk_reasons`, `source` (`"vlm_inspector"` | `"stored_page_images"` | `"page_chunks_fallback"`).
+  - Production currently registers this tool without a live `PageVisionInspector`; `vlm_inspector` is an injectable interface, not a deployed adapter. Stored images/OCR or text fallback are reported with their actual `source`.
+  - `read_vision_page`, `doc_outline` and `data_schema` reject quarantined document metadata or returned ParseRisk chunks unless server-authorized audit mode is active. Visual observations use the same canonical risk assessment as ingestion. Page/outline scans reject more than 10,000 chunks or 8 MiB of retained source text/metadata; no partial outline is reported as complete.
+  - With a configured vision-language model and the matching docreader build, `read_vision_page` renders the requested original PDF page at up to 150 DPI (2048 px long edge, 32 MiB PDF limit). The server loads the original file from authorized storage and sends the page image to the caller's model. If rendering or inference is unavailable, the response identifies the stored-image or extracted-text source and adds `vision_inspector_unavailable`. Stored text spanning multiple pages cannot serve as an excerpt for a single page. Model-generated visual observations are not original-text citations.
 
 ---
 
@@ -104,7 +112,13 @@ Every ingested `Knowledge` document and recalled `SearchResult.Metadata` exposes
 
 ### 3.1 Request Controls (`CreateKnowledgeQARequest` / `PipelineRequest` / `SearchParams`)
 
-Both `POST /api/v1/knowledge-chat/:session_id` (`CreateKnowledgeQARequest`) and `POST /api/v1/knowledge-bases/:id/hybrid-search` (`SearchParams`) accept the CropCanon domain controls below (`audit_mode: true` is RBAC-gated to workspace `Admin+`, KB creator `Contributor+`, or `FullAccess`/`Ingest` API keys):
+`POST /api/v1/knowledge-chat/:session_id` accepts the controls below. `audit_mode: true` is checked before streaming and again against the resolved execution targets: same-tenant workspace `Admin+`, creator `Contributor+` for every target KB, or `FullAccess`/`Ingest` API keys. Selecting the builtin audit agent does not bypass these checks; unauthorized selection returns `403`. Hybrid search accepts search scope and audit controls but does not generate or verify an answer.
+
+**Implementation boundary:** Quick-Answer and CropCanon knowledge Agent turns apply crop/version routing. Agent hybrid search shares one multi-hop expansion budget across tools and resume. With verification enabled, planning drafts/reasoning are not published as answers; typed tool evidence passes the pre-generation gate, a tool-free synthesis runs, and the post-verifier runs before final answer/reference publication. `unsupported` retains the answer with conflicts; `abstained` clears references and statistics. Pure chat and administrative/Wiki-maintenance agents are outside this evidence policy. Deterministic table/statistics outputs bypass LLM numeric restatement and are not labeled textually verified.
+
+**Resume and source limits:** Server-owned controls survive suspension; audit permissions and source scope/quality/revision are checked again before replay. Empty-search diagnostics carry a private no-content marker. Document metadata, chunk render hashes and Wiki page fingerprints are replay authorization records, not factual evidence. Old snapshots without revalidatable provenance are rejected with a new-turn instruction; old aggregate Wiki index snapshots are also rejected. Wiki search excludes structural indexes before ranking and limiting results; index reads return individually authorized navigation entries. Read-only evidence tool results have a 1 MiB ceiling; private run snapshots have a 4 MiB ceiling; final evidence has a 500-source / 512 KiB ceiling (including a final JSON-size check). Oversized read results fail explicitly; the size check never turns a completed write into failure. Failed snapshot capture stops before creating a clarification or approval. Citation labels preserve persisted IDs in the loaded history window; historical source bodies are not current evidence.
+
+**Wiki navigation:** An index overview hydrates and checks each displayed page against current source restrictions (up to 100 members per call). Unproven generated Intro/legacy aggregate text, unscreened totals and cursors are not exposed. Rendered member rows have separate replay fingerprints and are not inserted as factual source passages. Reading Wiki pages is limited to 200 page lookups per call; a limit error requests a narrower call.
 
 ```json
 {
@@ -170,6 +184,8 @@ Emitted at the end of a RAG answer turn by `PluginAnswerVerify` (`internal/appli
 - **Tri-State `data.verification.status` Enum**: `"supported"` | `"unsupported"` | `"abstained"`
 - **`data.verification.conflicts[].type` Enum**: `"quote_mismatch"` | `"numeric_mismatch"` | `"magnitude_error"` | `"anchor_mismatch"` | `"negation_flip"` | `"undisclosed_as_zero"` | `"missing_evidence"` | `"lettucedetect_span"`
 - **Abstention Reference Clearing**: When `abstained: true` or `citations_cleared: true`, `AgentStreamHandler.handleVerification` clears `KnowledgeReferences` on the assistant message and emits a cleared `response_type: "references"` SSE event (`references: []`) so unverified citations never leak to live clients or persisted history.
+- **Message persistence**: Assistant messages store `verification` and `agristats` as separate JSON values (PostgreSQL migration `000136`, SQLite `000053`); history returns these fields for card reconstruction. A refusal latches citation clearing so late reference/completion events cannot restore citations. Explicit event message IDs take precedence over the UI's current turn; unknown explicit IDs are not applied to that turn.
+- **Numeric verification limits**: Signs, year anchors and explicit dimensional unit conversions are checked. An arbitrary factor of 1,000 is not accepted as an implicit unit conversion. Multiple values in one dimension must align to a unique local label before comparison. If paraphrased labels cannot be aligned, verification reports `unsupported`; the check does not infer arbitrary semantic associations.
 - **Source Locators (`source_locators` in `internal/types/source_locator.go`)**: Stored on chunk rows (`chunks.source_locators`) and surfaced in citation references with `type`, `page` (1-based), `bbox: [x0, y0, x1, y1]` (normalized `[0, 1]` fractions), and `quote` for PDF.js drawer highlighting.
 - **Document Outline Tool (`doc_outline` in `internal/agent/tools/doc_outline.go`)**:
   - Input schema (`DocOutlineInput`): `{"id": "doc://1 or knowledge_id", "section": "2.1", "max_depth": 4}` (`id` required).
@@ -181,7 +197,11 @@ Emitted at the end of a RAG answer turn by `PluginAnswerVerify` (`internal/appli
 
 ### 4.1 `agristats` SSE Event Contract (`response_type: "agristats"`)
 
+Agent tool computations first appear only in their tool cards. At completion, the engine publishes the last eligible deterministic result; a later user clarification, pending steer or uploaded-table result invalidates older candidates. `data: {"agristats": null, "cleared": true}` explicitly removes the answer-level card from every matching steer segment. Persisted message storage uses JSON `null` for clearing, so GORM zero-value omission cannot restore a suspended turn's old chart. This selection runs with or without textual verification. Refusal also clears the card and prevents late refills.
+
 When `PluginDataAnalysis` matches a structured agricultural statistics query (`internal/cropcanon/agristats/`), it executes a deterministic DuckDB plan and `AgentStreamHandler.handleAgriStats` (`internal/handler/session/agent_stream_handler.go:640-655` & `internal/handler/session/helpers.go:191-199`) emits top-level `content: ""` with `data: {"agristats": <AgriStatsResult>}`:
+
+Quick-Answer and evaluation try `AGRI_STATS` before text recall when data analysis is enabled. A matched deterministic answer does not require retrieved text. A configured but invalid catalog fails application initialization rather than silently disabling the engine. The CropCanon Compose file requires an existing `CROPCANON_AGRISTATS_DIR`, mounted read-only; it does not create an empty host directory.
 
 - **Canonical `TableScope` Enum (`internal/cropcanon/agristats/registry.go:19-25`)**:
   - `"china_province"`, `"asean_country"`, `"global_country"`, `"crop_trade"`, `"crop_benchmark"`
@@ -279,6 +299,7 @@ When `PluginDataAnalysis` matches a structured agricultural statistics query (`i
   - `POST /api/v1/knowledge-bases/:id/graph-insights` (`Viewer+` + `KBAccessRead("id")`, API key capability `retrieve`)
   - `POST /api/v1/graph-insights` (`Viewer+`, API key capability `retrieve`, resolves KB access from `knowledge_base_id` when supplied)
 - **Handler**: `internal/handler/graph_search.go` (`GraphSearchHandler.AnalyzeAgronomicInsights`) — prunes graph nodes and edges whose backing chunks are deleted or disabled via `GetGraphSourceChunks` (matching `graphSearchService.Search` liveness) and excludes non-agronomic tags (`Person`, `Organization`, `Author`, `Institution`) via `graphinsights.IsKnownNonAgronomicTag`.
+- **Budgets**: One JSON object, no unknown fields, body at most 2 MiB; at most 512 top-level nodes, 2048 total node records including passage entities, 4096 total edges including passage relations, 512 passages, 32 KiB per passage, 2048 query bytes and `top_k` in `0..100` (`0` selects the default). Limits also apply after persisted-graph hydration; excess/invalid data returns `400` rather than silent partial indexing.
 - **Request (`AgronomicGraphInsightsRequest`)**:
 
 ```json
@@ -393,11 +414,13 @@ When `PluginDataAnalysis` matches a structured agricultural statistics query (`i
   - Masks existing `[[...]]` links, Markdown links/images, ATX headings (`# ...`), fenced/indented/inline code blocks, HTML tags/comments/anchors, and `[S1]`/`[1]` citations before inserting `[[slug|display]]` wiki links without altering prose; `RebuildLinks` persists `UpdateMeta` only when `OutLinks` or `InLinks` actually changed.
 - **Query-to-Wiki Promotion (`POST /api/v1/wiki/promote-qa` & `POST /api/v1/knowledgebase/:kb_id/wiki/promote-qa`)**:
   - Auth: `OwnedWikiKBOrAdmin` / `OwnedWikiKBFromBodyOrAdmin("knowledge_base_id")` + `KBAccessWrite` (`Contributor+` owner or `Admin+`; API key requires `ingest`).
-  - Rejects unverified (`verified: false` or `verification_status` not in `{"supported", "verified", "passed"}`) or abstained (`abstained: true`) QA turns with `400 Bad Request`.
+  - Requires `session_id` and `message_id` identifying a completed assistant message accessible to the caller. The server loads its persisted `supported` verification and verified citations, checks source KB access, and uses its stored answer/source snippets. Legacy client `answer`, `sources`, `verified`, `abstained` and `verification_status` fields are not trusted as evidence. Missing message identifiers return `400`, inaccessible/missing messages `404`, and incomplete/unsupported/abstained or invalid stored-citation proof `409`.
   - Request (`WikiPromoteQARequest`):
     ```json
     {
       "knowledge_base_id": "kb-sugarcane-01",
+      "session_id": "session-01",
+      "message_id": "assistant-message-01",
       "question": "ROC22宿根蔗高产栽培要点有哪些？",
       "title": "ROC22宿根蔗高产栽培专题",
       "slug": "roc22-ratoon-cultivation",
@@ -420,7 +443,7 @@ When `PluginDataAnalysis` matches a structured agricultural statistics query (`i
 - **Strict Open Whitelist & Outbound SSRF Hardening (`internal/datasource/connector/academic/records.go` & `connector.go`)**:
   - Metadata platforms (`platforms`): `"openalex"`, `"crossref"`, `"semantic_scholar"` (Semantic Scholar Graph API), `"europe_pmc"` / `"pubmed"` (Europe PMC REST API), `"arxiv"` (arXiv Atom 1.0 XML), `"journal_rss"`
   - OA full-text providers: `"arxiv"`, `"europe_pmc"`, `"pubmed"`, `"unpaywall"` (v2 OA lookup when `unpaywall_email` is configured), `"openaire"`, `"openalex"`, `"crossref"`, `"pmc"`
-  - All outbound requests execute via `datasource.NewConnectorHTTPClient` with SSRF validation (`datasource.ValidateConnectorBaseURL` + `utils.ValidateURLForSSRF` enforced on `endpoint_base_url`, `rss_feed_urls`, and `pdf_url` during both `Validate` and runtime redirects) and a strict `32 MiB` (`maxPDFBytes + 1`) body cap.
+  - Outbound requests use SSRF validation during configuration and redirects. Metadata endpoint overrides and redirects must retain each platform's official HTTPS origin; journal RSS URLs are validated separately. PDF downloads have a strict `32 MiB` (`maxPDFBytes + 1`) body cap. PDFs lacking enough metadata/text to establish identity remain `not_checked` and are not attached as verified full text.
 - **Connector Config Schema (`academic.Config`)**:
   ```json
   {
@@ -447,7 +470,8 @@ When `PluginDataAnalysis` matches a structured agricultural statistics query (`i
 - **Database Tables**: `evaluation_runs` and `evaluation_case_results` (PostgreSQL migration `000135_evaluation_runs` & SQLite migration `000052_evaluation_runs`). `evaluationMemoryStorage` is retired; `DatasetService` scopes imported Agronomy Bench datasets per tenant (`<tenant_id>:<dataset_id>`, with optional on-disk persistence via `CROP_EVAL_DATASET_DIR`).
 - **Execution & Error Semantics**:
   - Evaluating an existing `knowledge_base_id` with zero inline dataset `passages` queries the caller's `knowledge_base_id` directly without creating or leaking an ephemeral `"evaluation"` KB; when inline `passages` are supplied, an ephemeral KB is created and cleaned up immediately via `defer`.
-  - `Stats` datasets (`dataset_format: "Stats"`) enable `DataAnalysisEnabled = true` and execute the `DATA_ANALYSIS` pipeline stage (`evalStatsPipeline`).
+  - `Stats` datasets (`dataset_format: "Stats"`) enable `DataAnalysisEnabled = true` and attempt the `AGRI_STATS` stage before text retrieval (`evalStatsPipeline`).
+  - Stage durations come from actual plugin execution, not equal division of total latency. Gold passages, crop labels or expected quotations are never substituted for missing retrieved evidence when calculating agronomy metrics.
   - Missing evaluation runs/datasets return `404 Not Found`, cross-tenant run reads/comparisons return `403 Forbidden`, and dataset import bodies above `32 MiB` return `413 Request Entity Too Large`.
 - **Endpoints** (all gated under `/api/v1/evaluation` with tenant isolation and API key capability `run_evaluations`):
 
@@ -609,15 +633,16 @@ When `PluginDataAnalysis` matches a structured agricultural statistics query (`i
   - `POST /api/v1/cropcanon/book-distill` (alias `POST /api/v1/evaluation/book-distill`, `Admin+`)
   - `GET /api/v1/cropcanon/book-distill/:book_id/status` (alias `GET /api/v1/evaluation/book-distill/:book_id`, `Viewer+`)
 - **Multi-Tenant Isolation, Concurrency & Body/Error Guards**:
-  - Checkpoints are strictly server-managed under `<CROPCANON_BOOKDISTILL_CHECKPOINT_DIR>/tenant_<tenant_id>/<safe_book_id>.checkpoint.json` (defaulting to `<os.TempDir()>/cropcanon-bookdistill-checkpoints`), validated via `filepath.Abs` + `filepath.Rel` with traversal tokens stripped from `book_id` and `CheckpointState.tenant_id` verified fail-closed (`ErrTenantMismatch`) on load/resume.
-  - Concurrent `Distill` invocations on the same `(tenant_id, book_id)` are serialized across the entire run (`reset`, checkpoint load, page loop, periodic compression, and trailing compression), and checkpoints are written via unique `os.CreateTemp` files in `filepath.Dir(cpPath)` before atomic `os.Rename`.
+  - Checkpoints are strictly server-managed under `<CROPCANON_BOOKDISTILL_CHECKPOINT_DIR>/tenant_<tenant_id>/<safe_book_id>.checkpoint.json` (default `data/bookdistill`, durable volume in CropCanon Compose), validated via `filepath.Abs` + `filepath.Rel` with traversal tokens stripped from `book_id` and `CheckpointState.tenant_id` verified fail-closed (`ErrTenantMismatch`) on load/resume. Public HTTP results never contain server checkpoint paths.
+  - Concurrent `Distill` invocations on the same `(tenant_id, book_id)` are serialized across the entire run using operating-system file locks, including separate processes sharing the directory. Lock waits respect context cancellation; filesystem lock semantics are required. Checkpoints use unique `os.CreateTemp` files before atomic `os.Rename`.
   - Request bodies are capped at `32 MiB` via `http.MaxBytesReader` (`413 Request Entity Too Large`). Client-supplied `checkpoint_dir` in either the JSON request body or URL query string is **explicitly rejected** with `400 Bad Request` (`"checkpoint_dir override is not permitted"`). `ErrTenantMismatch` maps to `403 Forbidden`, `ErrInvalidBookPath` / `ErrSHA256Mismatch` / `ErrInterrupted` / empty `pages` map to `400 Bad Request`, `context.Canceled` / `context.DeadlineExceeded` map to `504 Gateway Timeout`, and backend/IO failures map to `500 Internal Server Error`.
 - **Rolling Memory State Machine Invariants**:
+  - Production resolves the caller's active default `KnowledgeQA` model. Missing models fail explicitly; the heuristic backend is test-only and never increments model-call counters. Each model invocation has a 120-second timeout. Page extraction requires valid structured fields; empty or truncated model output fails without advancing that page. The HTTP operation remains synchronous and subject to reverse-proxy timeouts; it is not an asynchronous job queue.
   - `PrevTailRunes = 600` (`prev_tail_600`: trailing 600 runes of page `N-1`)
   - `RecentGistsWindow = 5` (`recent_gists`: last 5 non-empty page gists)
   - `RecentNotesWindow = 8` (`recent_notes`: last 8 agronomic notes)
   - `CompressInterval = 20` (`running_understanding` folded every 20 pages, capped at `MaxUnderstandingRunes = 2500`; completed page state is persisted before surfacing any boundary compression error, and trailing notes are folded and saved atomically at end-of-book)
-  - Atomic per-page JSON checkpoint verified by `content_sha256` on resume (`ErrSHA256Mismatch` if input changed without `reset: true`).
+  - Atomic per-page JSON checkpoint verified by `content_sha256` on resume (`ErrSHA256Mismatch` if input changed without `reset: true`). The digest uses a versioned, length-prefixed page encoding, binding page count and boundaries; older digests require explicit `reset: true`. Page-count and completed-page bounds must also match before resume.
 - **Request (`DistillRequest` over HTTP)**:
   ```json
   {
@@ -630,7 +655,7 @@ When `PluginDataAnalysis` matches a structured agricultural statistics query (`i
   }
   ```
 - **Responses**:
-  - `POST` (`DistillationResult`): Returns `book_id`, `book_title`, `crop_domain`, `content_sha256`, `total_pages`, `processed_pages`, `resumed_from_page`, `running_understanding`, `chapter_outlines`, `wiki_draft_pages`, `pages`, `run_page_llm_calls`, `run_compression_llm_calls`, `total_page_llm_calls`, `total_compression_llm_calls`, and `checkpoint_path`.
+  - `POST` (`DistillationResult`): Returns `book_id`, `book_title`, `crop_domain`, `content_sha256`, `total_pages`, `processed_pages`, `resumed_from_page`, `running_understanding`, `chapter_outlines`, `wiki_draft_pages`, `pages`, `run_page_llm_calls`, `run_compression_llm_calls`, `total_page_llm_calls`, and `total_compression_llm_calls`. `checkpoint_path` is omitted.
   - `GET` (`CheckpointState`): Returns `tenant_id`, `book_id`, `book_title`, `crop_domain`, `content_sha256`, `total_pages`, `last_completed_page`, `running_understanding`, `pages`, `notes`, `notes_since_compress`, `page_llm_calls`, `compression_llm_calls`, and `updated_at`.
 
 ---

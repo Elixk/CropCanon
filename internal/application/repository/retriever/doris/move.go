@@ -33,7 +33,7 @@ func (r *dorisRepository) MoveKnowledgeIndices(
 		return fmt.Errorf("invalid embedding dimension")
 	}
 	query := fmt.Sprintf(
-		"UPDATE `%s` SET knowledge_base_id = ?, tag_id = '' WHERE knowledge_base_id = ? AND knowledge_id = ?",
+		"UPDATE `%s` SET knowledge_base_id = ?, tag_id = CASE WHEN tag_id = 'parse_risk' THEN tag_id ELSE '' END WHERE knowledge_base_id = ? AND knowledge_id = ?",
 		r.getTableName(dimension),
 	)
 	_, err := r.db.ExecContext(ctx, query, targetKB, sourceKB, knowledgeID)

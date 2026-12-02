@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Tencent/WeKnora/internal/config"
 	"github.com/Tencent/WeKnora/internal/infrastructure/docparser"
 	"github.com/Tencent/WeKnora/internal/logger"
 	"github.com/Tencent/WeKnora/internal/types"
@@ -46,18 +47,20 @@ type sessionAttachmentLookup interface {
 }
 
 type temporaryDocumentService struct {
-	repo               interfaces.TemporaryDocumentRepository
-	fileService        interfaces.FileService
-	resourceCatalog    interfaces.ResourceCatalog
-	documentReader     interfaces.DocumentReader
-	imageResolver      *docparser.ImageResolver
-	modelService       interfaces.ModelService
-	tenantService      interfaces.TenantService
-	taskEnqueuer       interfaces.TaskEnqueuer
-	sessionAttachments sessionAttachmentLookup
+	requireQualityInspection bool
+	repo                     interfaces.TemporaryDocumentRepository
+	fileService              interfaces.FileService
+	resourceCatalog          interfaces.ResourceCatalog
+	documentReader           interfaces.DocumentReader
+	imageResolver            *docparser.ImageResolver
+	modelService             interfaces.ModelService
+	tenantService            interfaces.TenantService
+	taskEnqueuer             interfaces.TaskEnqueuer
+	sessionAttachments       sessionAttachmentLookup
 }
 
 func NewTemporaryDocumentService(
+	cfg *config.Config,
 	repo interfaces.TemporaryDocumentRepository,
 	fileService interfaces.FileService,
 	resourceCatalog interfaces.ResourceCatalog,
@@ -69,7 +72,8 @@ func NewTemporaryDocumentService(
 	messages interfaces.MessageRepository,
 ) interfaces.TemporaryDocumentService {
 	return &temporaryDocumentService{
-		repo: repo, fileService: fileService, resourceCatalog: resourceCatalog,
+		requireQualityInspection: cfg != nil && strings.EqualFold(cfg.Edition, "cropcanon"),
+		repo:                     repo, fileService: fileService, resourceCatalog: resourceCatalog,
 		documentReader: documentReader, imageResolver: imageResolver,
 		modelService: modelService, tenantService: tenantService, taskEnqueuer: taskEnqueuer,
 		sessionAttachments: messages,

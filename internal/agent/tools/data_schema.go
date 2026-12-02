@@ -81,6 +81,9 @@ func (t *DataSchemaTool) Execute(ctx context.Context, args json.RawMessage) (*ty
 	}
 
 	// Get chunks for the knowledge ID using ChunkRepository
+	if err := checkDocumentQuality(ctx, knowledge, nil); err != nil {
+		return &types.ToolResult{Success: false, Error: err.Error()}, err
+	}
 	// We only need table summary and column chunks
 	chunkTypes := t.targetChunkTypes
 	page := &types.Pagination{
@@ -110,7 +113,15 @@ func (t *DataSchemaTool) Execute(ctx context.Context, args json.RawMessage) (*ty
 	}
 
 	var summaryContent, columnContent string
+	if err := checkDocumentQuality(ctx, knowledge, chunks); err != nil {
+		return &types.ToolResult{Success: false, Error: err.Error()}, err
+	}
+	var evidenceRows []readChunkRow
 	for _, chunk := range chunks {
+		if chunk == nil {
+			continue
+		}
+		evidenceRows = append(evidenceRows, readChunkRow{chunk: chunk})
 		if chunk.ChunkType == types.ChunkTypeTableSummary {
 			summaryContent = chunk.Content
 		} else if chunk.ChunkType == types.ChunkTypeTableColumn {
@@ -131,8 +142,9 @@ func (t *DataSchemaTool) Execute(ctx context.Context, args json.RawMessage) (*ty
 	)
 
 	return &types.ToolResult{
-		Success: true,
-		Output:  output,
+		Success:  true,
+		Output:   output,
+		Evidence: readDocumentEvidence(ctx, knowledge, evidenceRows),
 		Data: map[string]interface{}{
 			"summary": summaryContent,
 			"columns": columnContent,

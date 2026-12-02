@@ -61,7 +61,7 @@
 
 # 非目标
 
-- 不触碰或破坏 `linux5:/data/rag/` 原版 RAGFlow、`linux5:/data/ragflow_v1/`、`mac2` 共存科研进程及本机网络代理配置。
+- 不触碰或破坏 `<private-hostname>:/data/rag/` 原版 RAGFlow、`<private-hostname>:/data/ragflow_v1/`、`mac2` 共存科研进程及本机网络代理配置。
 - 不引入任何 GPL/AGPL 传染代码、Dify/FastGPT 源码或 UI 布局、商用 `ee/` 目录、Sci-Hub/LibGen/Tor/反爬绕过验证码或禁用 TLS 校验的代码。
 - 不在当前父任务中开展前端视觉设计系统与全站 UI 重构（已按 D4 后置至功能全部验收完成后的 UI 专项任务）。
 - 不将含历史主机私密路径的 `ops-local/current-fasion/` 提交至版本库，也不在未获授权前执行 `git push`。
@@ -98,5 +98,5 @@
   - `m6-eval-distill-and-api-freeze`（依赖 `m3`、`m4`、`m5`，覆盖 `A6`）
 - **R1（待随 Shape 最终确认｜原生接缝路线）**：核心领域能力沿 WeKnora Go 接缝原生内化（`internal/cropcanon/` + `chat_pipeline.Plugin`），重解析外置进程边界，非农学高耦合包（`internal/sandbox/`、`internal/im/`）首期通过 `deployment_capabilities` 开关收口不硬删。
 - **R2（待随 Shape 最终确认｜v1 范围取舍）**：`GROBID` 外置适配器、`academic/` 合规学术连接器与 `bookdistill` 长专著蒸馏纳入 v1（M2/M5/M6），`LettuceDetect` 在 M3 预留可插拔 HTTP Hook（默认关闭，按需启用）。
-- **R3（待随 Shape 最终确认｜构建测试载体）**：因本机为 `go1.26.1 windows/386`，M1–M6 完整 64 位 CGO 构建与集成测试统一在 Docker Linux amd64 容器（或 `linux5`）中执行。
+- **R3（待随 Shape 最终确认｜构建测试载体）**：因本机为 `go1.26.1 windows/386`，M1–M6 完整 64 位 CGO 构建与集成测试统一在 Docker Linux amd64 容器（或 `<private-hostname>`）中执行。
 - **R4（待随 Shape 最终确认｜UI 单独接力）**：本父任务 `cropcanon-platform-v1` 聚焦完成 M1–M6 全栈功能闭环并冻结 `docs/api/cropcanon-v1-contract.md` 后归档，随后单独开启走 `design` 工作流的 UI 专项父任务（`cropcanon-ui-v1`）。

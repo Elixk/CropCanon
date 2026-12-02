@@ -1,0 +1,2 @@
+ALTER TABLE messages DROP COLUMN IF EXISTS agristats;
+ALTER TABLE messages DROP COLUMN IF EXISTS verification;

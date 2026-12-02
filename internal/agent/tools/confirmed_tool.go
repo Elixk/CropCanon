@@ -99,6 +99,9 @@ func (t *ConfirmedTool) Execute(ctx context.Context, args json.RawMessage) (*typ
 			var err error
 			if snapshot, snapshotVersion, err = meta.Snapshot(); err != nil {
 				logger.Warnf(ctx, "[Tool][Confirmed] capture run state for approval: %v", err)
+				if collectEvidence(ctx) {
+					return operationFailure("Cannot persist this turn for approval; start a smaller turn."), nil
+				}
 				snapshot = nil
 			}
 		}

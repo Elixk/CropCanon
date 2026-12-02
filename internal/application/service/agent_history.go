@@ -75,6 +75,7 @@ func LoadAgentHistory(
 	sessionID string,
 	tokenBudget int,
 	retainRetrievalHistory bool,
+	observe ...func(*types.Message),
 ) ([]chat.Message, float64, error) {
 	if tokenBudget <= 0 {
 		return []chat.Message{}, 0, nil
@@ -122,6 +123,11 @@ func LoadAgentHistory(
 			replay.budget = tokenBudget - used
 		}
 		for _, msg := range page {
+			for _, observer := range observe {
+				if observer != nil {
+					observer(msg)
+				}
+			}
 			rows = append(rows, replay.track(msg))
 		}
 		reachedStart = len(page) < agentHistoryPageSize

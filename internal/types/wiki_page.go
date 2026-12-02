@@ -1,6 +1,7 @@
 package types
 
 import (
+	"context"
 	"database/sql/driver"
 	"encoding/json"
 	"strings"
@@ -8,6 +9,19 @@ import (
 
 	"gorm.io/gorm"
 )
+
+type wikiContentOnlySearchKey struct{}
+
+// WithWikiContentOnlySearch excludes generated structural indexes before search
+// ranking/limits. Only scoped index navigation may expose their current members.
+func WithWikiContentOnlySearch(ctx context.Context) context.Context {
+	return context.WithValue(ctx, wikiContentOnlySearchKey{}, true)
+}
+
+func WikiContentOnlySearch(ctx context.Context) bool {
+	value, _ := ctx.Value(wikiContentOnlySearchKey{}).(bool)
+	return value
+}
 
 // WikiCategoryMaxDepth is the hard cap on how many folder levels a wiki page's
 // category_path may keep. The ingest prompts intentionally ask the model for at

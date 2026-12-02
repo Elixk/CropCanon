@@ -503,6 +503,8 @@ export interface WikiPromoteSource {
 }
 
 export interface WikiPromoteQARequest {
+  session_id: string
+  message_id: string
   knowledge_base_id: string
   question: string
   title: string
@@ -782,7 +784,7 @@ export function runBookDistill(
   payload: BookDistillRequest,
 ): Promise<{ success: boolean; data: BookDistillResult }> {
   // Never pass checkpoint_dir (rejected with HTTP 400 by backend security guard).
-  return post('/api/v1/cropcanon/book-distill', payload)
+  return post('/api/v1/cropcanon/book-distill', payload, { timeout: 0 })
 }
 
 export function getBookDistillStatus(

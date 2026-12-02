@@ -65,12 +65,13 @@ type AgentStreamHandler struct {
 	sandboxIDLookup SandboxIDLookup
 
 	// State tracking
-	toolApprovals   []types.ToolApprovalRecord
-	knowledgeRefs   []*types.SearchResult
-	finalAnswer     string
-	answerSegments  []*answerSegment     // Per-answer-event-ID accumulation, so superseded preambles can be dropped
-	eventStartTimes map[string]time.Time // Track start time for duration calculation
-	mu              sync.Mutex
+	toolApprovals    []types.ToolApprovalRecord
+	knowledgeRefs    []*types.SearchResult
+	citationsCleared bool
+	finalAnswer      string
+	answerSegments   []*answerSegment     // Per-answer-event-ID accumulation, so superseded preambles can be dropped
+	eventStartTimes  map[string]time.Time // Track start time for duration calculation
+	mu               sync.Mutex
 }
 
 // answerSegment accumulates the streamed content of a single final-answer event
@@ -357,6 +358,8 @@ func (h *AgentStreamHandler) handleToolResult(ctx context.Context, evt event.Eve
 	for k, v := range clientData {
 		metadata[k] = v
 	}
+	// Tool statistics remain in the tool card until the engine selects the
+	// terminal result. A later clarification may invalidate this computation.
 
 	// Append event to stream
 	if err := h.streamManager.AppendEvent(h.ctx, h.sessionID, h.assistantMessageID, interfaces.StreamEvent{
@@ -564,6 +567,9 @@ func (h *AgentStreamHandler) handleReferences(ctx context.Context, evt event.Eve
 
 	h.mu.Lock()
 	defer h.mu.Unlock()
+	if h.citationsCleared {
+		return nil
+	}
 
 	// Extract knowledge references
 	// Try to cast directly to []*types.SearchResult first
@@ -634,15 +640,28 @@ func (h *AgentStreamHandler) handleMemoryRecalled(ctx context.Context, evt event
 // results (rows, auditable SQL, provenance, and ChartSpec) to the SSE stream.
 func (h *AgentStreamHandler) handleAgriStats(_ context.Context, evt event.Event) error {
 	data, ok := evt.Data.(event.AgriStatsData)
-	if !ok || data.Result == nil {
+	if !ok || (data.Result == nil && !data.Clear) {
 		return nil
 	}
+	raw, err := json.Marshal(data.Result)
+	if err != nil {
+		return err
+	}
+	h.mu.Lock()
+	if h.citationsCleared && !data.Clear {
+		h.mu.Unlock()
+		return nil
+	}
+	if h.assistantMessage != nil {
+		h.assistantMessage.AgriStats = types.JSON(raw)
+	}
+	h.mu.Unlock()
 	if err := h.streamManager.AppendEvent(h.ctx, h.sessionID, h.assistantMessageID, interfaces.StreamEvent{
 		ID:        evt.ID,
 		Type:      types.ResponseTypeAgriStats,
 		Done:      false,
 		Timestamp: time.Now(),
-		Data:      map[string]interface{}{"agristats": data.Result},
+		Data:      map[string]interface{}{"agristats": data.Result, "cleared": data.Clear},
 	}); err != nil {
 		logger.GetLogger(h.ctx).Error("Append agristats event to stream failed", "error", err)
 	}
@@ -656,11 +675,22 @@ func (h *AgentStreamHandler) handleVerification(_ context.Context, evt event.Eve
 	if !ok || data.Result == nil {
 		return nil
 	}
+	raw, err := json.Marshal(data.Result)
+	if err != nil {
+		return err
+	}
+	h.mu.Lock()
+	if h.assistantMessage != nil {
+		h.assistantMessage.Verification = types.JSON(raw)
+	}
+	h.mu.Unlock()
 	if data.Abstained || data.CitationsCleared {
 		h.mu.Lock()
+		h.citationsCleared = true
 		h.knowledgeRefs = []*types.SearchResult{}
 		if h.assistantMessage != nil {
 			h.assistantMessage.KnowledgeReferences = types.References{}
+			h.assistantMessage.AgriStats = types.JSON("null")
 		}
 		h.mu.Unlock()
 		if err := h.streamManager.AppendEvent(h.ctx, h.sessionID, h.assistantMessageID, interfaces.StreamEvent{
@@ -944,7 +974,7 @@ func (h *AgentStreamHandler) handleComplete(ctx context.Context, evt event.Event
 		h.assistantMessage.AgentDurationMs = data.TotalDurationMs
 
 		// Update knowledge references if provided
-		if len(data.KnowledgeRefs) > 0 {
+		if len(data.KnowledgeRefs) > 0 && !h.citationsCleared {
 			knowledgeRefs := make([]*types.SearchResult, 0, len(data.KnowledgeRefs))
 			for _, ref := range data.KnowledgeRefs {
 				if sr, ok := ref.(*types.SearchResult); ok {

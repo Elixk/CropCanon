@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -230,6 +231,7 @@ func TestAcademicConnector_OpenAlexCrossRefDedupFakePDFAndCursor(t *testing.T) {
 		},
 	}
 
+	routeAcademicFixture(t, conn, dsCfg, srv)
 	if err := conn.Validate(context.Background(), dsCfg); err != nil {
 		t.Fatalf("Validate failed: %v", err)
 	}
@@ -417,6 +419,7 @@ func TestAcademicConnector_JournalRSSRetryAfterAndCascadingDedup(t *testing.T) {
 		},
 	}
 
+	routeAcademicFixture(t, conn, dsCfg, srv)
 	if err := conn.Validate(context.Background(), dsCfg); err != nil {
 		t.Fatalf("Validate journal_rss config failed: %v", err)
 	}
@@ -599,6 +602,7 @@ func TestAcademicConnector_SemanticScholarEuropePMCArXivUnpaywallAndUTF16PDF(t *
 		},
 	}
 
+	routeAcademicFixture(t, conn, dsCfg, srv)
 	if err := conn.Validate(context.Background(), dsCfg); err != nil {
 		t.Fatalf("Validate failed: %v", err)
 	}
@@ -695,5 +699,72 @@ func TestAcademicConnector_SSRFValidationRejectsPrivateLoopbackAndMetadataTarget
 
 	if _, err := conn.doGETWithRetryAfter(context.Background(), "http://169.254.169.254/latest/meta-data/"); err == nil {
 		t.Fatal("expected runtime doGETWithRetryAfter to block link-local metadata SSRF URL")
+	}
+}
+
+// Rewrite only the transport of official metadata URLs. Production validates
+// the same official origin as a real request; no insecure test mode is shipped.
+type fixtureRoundTripper func(*http.Request) (*http.Response, error)
+
+func (f fixtureRoundTripper) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+func routeAcademicFixture(t *testing.T, conn *Connector, cfg *types.DataSourceConfig, server *httptest.Server) {
+	t.Helper()
+	bases, ok := cfg.Settings["endpoint_base_url"].(map[string]string)
+	if !ok {
+		return
+	}
+	local, err := url.Parse(server.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hosts := make(map[string]bool)
+	for platform, base := range bases {
+		host := academicEndpointHost(platform)
+		if host == "" {
+			continue
+		}
+		u, err := url.Parse(base)
+		if err != nil {
+			t.Fatal(err)
+		}
+		u.Scheme, u.Host = "https", host
+		hosts[host] = true
+		bases[platform] = u.String()
+	}
+	// The metadata transport is wholly local; avoid resolving official names
+	// through the host's DNS/proxy. This is test-scoped, restored before other
+	// SSRF tests, and does not add any production exception.
+	oldWhitelist := os.Getenv("SSRF_WHITELIST")
+	whitelist := oldWhitelist
+	for host := range hosts {
+		whitelist += "," + host
+	}
+	t.Setenv("SSRF_WHITELIST", whitelist)
+	utils.ResetSSRFWhitelistForTest()
+	t.Cleanup(func() { _ = os.Setenv("SSRF_WHITELIST", oldWhitelist); utils.ResetSSRFWhitelistForTest() })
+	transport := server.Client().Transport
+	conn.httpClient = &http.Client{Transport: fixtureRoundTripper(func(r *http.Request) (*http.Response, error) {
+		cloned := r.Clone(r.Context())
+		u := *r.URL
+		cloned.URL = &u
+		if hosts[u.Host] {
+			cloned.URL.Scheme, cloned.URL.Host = local.Scheme, local.Host
+			cloned.Host = local.Host
+		}
+		return transport.RoundTrip(cloned)
+	})}
+}
+
+func TestMetadataEndpointCannotImpersonateOfficialPlatform(t *testing.T) {
+	for _, endpoint := range []string{"https://example.org/works", "https://api.openalex.org.example.org/works", "http://api.openalex.org/works"} {
+		if err := validateAcademicEndpoint(PlatformOpenAlex, endpoint); err == nil {
+			t.Fatalf("accepted %s", endpoint)
+		}
+	}
+}
+func TestUnidentifiedPDFRemainsUnverified(t *testing.T) {
+	_, status, err := VerifyOAPDF([]byte("%PDF-1.7\n1 0 obj << /Type /Catalog >> endobj\n%%EOF"), "Sugarcane nitrogen uptake", "10.1234/example")
+	if err != nil || status != PDFVerifyStatusNotChecked {
+		t.Fatalf("status=%s err=%v", status, err)
 	}
 }

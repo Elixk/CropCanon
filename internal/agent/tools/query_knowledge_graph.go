@@ -5,10 +5,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
 
+	"github.com/Tencent/WeKnora/internal/cropcanon/quarantine"
 	"github.com/Tencent/WeKnora/internal/types"
 	"github.com/Tencent/WeKnora/internal/types/interfaces"
 	"github.com/Tencent/WeKnora/internal/utils"
@@ -37,6 +39,8 @@ type QueryKnowledgeGraphInput struct {
 
 // QueryKnowledgeGraphTool queries the knowledge graph for entities and relationships
 type QueryKnowledgeGraphTool struct {
+	excludeDocs []string
+	excludeTags []string
 	BaseTool
 	knowledgeService      interfaces.KnowledgeBaseService
 	scopeKnowledgeService interfaces.KnowledgeService
@@ -44,6 +48,14 @@ type QueryKnowledgeGraphTool struct {
 	scopeEnforced         bool
 	graphRepo             interfaces.RetrieveGraphRepository
 	chunkRepo             interfaces.ChunkRepository
+}
+
+func (t *QueryKnowledgeGraphTool) WithCropCanon(cm *types.ChatManage) *QueryKnowledgeGraphTool {
+	if cm != nil {
+		t.excludeDocs = slices.Clone(cm.ExcludeKnowledgeIDs)
+		t.excludeTags = slices.Clone(cm.ExcludeTagIDs)
+	}
+	return t
 }
 
 // WithGraph lets the tool query the graph store for entities and relations.
@@ -295,6 +307,9 @@ func (t *QueryKnowledgeGraphTool) Execute(ctx context.Context, args json.RawMess
 
 	searchParams := types.SearchParams{
 		QueryText:             query,
+		AuditMode:             types.AuditModeFromContext(ctx),
+		ExcludeKnowledgeIDs:   t.excludeDocs,
+		ExcludeTagIDs:         t.excludeTags,
 		MatchCount:            10,
 		SkipContextEnrichment: true,
 	}
@@ -603,6 +618,12 @@ func (t *QueryKnowledgeGraphTool) Execute(ctx context.Context, args json.RawMess
 		Success: true,
 		Output:  output,
 		Data:    data,
+		Evidence: func() []*types.SearchResult {
+			if collectEvidence(ctx) {
+				return allResults
+			}
+			return nil
+		}(),
 	}, nil
 }
 
@@ -723,7 +744,8 @@ func (t *QueryKnowledgeGraphTool) graphEvidenceBatch(
 	byID := make(map[string]*types.Chunk, len(chunks))
 	knowledgeIDs := make([]string, 0, len(chunks))
 	for _, c := range chunks {
-		if c != nil && c.KnowledgeBaseID == kbID && c.IsEnabled {
+		if c != nil && c.KnowledgeBaseID == kbID && c.IsEnabled &&
+			(types.AuditModeFromContext(ctx) || c.TagID != types.DefaultParseRiskTagID) && !slices.Contains(t.excludeDocs, c.KnowledgeID) {
 			byID[c.ID] = c
 			knowledgeIDs = append(knowledgeIDs, c.KnowledgeID)
 		}
@@ -774,7 +796,8 @@ func (t *QueryKnowledgeGraphTool) graphEvidenceResults(
 	}
 	byID := make(map[string]*types.Chunk, len(chunks))
 	for _, chunk := range chunks {
-		if chunk != nil && chunk.KnowledgeBaseID == kbID && chunk.IsEnabled {
+		if chunk != nil && chunk.KnowledgeBaseID == kbID && chunk.IsEnabled &&
+			(types.AuditModeFromContext(ctx) || chunk.TagID != types.DefaultParseRiskTagID) && !slices.Contains(t.excludeDocs, chunk.KnowledgeID) {
 			byID[chunk.ID] = chunk
 		}
 	}
@@ -811,7 +834,7 @@ func (t *QueryKnowledgeGraphTool) knowledgeTitles(ctx context.Context, ids []str
 		return nil, fmt.Errorf("failed to load documents: %w", err)
 	}
 	for _, k := range knowledges {
-		if k != nil {
+		if k != nil && !slices.Contains(t.excludeDocs, k.ID) && (types.AuditModeFromContext(ctx) || !quarantine.EvaluateFromReadMetadata(k.GetMetadata()).ParseRisk) {
 			titles[k.ID] = k.Title
 		}
 	}

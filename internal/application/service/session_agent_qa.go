@@ -202,6 +202,9 @@ func (s *sessionService) AgentQA(
 		}
 
 		if rerankModelID != "" {
+			if agentConfig.CropCanon != nil {
+				agentConfig.CropCanon.RerankModelID = rerankModelID
+			}
 			rerankModel, err = s.modelService.GetRerankModel(ctx, rerankModelID)
 			if err != nil {
 				logger.Warnf(ctx, "Failed to get rerank model: %v", err)
@@ -223,6 +226,7 @@ func (s *sessionService) AgentQA(
 		budget := agent.HistoryTokenBudget(agentConfig)
 		llmContext, agentConfig.ContextTokenScale, err = LoadAgentHistory(
 			ctx, s.messageRepo, sessionID, budget, agentConfig.RetainRetrievalHistory,
+			func(msg *types.Message) { seedAgentCitationHistory(agentConfig.CropCanon, msg) },
 		)
 		if err != nil {
 			logger.Warnf(ctx, "Failed to load agent history from DB: %v, continuing without history", err)
@@ -317,6 +321,10 @@ func (s *sessionService) AgentQA(
 	)
 	if err != nil {
 		logger.Errorf(ctx, "Failed to create agent engine: %v", err)
+		return err
+	}
+
+	if err := s.installAgentAnswerPolicy(engine, agentConfig, eventBus); err != nil {
 		return err
 	}
 
@@ -486,7 +494,9 @@ func composeAgentImageQuery(
 // resumableAgentRequest keeps the durable part of req needed to rebuild the
 // run elsewhere. Session, attachments and images are reloaded from storage.
 func resumableAgentRequest(ctx context.Context, req *types.QARequest) types.ResumableAgentRequest {
+	opts, _ := types.QARuntimeOptionsFromContext(ctx)
 	r := types.ResumableAgentRequest{
+		RuntimeOptions:      opts,
 		ActingVia:           types.ActingViaFromContext(ctx),
 		Query:               req.Query,
 		SummaryModelID:      req.SummaryModelID,
@@ -657,7 +667,15 @@ func (s *sessionService) buildAgentConfig(
 	if err != nil {
 		return nil, fmt.Errorf("build search targets: %w", err)
 	}
+	if err := s.authorizeAuditTargets(ctx, searchTargets); err != nil {
+		return nil, err
+	}
+
 	agentConfig.SearchTargets = searchTargets
+	if err := s.routeAgentCropCanon(ctx, req, agentConfig); err != nil {
+		return nil, err
+	}
+	searchTargets = agentConfig.SearchTargets
 	if !req.SharedAgentReadOnly {
 		roleEnforced := s.cfg != nil && s.cfg.Tenant.IsRBACEnforced()
 		agentConfig.WritableKBIDs = kbWritableIDs(ctx, s.kbShareService, searchTargets, roleEnforced)

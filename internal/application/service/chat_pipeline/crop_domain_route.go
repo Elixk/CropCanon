@@ -3,6 +3,7 @@ package chatpipeline
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"slices"
 	"strings"
@@ -82,7 +83,7 @@ func (p *PluginDomainRoute) OnEvent(
 	}
 
 	// Narrow KnowledgeBaseIDs when present.
-	if len(chatManage.KnowledgeBaseIDs) > 0 && len(decision.SelectedKBIDs) > 0 {
+	if len(chatManage.KnowledgeBaseIDs) > 0 {
 		filteredKBs := make([]string, 0, len(chatManage.KnowledgeBaseIDs))
 		for _, id := range chatManage.KnowledgeBaseIDs {
 			if _, ok := selectedSet[id]; ok {
@@ -93,7 +94,7 @@ func (p *PluginDomainRoute) OnEvent(
 	}
 
 	// Narrow SearchTargets and strip excluded superseded/quarantined KnowledgeIDs.
-	if len(chatManage.SearchTargets) > 0 && len(decision.SelectedKBIDs) > 0 {
+	if len(chatManage.SearchTargets) > 0 {
 		filteredTargets := make(types.SearchTargets, 0, len(chatManage.SearchTargets))
 		for _, t := range chatManage.SearchTargets {
 			if t == nil {
@@ -111,7 +112,7 @@ func (p *PluginDomainRoute) OnEvent(
 						keptDocs = append(keptDocs, kid)
 					}
 				}
-				if t.Type == types.SearchTargetTypeKnowledge && len(keptDocs) == 0 {
+				if len(keptDocs) == 0 {
 					continue
 				}
 				t.KnowledgeIDs = keptDocs
@@ -119,6 +120,23 @@ func (p *PluginDomainRoute) OnEvent(
 			filteredTargets = append(filteredTargets, t)
 		}
 		chatManage.SearchTargets = filteredTargets
+		chatManage.KnowledgeBaseIDs = filteredTargets.GetAllKnowledgeBaseIDs()
+		if len(filteredTargets) == 0 {
+			chatManage.KnowledgeIDs = nil
+			chatManage.DomainRouteDecision = &decision
+			if !chatManage.WebSearchEnabled {
+				return ErrSearchNothing
+			}
+		}
+	}
+
+	// Explicit document-only selections must also obey an empty crop route.
+	if len(decision.SelectedKBIDs) == 0 && len(candidateKBIDs) > 0 {
+		chatManage.KnowledgeIDs = nil
+		chatManage.DomainRouteDecision = &decision
+		if !chatManage.WebSearchEnabled {
+			return ErrSearchNothing
+		}
 	}
 
 	// Merge ExcludeTagIDs and ExcludeKnowledgeIDs onto ChatManage.
@@ -244,11 +262,29 @@ func (p *PluginDomainRoute) loadDocDescriptors(
 				ID:              k.ID,
 				KnowledgeBaseID: k.KnowledgeBaseID,
 				Title:           k.Title,
-				Metadata:        k.GetMetadata(),
+				Metadata:        cropRoutingMetadata(k),
 			})
 		}
 	}
 	return docs
+}
+
+// Only routing metadata is merged; parser-owned quality fields cannot be
+// overridden by user-editable custom metadata.
+func cropRoutingMetadata(k *types.Knowledge) map[string]string {
+	metadata := k.GetMetadata()
+	if metadata == nil {
+		metadata = make(map[string]string)
+	}
+	var custom map[string]any
+	if json.Unmarshal(k.CustomMetadata, &custom) == nil {
+		for _, key := range []string{"version_status", "version_year", "publish_year", "crop_domain"} {
+			if value, ok := custom[key]; ok {
+				metadata[key] = fmt.Sprint(value)
+			}
+		}
+	}
+	return metadata
 }
 
 func mergeUniqueStrings(base, extra []string) []string {

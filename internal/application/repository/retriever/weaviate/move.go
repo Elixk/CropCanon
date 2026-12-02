@@ -4,6 +4,7 @@ package weaviate
 import (
 	"context"
 	"fmt"
+	"github.com/Tencent/WeKnora/internal/types"
 
 	"github.com/weaviate/weaviate-go-client/v5/weaviate/filters"
 	"github.com/weaviate/weaviate-go-client/v5/weaviate/graphql"
@@ -24,7 +25,7 @@ func (w *weaviateRepository) MoveKnowledgeIndices(
 	seen := make(map[string]bool)
 	for {
 		result, err := w.client.GraphQL().Get().WithClassName(collection).WithWhere(where).WithLimit(100).
-			WithFields(graphql.Field{Name: "_additional", Fields: []graphql.Field{{Name: "id"}}}).
+			WithFields(graphql.Field{Name: "_additional", Fields: []graphql.Field{{Name: "id"}}}, graphql.Field{Name: fieldTagID}).
 			Do(ctx)
 		if err != nil {
 			return err
@@ -44,6 +45,7 @@ func (w *weaviateRepository) MoveKnowledgeIndices(
 			return nil
 		}
 		var ids []string
+		tags := make(map[string]string)
 		for _, row := range rows {
 			data, ok := row.(map[string]interface{})
 			if !ok {
@@ -61,6 +63,9 @@ func (w *weaviateRepository) MoveKnowledgeIndices(
 				return fmt.Errorf("move indices made no progress for %s", id)
 			}
 			seen[id] = true
+			if data[fieldTagID] == types.DefaultParseRiskTagID {
+				tags[id] = types.DefaultParseRiskTagID
+			}
 			ids = append(ids, id)
 		}
 		// Drain the first filtered page; after+where is unsupported by Weaviate.
@@ -68,7 +73,7 @@ func (w *weaviateRepository) MoveKnowledgeIndices(
 		// follow-up query proves completion, including after partial-page updates.
 		for _, id := range ids {
 			if err := w.client.Data().Updater().WithClassName(collection).WithID(id).WithMerge().
-				WithProperties(map[string]interface{}{fieldKnowledgeBaseID: targetKB, fieldTagID: ""}).
+				WithProperties(map[string]interface{}{fieldKnowledgeBaseID: targetKB, fieldTagID: tags[id]}).
 				Do(ctx); err != nil {
 				return err
 			}

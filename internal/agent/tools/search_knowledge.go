@@ -122,6 +122,18 @@ type SearchKnowledgeTool struct {
 	// contextImages attaches the images of results found by an image's own
 	// vector, for a model that can see them; see WithContextImages.
 	contextImages bool
+	expand        func(context.Context, string, types.SearchTargets, []*types.SearchResult) ([]*types.SearchResult, bool)
+	excludeTags   []string
+	excludeDocs   []string
+}
+
+func (t *SearchKnowledgeTool) WithCropCanon(cm *types.ChatManage, expand func(context.Context, string, types.SearchTargets, []*types.SearchResult) ([]*types.SearchResult, bool)) *SearchKnowledgeTool {
+	t.expand = expand
+	if cm != nil {
+		t.excludeTags = append([]string(nil), cm.ExcludeTagIDs...)
+		t.excludeDocs = append([]string(nil), cm.ExcludeKnowledgeIDs...)
+	}
+	return t
 }
 
 // WithContextImages attaches to the result the images of the results that
@@ -268,6 +280,25 @@ func (t *SearchKnowledgeTool) Execute(ctx context.Context, args json.RawMessage)
 		return &types.ToolResult{Success: false, Output: msg, Error: msg}, nil
 	}
 
+	multiHopAttempted := false
+	if t.expand != nil && mode == SearchModeHybrid && len(allResults) > 0 {
+		hits := make([]*types.SearchResult, 0, len(allResults))
+		seen := map[string]bool{}
+		for _, r := range allResults {
+			if r != nil {
+				hits = append(hits, r.SearchResult)
+				seen[r.ID] = true
+			}
+		}
+		expanded, attempted := t.expand(ctx, query, searchTargets, hits)
+		multiHopAttempted = attempted
+		for _, r := range expanded {
+			if r != nil && !seen[r.ID] {
+				seen[r.ID] = true
+				allResults = append(allResults, &searchResultWithMeta{SearchResult: r, KnowledgeBaseID: r.KnowledgeBaseID, KnowledgeBaseType: kbTypeMap[r.KnowledgeBaseID], SourceQuery: query, QueryType: SearchModeKeyword})
+			}
+		}
+	}
 	deduplicated := t.deduplicateResultsForRerank(allResults)
 
 	ranked := deduplicated
@@ -330,6 +361,17 @@ func (t *SearchKnowledgeTool) Execute(ctx context.Context, args json.RawMessage)
 	}
 
 	result, omitted := t.formatWithinBudget(ctx, final, kbIDs, query, mode)
+	if multiHopAttempted {
+		result.Data["multi_hop_attempted"] = true
+	}
+	for _, r := range final[:len(final)-omitted] {
+		if !collectEvidence(ctx) {
+			break
+		}
+		copySource := *r.SearchResult
+		copySource.KnowledgeBaseID = r.KnowledgeBaseID
+		result.Evidence = append(result.Evidence, &copySource)
+	}
 	if omitted > 0 {
 		result.Data["omitted_for_budget"] = omitted
 	}
@@ -759,6 +801,8 @@ func (t *SearchKnowledgeTool) concurrentSearchByTargets(
 						VectorThreshold:      vectorThreshold,
 						KeywordThreshold:     keywordThreshold,
 						AuditMode:            types.AuditModeFromContext(ctx),
+						ExcludeTagIDs:        t.excludeTags,
+						ExcludeKnowledgeIDs:  t.excludeDocs,
 						DisableVectorMatch:   usedMode == SearchModeKeyword,
 						DisableKeywordsMatch: usedMode == SearchModeSemantic,
 						// Neighbor, parent and related chunks came back as
@@ -798,6 +842,8 @@ func (t *SearchKnowledgeTool) concurrentSearchByTargets(
 						TagIDs:               st.TagIDs,
 						ScopeTagIDs:          st.ScopeTagIDs,
 						AuditMode:            types.AuditModeFromContext(ctx),
+						ExcludeTagIDs:        t.excludeTags,
+						ExcludeKnowledgeIDs:  t.excludeDocs,
 						DisableVectorMatch:   usedMode == SearchModeKeyword,
 						DisableKeywordsMatch: usedMode == SearchModeSemantic,
 						// Neighbor, parent and related chunks came back as
@@ -1035,7 +1081,8 @@ func (t *SearchKnowledgeTool) formatOutput(
 	}
 	if len(results) == 0 {
 		return &types.ToolResult{
-			Success: true,
+			NoSourceContent: true,
+			Success:         true,
 			Output: fmt.Sprintf("No matching chunks for %q (mode=%s) in %d knowledge base(s).",
 				query, mode, len(kbsToSearch)),
 			Data: data,

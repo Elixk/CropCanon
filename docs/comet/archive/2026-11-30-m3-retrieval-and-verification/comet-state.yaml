@@ -115,7 +115,7 @@ verification:
           truncated: false
         - text: -Command
           truncated: false
-        - text: git archive --format=tar HEAD | ssh -o BatchMode=yes linux5 'docker run
+        - text: git archive --format=tar HEAD | ssh -o BatchMode=yes <private-hostname> 'docker run
             --rm -i -e CGO_ENABLED=1 -e GOPROXY=https://goproxy.cn,direct -v
             cropcanon_gomod:/go/pkg/mod -v
             cropcanon_gocache:/root/.cache/go-build
@@ -141,7 +141,7 @@ verification:
           truncated: false
         - text: -Command
           truncated: false
-        - text: git archive --format=tar HEAD | ssh -o BatchMode=yes linux5 'docker run
+        - text: git archive --format=tar HEAD | ssh -o BatchMode=yes <private-hostname> 'docker run
             --rm -i -e CGO_ENABLED=1 -e GOPROXY=https://goproxy.cn,direct -v
             cropcanon_gomod:/go/pkg/mod -v
             cropcanon_gocache:/root/.cache/go-build

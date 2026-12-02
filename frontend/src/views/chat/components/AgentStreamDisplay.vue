@@ -271,7 +271,7 @@
                     class="action-details">
                     <BrowserToolDetails v-if="event.tool_name === 'local_browser'" :event="event" />
                     <div v-else-if="resolveToolDisplayType(event)" class="tool-result-wrapper">
-                      <ToolResultRenderer :display-type="resolveToolDisplayType(event)" :tool-name="event.tool_name" :tool-data="event.tool_data"
+                      <ToolResultRenderer :answer-agri-stats="session?.agristats" :display-type="resolveToolDisplayType(event)" :tool-name="event.tool_name" :tool-data="event.tool_data"
                         :output="toolResultOutput(event)" :arguments="event.arguments" :success="event.success" />
                     </div>
                     <div v-else-if="event.output" class="tool-output-wrapper">
@@ -672,7 +672,7 @@
                   class="action-details">
                   <BrowserToolDetails v-if="event.tool_name === 'local_browser'" :event="event" />
                     <div v-else-if="resolveToolDisplayType(event)" class="tool-result-wrapper">
-                    <ToolResultRenderer :display-type="resolveToolDisplayType(event)" :tool-name="event.tool_name" :tool-data="event.tool_data"
+                    <ToolResultRenderer :answer-agri-stats="session?.agristats" :display-type="resolveToolDisplayType(event)" :tool-name="event.tool_name" :tool-data="event.tool_data"
                       :output="toolResultOutput(event)" :arguments="event.arguments" :success="event.success" />
                   </div>
 
@@ -770,6 +770,8 @@
     :preview-index="artifactPreviewIndex"
   />
   <PromoteWikiModal
+    :session-id="sessionIdForArtifacts"
+    :message-id="messageIdForArtifacts"
     v-if="!embeddedMode && !artifactsInDrawer && session?.verification?.status === 'supported' && !session?.verification?.abstained"
     v-model:visible="promoteWikiOpen"
     :question="userQuery"
@@ -1406,6 +1408,7 @@ const {
   scheduleClose: scheduleCitationClose,
 } = useChatCitationPopover(rootElement, {
   getKnowledgeReferences: () => props.session?.knowledge_references,
+    messageId: () => persistedAssistantId(props.session) || String(props.session?.id || ''),
   embedChannelId: () => (props.embeddedMode ? props.embedChannelId : undefined),
   embedToken: () => (props.embeddedMode ? props.embedToken : undefined),
   sessionId: () => props.sessionId,
@@ -2795,7 +2798,7 @@ const onRootClick = (e: Event) => {
     const slug = wikiEl.getAttribute('data-slug');
 
     // Determine the relevant KB ID
-    const kbId = getKbIdForWiki(slug || '');
+    const kbId = wikiEl.getAttribute('data-kb-id') || getKbIdForWiki(slug || '');
 
     if (kbId && slug) {
       openWikiDrawer(kbId, slug);
@@ -2891,7 +2894,7 @@ const onRootKeydown = (e: KeyboardEvent) => {
       e.preventDefault();
       const slug = wikiEl.getAttribute('data-slug');
 
-      const kbId = getKbIdForWiki(slug || '');
+      const kbId = wikiEl.getAttribute('data-kb-id') || getKbIdForWiki(slug || '');
 
       if (kbId && slug) {
         openWikiDrawer(kbId, slug);

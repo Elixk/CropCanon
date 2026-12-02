@@ -388,7 +388,7 @@ func (p pendingWikiPage) render(body string) string {
 //
 // It returns the joined output plus the slugs whose body was trimmed and the
 // slugs that were not rendered at all.
-func renderWikiPagesWithinBudget(pages []pendingWikiPage, budget int) (string, []string, []string) {
+func renderWikiPagesWithinBudget(pages []pendingWikiPage, budget int, capture ...func(pendingWikiPage, string)) (string, []string, []string) {
 	if len(pages) == 0 {
 		return "", nil, nil
 	}
@@ -410,6 +410,11 @@ func renderWikiPagesWithinBudget(pages []pendingWikiPage, budget int) (string, [
 
 	usable := budget - wikiBudgetReserve
 	if usable <= 0 || total <= usable {
+		for _, p := range pages {
+			for _, sink := range capture {
+				sink(p, p.body)
+			}
+		}
 		return strings.Join(rendered, separator), nil, nil
 	}
 
@@ -436,11 +441,17 @@ func renderWikiPagesWithinBudget(pages []pendingWikiPage, budget int) (string, [
 	for i := 0; i < keep; i++ {
 		if caps[i] >= bodySizes[i] {
 			outputs[i] = rendered[i]
+			for _, sink := range capture {
+				sink(pages[i], pages[i].body)
+			}
 			continue
 		}
 		body := "(body omitted: output budget exhausted)"
 		if caps[i] > 0 {
 			body = TruncateToolOutput(pages[i].body, caps[i])
+			for _, sink := range capture {
+				sink(pages[i], body)
+			}
 		}
 		outputs[i] = pages[i].render(body)
 		truncated = append(truncated, pages[i].page.Slug)
@@ -515,12 +526,18 @@ func (t *wikiReadPageTool) Execute(ctx context.Context, args json.RawMessage) (*
 	// would otherwise be rendered twice and spend budget a distinct page needs.
 	slugsToFetch = dedupNonEmptyStrings(slugsToFetch)
 
+	if len(slugsToFetch) > 50 {
+		return &types.ToolResult{Success: false, Error: "at most 50 Wiki pages may be read per call"}, nil
+	}
 	if len(slugsToFetch) == 0 {
 		return &types.ToolResult{Success: false, Error: "Missing 'slugs' parameter"}, nil
 	}
 
 	var pending []pendingWikiPage
 	var errs []string
+	var replayEvidence []*types.SearchResult
+	indexLookupBudget := 100
+	pageLookupBudget := 200
 	// Per-slug list of KB IDs where the slug was found. A slug may exist in
 	// multiple KBs when the agent has several wiki KBs in scope.
 	foundKBs := make(map[string][]string)
@@ -535,7 +552,8 @@ func (t *wikiReadPageTool) Execute(ctx context.Context, args json.RawMessage) (*
 			// Past the cap the slug alone is enough: the model can always read
 			// a neighbour explicitly, whereas an unbounded link section costs
 			// one query per entry and crowds out the bodies actually requested.
-			if inlined >= wikiMaxLinkSummaries {
+			_, cropCanon := ctx.Value(excludedDocumentsKey{}).([]string)
+			if cropCanon || collectEvidence(ctx) || inlined >= wikiMaxLinkSummaries {
 				descs = append(descs, fmt.Sprintf("[[%s]]", s))
 				continue
 			}
@@ -600,11 +618,34 @@ func (t *wikiReadPageTool) Execute(ctx context.Context, args json.RawMessage) (*
 		// without overflowing its context window — the explicit hint
 		// steers the model to wiki_search for deeper exploration.
 		if page.PageType == types.WikiPageTypeIndex {
+			if collectEvidence(ctx) {
+				proof := wikiPageEvidence(page, kbID, "")
+				proof.KnowledgeTitle = "Wiki index"
+				proof.Metadata["index_navigation_version"] = "2"
+				replayEvidence = append(replayEvidence, proof)
+				// Legacy index content, links and metadata are unbound aggregate
+				// summaries. Do not retain them on a failed directory lookup.
+				copyPage := *page
+				copyPage.Title, copyPage.Summary = "Wiki index", ""
+				copyPage.Aliases = nil
+				copyPage.InLinks, copyPage.OutLinks, copyPage.SourceRefs = nil, nil, nil
+				copyPage.Content = "Use wiki_search for scoped page discovery."
+				resolved.page, resolved.body = &copyPage, copyPage.Content
+				resolved.outLinks, resolved.inLinks, resolved.sources = nil, nil, nil
+			}
 			if overview, err := t.wikiService.GetIndexView(ctx, kbID, nil, wikiIndexAgentTopK, ""); err == nil && overview != nil {
+				if collectEvidence(ctx) {
+					var proofs []*types.SearchResult
+					overview, proofs = scopedWikiIndex(ctx, overview, kbID, t.scopes, t.wikiService, t.knowledgeService, &indexLookupBudget)
+					replayEvidence = append(replayEvidence, proofs...)
+				}
 				resolved.body = renderIndexOverviewForAgent(overview)
 				for _, group := range overview.Groups {
 					for _, item := range group.Items {
 						t.routes.remember(item.Slug, kbID)
+						if collectEvidence(ctx) {
+							foundKBs[item.Slug] = dedupNonEmptyStrings(append(foundKBs[item.Slug], kbID))
+						}
 					}
 				}
 			}
@@ -641,6 +682,11 @@ func (t *wikiReadPageTool) Execute(ctx context.Context, args json.RawMessage) (*
 				if kbID == "" {
 					continue
 				}
+				if pageLookupBudget <= 0 {
+					errs = append(errs, "Wiki page lookup budget exceeded; request fewer pages or knowledge bases")
+					return
+				}
+				pageLookupBudget--
 				page, err := t.wikiService.GetPageBySlug(ctx, kbID, slug)
 				if err != nil {
 					if !errors.Is(err, repository.ErrWikiPageNotFound) {
@@ -665,6 +711,7 @@ func (t *wikiReadPageTool) Execute(ctx context.Context, args json.RawMessage) (*
 				// Apply server-enforced source-document / tag scope (silent; never
 				// exposed to the model as a tool argument).
 				passesScope, scopeErr := pagePassesWikiScope(ctx, page, sc, fetchTags)
+				passesScope = passesScope && wikiSourceAvailable(ctx, page, t.knowledgeService)
 				if scopeErr != nil {
 					errs = append(errs, fmt.Sprintf("Failed to validate wiki scope for '%s' in KB %s: %v", slug, actualKBID, scopeErr))
 					continue
@@ -679,11 +726,13 @@ func (t *wikiReadPageTool) Execute(ctx context.Context, args json.RawMessage) (*
 					kbID string
 				}{page, actualKBID})
 				t.routes.rememberPage(page, actualKBID)
-				foundKBs[slug] = append(foundKBs[slug], actualKBID)
+				foundKBs[slug] = dedupNonEmptyStrings(append(foundKBs[slug], actualKBID))
 				// Also register the page's neighbours so that when the model
 				// echoes a link like `[[summary/xyz]]` from this page's body,
 				// the frontend can resolve it to the same KB without guessing.
-				registerLinkedSlugs(foundKBs, page, actualKBID)
+				if !collectEvidence(ctx) || page.PageType != types.WikiPageTypeIndex {
+					registerLinkedSlugs(foundKBs, page, actualKBID)
+				}
 				t.mu.Lock()
 				t.seenLinks[seenLinkKey(actualKBID, slug)] = true
 				t.mu.Unlock()
@@ -715,7 +764,12 @@ func (t *wikiReadPageTool) Execute(ctx context.Context, args json.RawMessage) (*
 		return &types.ToolResult{Success: false, Error: strings.Join(errs, "; ")}, nil
 	}
 
-	finalOutput, truncatedSlugs, omittedSlugs := renderWikiPagesWithinBudget(pending, OutputBudget(ctx))
+	var evidence []*types.SearchResult
+	finalOutput, truncatedSlugs, omittedSlugs := renderWikiPagesWithinBudget(pending, OutputBudget(ctx), func(p pendingWikiPage, body string) {
+		if collectEvidence(ctx) && p.page.PageType != types.WikiPageTypeIndex && strings.TrimSpace(body) != "" {
+			evidence = append(evidence, wikiPageEvidence(p.page, p.kbID, body))
+		}
+	})
 	if len(omittedSlugs) > 0 {
 		finalOutput += fmt.Sprintf(
 			"\n\n<omitted_pages reason=\"output budget exceeded\">\n%s\n</omitted_pages>"+
@@ -738,8 +792,10 @@ func (t *wikiReadPageTool) Execute(ctx context.Context, args json.RawMessage) (*
 	}
 
 	return &types.ToolResult{
-		Success: true,
-		Output:  finalOutput,
+		Success:        true,
+		Output:         finalOutput,
+		Evidence:       evidence,
+		ReplayEvidence: replayEvidence,
 		Data: map[string]interface{}{
 			"found_kbs":       foundKBs,
 			"ambiguous_slugs": ambiguous,
@@ -831,6 +887,9 @@ func (t *wikiSearchTool) Execute(ctx context.Context, args json.RawMessage) (*ty
 	queriesToRun = append(queriesToRun, parseStringOrArray(params.Queries)...)
 	queriesToRun = dedupNonEmptyStrings(queriesToRun)
 
+	if len(queriesToRun) > 10 {
+		return &types.ToolResult{Success: false, Error: "at most 10 Wiki queries may be searched per call"}, nil
+	}
 	if len(queriesToRun) == 0 {
 		return &types.ToolResult{Success: false, Error: "Missing 'query' parameter"}, nil
 	}
@@ -874,6 +933,7 @@ func (t *wikiSearchTool) Execute(ctx context.Context, args json.RawMessage) (*ty
 	}
 
 	var allOutputs []string
+	var evidence []*types.SearchResult
 	var searchErrors []string
 	successfulSearchCalls := 0
 	// Per-slug list of KB IDs that produced a match. Multiple KBs may share a
@@ -889,6 +949,7 @@ func (t *wikiSearchTool) Execute(ctx context.Context, args json.RawMessage) (*ty
 		fetchTags = t.knowledgeService.GetKnowledgeTags
 	}
 
+	totalHits := 0
 	for _, query := range queriesToRun {
 		var allHits []searchHit
 		filteredCount := 0
@@ -897,6 +958,9 @@ func (t *wikiSearchTool) Execute(ctx context.Context, args json.RawMessage) (*ty
 			return &types.ToolResult{Success: false, Error: perr.Error()}, nil
 		}
 		for _, sc := range effectiveScopes {
+			if totalHits >= 100 {
+				break
+			}
 			kbID := sc.KnowledgeBaseID
 			if kbID == "" {
 				continue
@@ -910,17 +974,30 @@ func (t *wikiSearchTool) Execute(ctx context.Context, args json.RawMessage) (*ty
 				fetchLimit = max(params.Limit, min(params.Limit*wikiScopedSearchOverfetch, wikiScopedSearchMaxFetch))
 			}
 			kept := 0
-			pages, err := t.wikiService.SearchPages(ctx, kbID, pattern, fetchLimit)
+			searchCtx := ctx
+			if collectEvidence(ctx) {
+				searchCtx = types.WithWikiContentOnlySearch(ctx)
+			}
+			pages, err := t.wikiService.SearchPages(searchCtx, kbID, pattern, fetchLimit)
 			if err != nil {
 				searchErrors = append(searchErrors, fmt.Sprintf("Wiki search %q failed in KB %s: %v", query, kbID, err))
 				continue
 			}
 			successfulSearchCalls++
 			for _, p := range pages {
+				if totalHits >= 100 {
+					break
+				}
 				if p == nil || kept >= params.Limit {
 					continue
 				}
+				// Keep the guard at the consumer as well as before the repository
+				// LIMIT: alternative stores must not expose legacy aggregate text.
+				if collectEvidence(ctx) && p.PageType == types.WikiPageTypeIndex {
+					continue
+				}
 				passesScope, scopeErr := pagePassesWikiScope(ctx, p, sc, fetchTags)
+				passesScope = passesScope && wikiSourceAvailable(ctx, p, t.knowledgeService)
 				if scopeErr != nil {
 					searchErrors = append(searchErrors, fmt.Sprintf(
 						"Failed to validate Wiki search result %q in KB %s: %v", p.Slug, kbID, scopeErr,
@@ -940,6 +1017,7 @@ func (t *wikiSearchTool) Execute(ctx context.Context, args json.RawMessage) (*ty
 				}
 				actualKBID := kbID
 				kept++
+				totalHits++
 				allHits = append(allHits, searchHit{page: p, kbID: actualKBID})
 				t.routes.rememberPage(p, actualKBID)
 				foundKBs[p.Slug] = append(foundKBs[p.Slug], actualKBID)
@@ -972,6 +1050,9 @@ func (t *wikiSearchTool) Execute(ctx context.Context, args json.RawMessage) (*ty
 			t.mu.Unlock()
 
 			snippet := searchutil.ExtractSnippet(p.Content, pattern)
+			if collectEvidence(ctx) {
+				evidence = append(evidence, wikiPageEvidence(p, h.kbID, snippet))
+			}
 			snippetTag := ""
 			if snippet != "" {
 				snippetTag = fmt.Sprintf("\n<match_snippet>%s</match_snippet>", snippet)
@@ -1004,10 +1085,11 @@ func (t *wikiSearchTool) Execute(ctx context.Context, args json.RawMessage) (*ty
 	}
 	return &types.ToolResult{
 		Success: true,
-		Output:  output,
+		Output:  TruncateToolOutput(output, OutputBudget(ctx)),
 		Data: map[string]interface{}{
 			"found_kbs": foundKBs,
 		},
+		Evidence: evidence,
 	}, nil
 }
 

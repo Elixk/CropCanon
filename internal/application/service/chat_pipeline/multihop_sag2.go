@@ -29,15 +29,15 @@ const (
 
 // SAG2Stats records execution telemetry for on-demand embedding-free multi-hop retrieval.
 type SAG2Stats struct {
-	Triggered         bool     `json:"triggered"`
-	HopsExecuted      int      `json:"hops_executed"`
-	BridgeTerms       []string `json:"bridge_terms,omitempty"`
-	PassagesScored    int      `json:"passages_scored"`
-	BudgetLimit       int      `json:"budget_limit"`
-	AddedChunks       int      `json:"added_chunks"`
-	BudgetExhausted   bool     `json:"budget_exhausted,omitempty"`
-	DegradedFailOpen  bool     `json:"degraded_fail_open,omitempty"`
-	DegradeReason     string   `json:"degrade_reason,omitempty"`
+	Triggered        bool     `json:"triggered"`
+	HopsExecuted     int      `json:"hops_executed"`
+	BridgeTerms      []string `json:"bridge_terms,omitempty"`
+	PassagesScored   int      `json:"passages_scored"`
+	BudgetLimit      int      `json:"budget_limit"`
+	AddedChunks      int      `json:"added_chunks"`
+	BudgetExhausted  bool     `json:"budget_exhausted,omitempty"`
+	DegradedFailOpen bool     `json:"degraded_fail_open,omitempty"`
+	DegradeReason    string   `json:"degrade_reason,omitempty"`
 }
 
 // PluginMultiHopSAG2 implements on-demand embedding-free multi-hop retrieval
@@ -85,6 +85,9 @@ func (p *PluginMultiHopSAG2) OnEvent(
 	chatManage *types.ChatManage,
 	next func() *PluginError,
 ) *PluginError {
+	if opts, ok := types.QARuntimeOptionsFromContext(ctx); ok && opts.EnableMultiHop != nil && !*opts.EnableMultiHop {
+		return next()
+	}
 	if chatManage == nil || !chatManage.NeedsRetrieval() || chatManage.DisableKeywordsMatch {
 		return next()
 	}

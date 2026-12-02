@@ -1,6 +1,7 @@
 package config
 
 import (
+	"net"
 	"net/netip"
 	"os"
 	"path/filepath"
@@ -10,6 +11,7 @@ import (
 	"strings"
 	"testing"
 
+	modelruntime "github.com/Tencent/WeKnora/internal/models/runtime"
 	"github.com/Tencent/WeKnora/internal/types"
 	"github.com/stretchr/testify/require"
 	"gopkg.in/yaml.v3"
@@ -59,6 +61,19 @@ func TestCropCanonConfigLoadsAndInitializesAgents(t *testing.T) {
 	}
 	require.True(t, providersSeen["opencode_go"], "cropcanon.yaml must include opencode_go model template")
 	require.True(t, providersSeen["local_crop_inference"], "cropcanon.yaml must include local_crop_inference model template")
+	entries, err := cfg.CropCanonBuiltinModels()
+	require.NoError(t, err)
+	require.Len(t, entries, 3)
+	require.Equal(t, cfg.Models[0].ModelName, entries[0].Name)
+	require.Equal(t, "opencode_go", entries[0].Parameters.Provider)
+	require.NotContains(t, entries[0].Parameters.BaseURL, "${")
+	require.NotEmpty(t, entries[0].Parameters.ExtraConfig["user_agent"])
+	for _, entry := range entries {
+		require.NoError(t, modelruntime.ValidateRow(entry.Name, entry.Type, &entry.Parameters))
+		resolved, err := modelruntime.Resolve(modelruntime.Ref{Provider: entry.Parameters.Provider, Model: entry.Name, ModelType: entry.Type, BaseURL: entry.Parameters.BaseURL, Extra: entry.Parameters.ExtraConfig})
+		require.NoError(t, err)
+		require.Equal(t, entry.Parameters.Provider, resolved.Vendor.ID, "gateway must not silently use the generic provider")
+	}
 
 	// Verify all 3 CropCanon agronomy built-in agents initialize cleanly after config load.
 	agents := types.GetCropCanonBuiltinAgents(1)
@@ -151,10 +166,15 @@ func TestCropCanonComposeTopologyIsolation(t *testing.T) {
 	seenHostPorts := map[int]string{}
 	for svcName, svc := range doc.Services {
 		for _, mapping := range svc.Ports {
+			// Expand each default before parsing; a loopback bind and a port
+			// expression contain separate colons and must not be conflated.
+			mapping = regexp.MustCompile(`\$\{[^{}]+:-([^{}]*)\}`).ReplaceAllString(mapping, "$1")
 			idx := strings.LastIndex(mapping, ":")
 			require.Greater(t, idx, 0, "port mapping %q on %s must be host:container", mapping, svcName)
 			hostPart := mapping[:idx]
-			portStr := extractComposeDefault(hostPart)
+			host, portStr, err := net.SplitHostPort(hostPart)
+			require.NoError(t, err, "port mapping must bind an explicit loopback host")
+			require.True(t, net.ParseIP(host).IsLoopback(), "service %s must not expose its port on all interfaces", svcName)
 			port, err := strconv.Atoi(portStr)
 			require.NoError(t, err, "invalid host port %q on %s", hostPart, svcName)
 			if conflict, bad := forbiddenPorts[port]; bad {

@@ -241,6 +241,15 @@ func TestPluginDomainRouteIsolationBridgingAndExclusions(t *testing.T) {
 	require.ElementsMatch(t, []string{"kb-sugarcane", "kb-rice", "kb-public"}, cmCompare.KnowledgeBaseIDs)
 }
 
+func TestDomainRouteCannotWidenAnEmptyDocumentWhitelistToWholeKB(t *testing.T) {
+	em := NewEventManager()
+	plugin := NewPluginDomainRoute(em, &m3StubKBService{kbs: map[string]*types.KnowledgeBase{"kb": {ID: "kb", Name: "甘蔗"}}}, &m3StubKnowledgeService{byKB: map[string][]*types.Knowledge{"kb": {{ID: "old", KnowledgeBaseID: "kb", Metadata: types.JSON(`{"version_status":"superseded"}`)}}}})
+	cm := &types.ChatManage{PipelineRequest: types.PipelineRequest{Query: "甘蔗", KnowledgeBaseIDs: []string{"kb"}, SearchTargets: types.SearchTargets{{Type: types.SearchTargetTypeKnowledgeBase, KnowledgeBaseID: "kb", KnowledgeIDs: []string{"old"}}}}}
+	require.Equal(t, ErrSearchNothing, plugin.OnEvent(context.Background(), types.DOMAIN_ROUTE, cm, func() *PluginError { return nil }))
+	require.Empty(t, cm.SearchTargets)
+	require.Empty(t, cm.KnowledgeBaseIDs)
+}
+
 func TestWeightedQueryExpansionPreservesExactTopRank(t *testing.T) {
 	ctx := context.Background()
 	ps := &PluginSearch{}

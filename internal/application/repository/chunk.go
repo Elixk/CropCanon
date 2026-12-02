@@ -164,7 +164,7 @@ func (r *chunkRepository) ListChunkEvidenceByIDOnly(ctx context.Context, ids []s
 	}
 	var chunks []*types.Chunk
 	if err := r.db.WithContext(ctx).
-		Select("id, knowledge_base_id, knowledge_id, is_enabled").
+		Select("id, knowledge_base_id, knowledge_id, is_enabled, tag_id").
 		Where("id IN ?", ids).Find(&chunks).Error; err != nil {
 		return nil, err
 	}
@@ -749,7 +749,7 @@ func (r *chunkRepository) DeleteByKnowledgeList(ctx context.Context, tenantID ui
 func (r *chunkRepository) MoveChunksByKnowledgeID(ctx context.Context, tenantID uint64, knowledgeID string, targetKBID string) error {
 	return r.db.WithContext(ctx).Model(&types.Chunk{}).
 		Where("tenant_id = ? AND knowledge_id = ?", tenantID, knowledgeID).
-		Updates(map[string]any{"knowledge_base_id": targetKBID, "tag_id": ""}).Error
+		Updates(map[string]any{"knowledge_base_id": targetKBID, "tag_id": gorm.Expr("CASE WHEN tag_id = ? THEN tag_id ELSE '' END", types.DefaultParseRiskTagID)}).Error
 }
 
 // DeleteChunksByTagID deletes all chunks with the specified tag ID

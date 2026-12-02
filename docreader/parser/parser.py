@@ -2,6 +2,7 @@ import logging
 from typing import Any, Optional
 
 from docreader.models.document import Document
+from docreader.parser.pdf_page_inspection import PDF_PAGE_FILE_TYPE, inspect_pdf_page
 from docreader.parser.preflight import (
     PreflightConfig,
     detect_caj_magic,
@@ -111,6 +112,8 @@ class Parser:
         )
 
         effective_file_type = detect_effective_file_type(file_type, content)
+        if effective_file_type == PDF_PAGE_FILE_TYPE:
+            return inspect_pdf_page(content, overrides.get("page", ""))
         preflight_cfg = PreflightConfig.from_overrides(overrides)
         cls = self._preflight_before_dispatch(
             file_name, effective_file_type, content, engine, preflight_cfg
@@ -146,6 +149,9 @@ class Parser:
         engine = parser_engine or ""
         overrides = engine_overrides or {}
         effective_file_type = detect_effective_file_type(file_type, content)
+        if effective_file_type == PDF_PAGE_FILE_TYPE:
+            result = inspect_pdf_page(content, overrides.get("page", ""))
+            return ParsedDocumentStream(document=result, image_count=1)
         preflight_cfg = PreflightConfig.from_overrides(overrides)
         cls = self._preflight_before_dispatch(
             file_name, effective_file_type, content, engine, preflight_cfg

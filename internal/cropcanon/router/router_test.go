@@ -8,6 +8,20 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestMixedNeutralKBUsesDocumentCropMetadata(t *testing.T) {
+	kbs := []KBDescriptor{{ID: "mixed", Name: "实验资料"}, {ID: "named", Name: "甘蔗专库"}}
+	docs := []DocDescriptor{
+		{ID: "cane", KnowledgeBaseID: "mixed", Metadata: map[string]string{"crop_domain": "sugarcane"}},
+		{ID: "rice", KnowledgeBaseID: "mixed", Metadata: map[string]string{"crop_domain": "rice"}},
+		{ID: "shared", KnowledgeBaseID: "mixed", Title: "通用实验规程"},
+	}
+	got := RouteDomain("甘蔗产量", kbs, docs, RouteOptions{})
+	require.ElementsMatch(t, []string{"mixed", "named"}, got.SelectedKBIDs)
+	require.Equal(t, []string{"rice"}, got.ExcludeKnowledgeIDs)
+	compared := RouteDomain("比较甘蔗与水稻产量", kbs, docs, RouteOptions{})
+	require.Empty(t, compared.ExcludeKnowledgeIDs)
+}
+
 func TestRouteDomainSingleCropIsolationCrossCropBridgeAndExclusions(t *testing.T) {
 	kbs := []KBDescriptor{
 		{ID: "kb-sugarcane", Name: "广西甘蔗育种与病虫害知识库", CropTag: "sugarcane"},

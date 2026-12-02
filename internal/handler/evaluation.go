@@ -409,6 +409,8 @@ func (e *EvaluationHandler) RunBookDistill(c *gin.Context) {
 		return
 	}
 
+	res.CheckpointPath = "" // Never publish a server filesystem path.
+
 	c.JSON(http.StatusOK, gin.H{
 		"success": true,
 		"data":    res,
@@ -468,4 +470,3 @@ func (e *EvaluationHandler) GetBookDistillStatus(c *gin.Context) {
 		"data":    state,
 	})
 }
-

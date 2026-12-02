@@ -39,6 +39,51 @@ export type CitationKnowledgeRef = {
   chunk_index?: number
   chunk_type?: string
   knowledge_base_id?: string
+  knowledge_source?: string
+  metadata?: Record<string, string>
+}
+
+/** Use persisted server labels; array position is not a citation identity. */
+export function stableCitationId(ref: CitationKnowledgeRef): string {
+  const id = String(ref.metadata?.citation_id || '').trim()
+  return /^S[1-9]\d{0,5}$/.test(id) ? id : ''
+}
+
+function stableCitationHtml(label: string, ref: CitationKnowledgeRef): string {
+  const title = escapeHtml(ref.knowledge_title || ref.knowledge_filename || label)
+  const kbId = escapeHtml(ref.knowledge_base_id || '')
+  if (ref.metadata?.source_type === 'wiki') {
+    const slug = escapeHtml(ref.metadata.wiki_slug || '')
+    if (!slug || !kbId) return label
+    return `<a href="#" class="wiki-content-link citation-wiki" data-kb-id="${kbId}" data-slug="${slug}" title="${title}">${label}</a>`
+  }
+  if (ref.knowledge_source && /^https?:\/\//i.test(ref.knowledge_source) && !ref.knowledge_base_id) {
+    const url = escapeHtml(ref.knowledge_source)
+    return `<a class="citation citation-web" data-url="${url}" href="${url}" target="_blank" rel="noopener noreferrer" title="${title}">${label}</a>`
+  }
+  if (!ref.id || !kbId) return label
+  return `<span class="citation citation-kb" data-kb-id="${kbId}" data-chunk-id="${escapeHtml(ref.id)}" data-doc="${title}" role="button" tabindex="0" title="${title}">${label}</span>`
+}
+
+// Keep code examples, existing Markdown links, escaped brackets and HTML
+// attributes literal. Unknown or ambiguous labels must never guess a source.
+function replaceStableCitations(content: string, refs: CitationKnowledgeRef[], store: (html: string) => string): string {
+  const byLabel = new Map<string, CitationKnowledgeRef | null>()
+  for (const ref of refs) {
+    if (!ref) continue
+    const id = stableCitationId(ref)
+    if (!id) continue
+    const previous = byLabel.get(id)
+    byLabel.set(id, previous === undefined ? ref : previous?.id === ref.id ? previous : null)
+  }
+  return content.replace(/(`{3,}[\s\S]*?`{3,}|~{3,}[\s\S]*?~{3,}|`+[^`]*`+|\[[^\n]*?\]\([^)]*\)|<[^>]*>|\\\[S\d+\])|\[(S[1-9]\d{0,5})\]/g,
+    (match, protectedText: string | undefined, id: string) => {
+      if (protectedText) return match
+      const ref = byLabel.get(id)
+      if (!ref) return match
+      const html = stableCitationHtml(match, ref)
+      return html === match ? match : store(html)
+    })
 }
 
 function parseTagAttributes(attrString: string): Record<string, string> {
@@ -213,9 +258,11 @@ export function extractCitationHtmlPlaceholders(
     return `@@WEKNORA_HTML_PLACEHOLDER_${idx}@@`
   }
 
-  const content = contentStr
+  let content = contentStr
     .replace(KB_WEB_TAG_RE, (match) => storeHtml(preprocessCitationTags(match, refs)))
     .replace(/\[\[([^\]]+)\]\]/g, (match) => storeHtml(preprocessCitationTags(match, refs)))
+
+  content = replaceStableCitations(content, refs || [], storeHtml)
 
   return { content, htmlSnippets }
 }

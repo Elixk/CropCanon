@@ -8,6 +8,7 @@ import (
 	"strings"
 	"unicode/utf8"
 
+	"github.com/Tencent/WeKnora/internal/cropcanon/quarantine"
 	"github.com/Tencent/WeKnora/internal/types"
 	"github.com/Tencent/WeKnora/internal/types/interfaces"
 )
@@ -159,6 +160,9 @@ func (t *ReadDocumentTool) Execute(ctx context.Context, args json.RawMessage) (*
 	if err != nil {
 		return &types.ToolResult{Success: false, Error: err.Error()}, err
 	}
+	if !types.AuditModeFromContext(ctx) && (quarantine.EvaluateFromReadMetadata(knowledge.GetMetadata()).ParseRisk || (chunk != nil && chunk.TagID == types.DefaultParseRiskTagID)) {
+		return &types.ToolResult{Success: false, Error: "document is quarantined; authorized audit_mode is required"}, nil
+	}
 
 	var matchers []*regexp.Regexp
 	switch {
@@ -246,6 +250,13 @@ func (t *ReadDocumentTool) listChunks(
 	)
 	if err != nil {
 		return nil, 0, fmt.Errorf("failed to list chunks: %w", err)
+	}
+	if !types.AuditModeFromContext(ctx) {
+		for _, c := range chunks {
+			if c != nil && c.TagID == types.DefaultParseRiskTagID {
+				return nil, 0, fmt.Errorf("document contains quarantined chunks; authorized audit_mode is required")
+			}
+		}
 	}
 	return chunks, total, nil
 }
@@ -338,9 +349,10 @@ func (t *ReadDocumentTool) readPage(
 		data["next_offset"] = next
 	}
 	return &types.ToolResult{
-		Success: true,
-		Output:  t.buildOutput(knowledge, total, rows, ""),
-		Data:    data,
+		Success:  true,
+		Output:   t.buildOutput(knowledge, total, rows, ""),
+		Data:     data,
+		Evidence: readDocumentEvidence(ctx, knowledge, rows),
 	}, nil
 }
 
@@ -366,6 +378,9 @@ func (t *ReadDocumentTool) readAroundChunk(
 		rows = rows[:0]
 		placed := false
 		for _, c := range neighbours {
+			if !types.AuditModeFromContext(ctx) && c.TagID == types.DefaultParseRiskTagID {
+				return &types.ToolResult{Success: false, Error: "document contains quarantined chunks; authorized audit_mode is required"}, nil
+			}
 			if !placed && c.ChunkIndex > focus.ChunkIndex {
 				rows = append(rows, readChunkRow{chunk: focus, role: "focus"})
 				placed = true
@@ -394,9 +409,10 @@ func (t *ReadDocumentTool) readAroundChunk(
 		data["faq_question"] = q
 	}
 	return &types.ToolResult{
-		Success: true,
-		Output:  t.buildOutput(knowledge, total, rows, ""),
-		Data:    data,
+		Success:  true,
+		Output:   t.buildOutput(knowledge, total, rows, ""),
+		Data:     data,
+		Evidence: readDocumentEvidence(ctx, knowledge, rows),
 	}, nil
 }
 
@@ -489,10 +505,28 @@ scan:
 		data["next_offset"] = nextOffset
 	}
 	return &types.ToolResult{
-		Success: true,
-		Output:  t.buildOutput(knowledge, total, rows, query),
-		Data:    data,
+		Success:  true,
+		Output:   t.buildOutput(knowledge, total, rows, query),
+		Data:     data,
+		Evidence: readDocumentEvidence(ctx, knowledge, rows),
 	}, nil
+}
+
+func readDocumentEvidence(ctx context.Context, k *types.Knowledge, rows []readChunkRow) []*types.SearchResult {
+	if !collectEvidence(ctx) {
+		return nil
+	}
+	var evidence []*types.SearchResult
+	for _, row := range rows {
+		if row.chunk == nil {
+			continue
+		}
+		c := row.chunk
+		evidence = append(evidence, &types.SearchResult{ID: c.ID, Content: c.Content,
+			KnowledgeID: k.ID, KnowledgeBaseID: k.KnowledgeBaseID, KnowledgeTitle: k.Title,
+			ChunkIndex: c.ChunkIndex, SourceLocators: c.SourceLocators, Score: 1})
+	}
+	return evidence
 }
 
 // fitChunksToBudget keeps the leading chunks whose rendered size fits in

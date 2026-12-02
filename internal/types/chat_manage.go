@@ -243,6 +243,7 @@ type PipelineState struct {
 	VerificationResult    any                                      `json:"-"`
 	VerificationAbstained bool                                     `json:"-"`
 	VerificationEmitted   bool                                     `json:"-"`
+	StageSpans            []EvaluationStageSpan                    `json:"-"`
 	PipelineTrace         []string                                 `json:"-"`
 	StreamVerifyHook      func(ctx context.Context, answer string) `json:"-"`
 	StreamDone            chan struct{}                            `json:"-"`
@@ -401,6 +402,7 @@ func (c *ChatManage) Clone() *ChatManage {
 			DomainRouteDecision:  c.DomainRouteDecision,
 			EvidenceRegistry:     c.EvidenceRegistry,
 			PipelineTrace:        slices.Clone(c.PipelineTrace),
+			StageSpans:           slices.Clone(c.StageSpans),
 		},
 	}
 }
@@ -420,6 +422,7 @@ const (
 	CHUNK_RERANK           EventType = "chunk_rerank"
 	WEB_FETCH              EventType = "web_fetch"
 	CHUNK_MERGE            EventType = "chunk_merge"
+	AGRI_STATS             EventType = "agri_stats"
 	DATA_ANALYSIS          EventType = "data_analysis"
 	INTO_CHAT_MESSAGE      EventType = "into_chat_message"
 	EVIDENCE_GATE          EventType = "evidence_gate"
@@ -509,10 +512,10 @@ type qaRuntimeOptionsContextKey struct{}
 // QARuntimeOptions carries per-request CropCanon M3 retrieval & verification
 // overrides from HTTP QA handlers into KnowledgeQA and AgentQA tool calls.
 type QARuntimeOptions struct {
-	AuditMode          bool
-	CropScope          []string
-	EnableMultiHop     *bool
-	EnableVerification *bool
+	AuditMode          bool     `json:"audit_mode,omitempty"`
+	CropScope          []string `json:"crop_scope,omitempty"`
+	EnableMultiHop     *bool    `json:"enable_multi_hop,omitempty"`
+	EnableVerification *bool    `json:"enable_verification,omitempty"`
 }
 
 // WithQARuntimeOptions attaches per-request CropCanon M3 runtime options to ctx.

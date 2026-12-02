@@ -214,7 +214,7 @@
               <strong>{{ progressPercentText }}</strong>
             </div>
             <div class="cc-progress-track" role="progressbar" :aria-valuenow="progressPercentNum" aria-valuemin="0" aria-valuemax="100">
-              <div class="cc-progress-track__fill" :style="{ width: `${progressPercentNum}%` }" />
+              <div class="cc-progress-track__fill" :style="{ transform: `scaleX(${progressPercentNum / 100})` }" />
             </div>
           </div>
 
@@ -988,7 +988,9 @@ async function handleRunDistill() {
   height: 100%;
   border-radius: var(--app-radius-pill);
   background: var(--td-brand-color);
-  transition: width var(--app-motion-base) var(--app-ease-out);
+  width: 100%;
+  transform-origin: left;
+  transition: transform var(--app-motion-base) var(--app-ease-out);
 }
 
 .cc-telemetry-grid {

@@ -117,15 +117,15 @@ type ChapterOutlineSummary struct {
 
 // WikiDraftPage represents a topic Wiki draft generated from the distilled monograph.
 type WikiDraftPage struct {
-	Slug          string   `json:"slug"`
-	Title         string   `json:"title"`
-	CategoryPath  string   `json:"category_path"`
-	CropDomain    string   `json:"crop_domain,omitempty"`
-	StartPage     int      `json:"start_page"`
-	EndPage       int      `json:"end_page"`
-	Markdown      string   `json:"markdown"`
-	PageCitations []int    `json:"page_citations"`
-	ContentSHA256 string   `json:"content_sha256"`
+	Slug          string `json:"slug"`
+	Title         string `json:"title"`
+	CategoryPath  string `json:"category_path"`
+	CropDomain    string `json:"crop_domain,omitempty"`
+	StartPage     int    `json:"start_page"`
+	EndPage       int    `json:"end_page"`
+	Markdown      string `json:"markdown"`
+	PageCitations []int  `json:"page_citations"`
+	ContentSHA256 string `json:"content_sha256"`
 }
 
 // DistillationResult is the final output of a completed monograph distillation run.
@@ -145,7 +145,7 @@ type DistillationResult struct {
 	RunCompressionLLMCalls   int                     `json:"run_compression_llm_calls"`
 	TotalPageLLMCalls        int                     `json:"total_page_llm_calls"`
 	TotalCompressionLLMCalls int                     `json:"total_compression_llm_calls"`
-	CheckpointPath           string                  `json:"checkpoint_path"`
+	CheckpointPath           string                  `json:"checkpoint_path,omitempty"`
 }
 
 // DistillRequest configures a book distillation execution.
@@ -172,27 +172,13 @@ type Distiller struct {
 	backend       Backend
 	checkpointDir string
 	mu            sync.RWMutex
-	bookLocks     sync.Map // key: "<tenantID>:<sanitizedBookID>" -> *sync.Mutex
-}
-
-func (d *Distiller) lockForBook(tenantID uint64, safeBookID string) *sync.Mutex {
-	key := fmt.Sprintf("%d:%s", tenantID, safeBookID)
-	if existing, ok := d.bookLocks.Load(key); ok {
-		return existing.(*sync.Mutex)
-	}
-	created := &sync.Mutex{}
-	actual, _ := d.bookLocks.LoadOrStore(key, created)
-	return actual.(*sync.Mutex)
 }
 
 // NewDistiller creates a new Distiller with the given Backend and checkpoint directory.
-// If backend is nil, NewHeuristicBackend() is used.
+// A nil backend permits checkpoint reads but Distill fails explicitly.
 func NewDistiller(backend Backend, checkpointDir string) *Distiller {
-	if backend == nil {
-		backend = NewHeuristicBackend()
-	}
 	if strings.TrimSpace(checkpointDir) == "" {
-		checkpointDir = filepath.Join(os.TempDir(), "cropcanon-bookdistill-checkpoints")
+		checkpointDir = filepath.Join("data", "bookdistill")
 	}
 	return &Distiller{
 		backend:       backend,
@@ -203,8 +189,12 @@ func NewDistiller(backend Backend, checkpointDir string) *Distiller {
 // ComputePagesSHA256 computes a deterministic SHA-256 hex digest over a slice of page texts.
 func ComputePagesSHA256(pages []string) string {
 	h := sha256.New()
-	for i, p := range pages {
-		_, _ = fmt.Fprintf(h, "===PAGE:%d===\n%s\n", i+1, p)
+	// Versioned length-prefix encoding binds page boundaries and count. Text
+	// containing the old page delimiter must never alias a different book.
+	_, _ = fmt.Fprintf(h, "cropcanon-pages-v2:%d:", len(pages))
+	for _, p := range pages {
+		_, _ = fmt.Fprintf(h, "%d:", len(p))
+		_, _ = h.Write([]byte(p))
 	}
 	return hex.EncodeToString(h.Sum(nil))
 }
@@ -462,6 +452,10 @@ func (d *Distiller) saveCheckpointAtomic(cpPath string, state *CheckpointState) 
 
 // Distill executes or resumes the rolling-memory distillation state machine over req.Pages.
 func (d *Distiller) Distill(ctx context.Context, req DistillRequest) (*DistillationResult, error) {
+	if d.backend == nil {
+		return nil, errors.New("bookdistill: no model backend configured")
+	}
+	_, heuristic := d.backend.(*HeuristicBackend)
 	if len(req.Pages) == 0 {
 		return nil, errors.New("bookdistill: pages cannot be empty")
 	}
@@ -485,9 +479,11 @@ func (d *Distiller) Distill(ctx context.Context, req DistillRequest) (*Distillat
 
 	// Serialize concurrent Distill runs for the same (tenantID, bookID) across
 	// reset, checkpoint load, page extraction, periodic compression, and final save.
-	bookMu := d.lockForBook(req.TenantID, bookID)
-	bookMu.Lock()
-	defer bookMu.Unlock()
+	unlock, err := lockCheckpoint(ctx, cpPath)
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
 
 	var contentSHA string
 	if len(req.RawFileBytes) > 0 {
@@ -513,6 +509,9 @@ func (d *Distiller) Distill(ctx context.Context, req DistillRequest) (*Distillat
 		}
 		if existing.ContentSHA256 != contentSHA {
 			return nil, fmt.Errorf("%w (checkpoint=%s, current=%s)", ErrSHA256Mismatch, existing.ContentSHA256, contentSHA)
+		}
+		if existing.TotalPages != len(req.Pages) || existing.LastCompletedPage < 0 || existing.LastCompletedPage > len(req.Pages) {
+			return nil, fmt.Errorf("%w: checkpoint page count does not match input; reset is required", ErrSHA256Mismatch)
 		}
 		state = existing
 		resumedFromPage = existing.LastCompletedPage
@@ -550,8 +549,10 @@ func (d *Distiller) Distill(ctx context.Context, req DistillRequest) (*Distillat
 		if cErr != nil {
 			return nil, fmt.Errorf("bookdistill: failed compressing understanding at page %d: %w", state.LastCompletedPage, cErr)
 		}
-		runCompressionLLMCalls++
-		state.CompressionLLMCalls++
+		if !heuristic {
+			runCompressionLLMCalls++
+			state.CompressionLLMCalls++
+		}
 		state.RunningUnderstanding = RunningUnderstanding{
 			Text:             strings.TrimSpace(compressed),
 			ThroughPage:      state.LastCompletedPage,
@@ -583,8 +584,10 @@ func (d *Distiller) Distill(ctx context.Context, req DistillRequest) (*Distillat
 		if err != nil {
 			return nil, fmt.Errorf("bookdistill: failed on page %d: %w", pageNum, err)
 		}
-		runPageLLMCalls++
-		state.PageLLMCalls++
+		if !heuristic {
+			runPageLLMCalls++
+			state.PageLLMCalls++
+		}
 
 		if ch := strings.TrimSpace(extraction.ChapterTitle); ch != "" {
 			currentChapter = ch
@@ -631,8 +634,10 @@ func (d *Distiller) Distill(ctx context.Context, req DistillRequest) (*Distillat
 				}
 				return nil, fmt.Errorf("bookdistill: failed compressing understanding at page %d: %w", pageNum, cErr)
 			}
-			runCompressionLLMCalls++
-			state.CompressionLLMCalls++
+			if !heuristic {
+				runCompressionLLMCalls++
+				state.CompressionLLMCalls++
+			}
 			state.RunningUnderstanding = RunningUnderstanding{
 				Text:             strings.TrimSpace(compressed),
 				ThroughPage:      pageNum,
@@ -659,8 +664,10 @@ func (d *Distiller) Distill(ctx context.Context, req DistillRequest) (*Distillat
 			return nil, fmt.Errorf("bookdistill: failed compressing trailing understanding at page %d: %w", totalPages, cErr)
 		}
 		if strings.TrimSpace(compressed) != "" {
-			runCompressionLLMCalls++
-			state.CompressionLLMCalls++
+			if !heuristic {
+				runCompressionLLMCalls++
+				state.CompressionLLMCalls++
+			}
 			state.RunningUnderstanding = RunningUnderstanding{
 				Text:             strings.TrimSpace(compressed),
 				ThroughPage:      totalPages,

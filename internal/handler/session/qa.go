@@ -134,8 +134,11 @@ func canCallerAuditQAParseRisk(c *gin.Context, ctx context.Context, sharedAgentR
 	if role == types.TenantRoleViewer {
 		return false
 	}
-	return !role.IsValid() || role.HasPermission(types.TenantRoleContributor)
+	// Preliminary role check only. The service checks ownership of every
+	// resolved target before allowing an audit retrieval.
+	return role.IsValid() && role.HasPermission(types.TenantRoleContributor)
 }
+
 // calledWithAPIKey reports an X-API-Key caller; the prompt endpoints are
 // closed to API keys, so such a caller cannot answer a question.
 func calledWithAPIKey(ctx context.Context) bool {
@@ -499,9 +502,7 @@ func (h *Handler) parseQARequest(c *gin.Context, logPrefix string) (*qaRequestCo
 	effectiveAuditMode := false
 	if wantsAuditMode {
 		if !canCallerAuditQAParseRisk(c, ctx, sharedAgentReadOnly) {
-			if request.AuditMode {
-				return nil, nil, errors.NewForbiddenError("audit_mode requires knowledge base contributor or admin privilege")
-			}
+			return nil, nil, errors.NewForbiddenError("audit_mode requires knowledge base ownership or tenant admin privilege")
 		} else {
 			effectiveAuditMode = true
 		}
@@ -562,6 +563,18 @@ func (h *Handler) parseQARequest(c *gin.Context, logPrefix string) (*qaRequestCo
 		},
 	}
 
+	if effectiveAuditMode {
+		validator, ok := h.sessionService.(interface {
+			ValidateQAAuditScope(context.Context, *types.QARequest) error
+		})
+		if !ok {
+			return nil, nil, errors.NewServiceUnavailableError("audit authorization is unavailable")
+		}
+		auditCtx := types.WithQARuntimeOptions(ctx, reqCtx.qaRuntimeOpts)
+		if err := validator.ValidateQAAuditScope(auditCtx, reqCtx.buildQARequest()); err != nil {
+			return nil, nil, err
+		}
+	}
 	return reqCtx, &request, nil
 }
 

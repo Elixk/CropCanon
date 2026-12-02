@@ -129,10 +129,19 @@ func (t *DocOutlineTool) Execute(ctx context.Context, args json.RawMessage) (*ty
 	if err != nil {
 		return &types.ToolResult{Success: false, Error: err.Error()}, err
 	}
+	if err := checkDocumentQuality(ctx, knowledge, nil); err != nil {
+		return &types.ToolResult{Success: false, Error: err.Error()}, err
+	}
 
 	allChunks, err := t.loadDocumentChunks(ctx, knowledge)
 	if err != nil {
 		return &types.ToolResult{Success: false, Error: fmt.Sprintf("list chunks failed: %v", err)}, err
+	}
+	if err := checkDocumentQuality(ctx, knowledge, allChunks); err != nil {
+		return &types.ToolResult{Success: false, Error: err.Error()}, err
+	}
+	if err := checkDocumentScanBudget(allChunks); err != nil {
+		return &types.ToolResult{Success: false, Error: err.Error()}, err
 	}
 
 	var docChunks []*types.Chunk
@@ -158,6 +167,7 @@ func (t *DocOutlineTool) Execute(ctx context.Context, args json.RawMessage) (*ty
 	sectionQuery := strings.TrimSpace(input.Section)
 	var drillChunks []DocOutlineDrillChunk
 	var matchedNodes []*DocOutlineNode
+	var evidenceRows []readChunkRow
 
 	if sectionQuery != "" {
 		matchedNodes = matchOutlineSections(flatNodes, sectionQuery)
@@ -176,6 +186,7 @@ func (t *DocOutlineTool) Execute(ctx context.Context, args json.RawMessage) (*ty
 				continue
 			}
 			if _, ok := matchedPaths[node.Path]; ok {
+				evidenceRows = append(evidenceRows, readChunkRow{chunk: ch})
 				pMin, _ := chunkPageBounds(ch)
 				drillChunks = append(drillChunks, DocOutlineDrillChunk{
 					ChunkID:     ch.ID,
@@ -207,8 +218,11 @@ func (t *DocOutlineTool) Execute(ctx context.Context, args json.RawMessage) (*ty
 	}
 
 	return &types.ToolResult{
-		Success: true,
-		Output:  out.String(),
+		Success:        true,
+		Output:         out.String(),
+		DocumentProofs: documentProofs(ctx, []*types.Knowledge{knowledge}),
+		ReplayEvidence: replayChunkEvidence(ctx, knowledge, docChunks),
+		Evidence:       readDocumentEvidence(ctx, knowledge, evidenceRows),
 		Data: map[string]interface{}{
 			"knowledge_id":      knowledge.ID,
 			"title":             docTitle,
@@ -263,6 +277,9 @@ func (t *DocOutlineTool) loadDocumentChunks(ctx context.Context, knowledge *type
 				return nil, err
 			}
 			allChunks = append(allChunks, batch...)
+			if err := checkDocumentScanBudget(allChunks); err != nil {
+				return nil, err
+			}
 			if len(batch) < outlineChunkBatchSize || (total > 0 && int64(len(allChunks)) >= total) {
 				break
 			}

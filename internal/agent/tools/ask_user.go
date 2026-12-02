@@ -109,6 +109,9 @@ func (t *AskUserTool) Execute(ctx context.Context, args json.RawMessage) (*types
 			var err error
 			if snapshot, snapshotVersion, err = meta.Snapshot(); err != nil {
 				logger.Warnf(ctx, "[Tool][AskUser] capture run state: %v", err)
+				if collectEvidence(ctx) {
+					return &types.ToolResult{Success: false, Error: "Cannot persist this turn for clarification; start a smaller turn."}, nil
+				}
 				snapshot = nil
 			}
 		}

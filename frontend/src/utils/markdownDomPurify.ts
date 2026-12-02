@@ -23,10 +23,8 @@ export const domPurifySecurityHooks = {
   beforeSanitizeElements: (currentNode: Node) => {
     if (!('tagName' in currentNode) || !('hasAttribute' in currentNode)) return;
     const element = currentNode as Element;
-    if (element.tagName === 'SCRIPT') {
-      element.remove();
-      return;
-    }
+    // FORBID_TAGS owns node removal. Detaching here makes DOMPurify attempt
+    // a second removal and reject the whole document in current releases.
     domPurifyForbidAttr.forEach((attr) => {
       if (element.hasAttribute(attr)) {
         element.removeAttribute(attr);

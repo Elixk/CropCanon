@@ -38,6 +38,9 @@ const langfuseQueryPreview = 2000
 // engine therefore does not maintain its own cache, system-prompt store, or
 // cross-turn buffer.
 type AgentEngine struct {
+	answerPolicy         func(context.Context, *types.AgentState, func(context.Context, []chat.Message) error) error
+	policySynthesis      bool
+	policyPublished      bool
 	collaboration        *collaboration.Binding
 	config               *types.AgentConfig
 	toolRegistry         *agenttools.ToolRegistry
@@ -420,6 +423,13 @@ func (e *AgentEngine) Execute(
 	ctx = spanCtx
 
 	// Initialize state
+	if e.config.CropCanon != nil {
+		ctx = agenttools.WithExcludedDocuments(ctx, e.config.CropCanon.ExcludeKnowledgeIDs)
+	}
+	if e.answerPolicy != nil || e.config.CropCanon != nil {
+		ctx = agenttools.WithEvidenceCollection(ctx)
+		ctx = agenttools.WithEvidenceScope(ctx, e.config.SearchTargets)
+	}
 	state := &types.AgentState{
 		RoundSteps:    []types.AgentStep{},
 		KnowledgeRefs: []*types.SearchResult{},
@@ -463,7 +473,7 @@ func (e *AgentEngine) Execute(
 	_, err := e.executeLoop(ctx, state, query, messages, tools, sessionID, messageID)
 	if err != nil {
 		logger.Errorf(ctx, "[Agent] Execution failed: %v", err)
-		e.eventBus.Emit(ctx, event.Event{
+		e.emitEvent(ctx, event.Event{
 			ID:        generateEventID("error"),
 			Type:      event.EventError,
 			SessionID: sessionID,
@@ -614,7 +624,7 @@ func (e *AgentEngine) closeAnswerStream(ctx context.Context, sessionID, answerID
 	if e.eventBus == nil || answerID == "" {
 		return
 	}
-	_ = e.eventBus.Emit(ctx, event.Event{
+	_ = e.emitEvent(ctx, event.Event{
 		ID:        answerID,
 		Type:      event.EventAgentFinalAnswer,
 		SessionID: sessionID,
@@ -662,7 +672,7 @@ func (e *AgentEngine) finishStalledTurn(
 	// does not end on a Done marker for content the client never saw.
 	if answerID == "" && e.eventBus != nil {
 		answerID = generateEventID("answer")
-		_ = e.eventBus.Emit(ctx, event.Event{
+		_ = e.emitEvent(ctx, event.Event{
 			ID:        answerID,
 			Type:      event.EventAgentFinalAnswer,
 			SessionID: sessionID,
@@ -699,7 +709,7 @@ func (e *AgentEngine) executeLoop(
 	tools []chat.Tool,
 	sessionID string,
 	messageID string,
-) (*types.AgentState, error) {
+) (_ *types.AgentState, runErr error) {
 	if e.collaboration != nil {
 		var stop func()
 		ctx, stop = e.collaboration.Start(ctx)
@@ -726,7 +736,10 @@ func (e *AgentEngine) executeLoop(
 		completionEmitted = true
 		e.emitCompletionEvent(context.WithoutCancel(ctx), state, sessionID, messageID, startTime)
 	}
-	defer emitCompletion()
+	defer func() {
+		runErr = e.finishWithPolicy(ctx, state, query, sessionID, runErr)
+		emitCompletion()
+	}()
 	if e.collaboration != nil {
 		defer func() {
 			b := e.collaboration
@@ -1206,7 +1219,7 @@ func (e *AgentEngine) runReActIteration(
 				round, maxEmptyResponseRetries)
 			fallback := stalledAnswerFallback
 			answerID := generateEventID("answer")
-			_ = e.eventBus.Emit(ctx, event.Event{
+			_ = e.emitEvent(ctx, event.Event{
 				ID:        answerID,
 				Type:      event.EventAgentFinalAnswer,
 				SessionID: sessionID,
@@ -1215,7 +1228,7 @@ func (e *AgentEngine) runReActIteration(
 					Done:    false,
 				},
 			})
-			_ = e.eventBus.Emit(ctx, event.Event{
+			_ = e.emitEvent(ctx, event.Event{
 				ID:        answerID,
 				Type:      event.EventAgentFinalAnswer,
 				SessionID: sessionID,
@@ -1274,15 +1287,15 @@ func (e *AgentEngine) runReActIteration(
 					Query:                   e.progress.query,
 					ImageURLs:               e.progress.imageURLs,
 					UserMessages:            e.progress.userMessages,
-					CompletedSteps:          append([]types.AgentStep(nil), state.RoundSteps...),
+					CompletedSteps:          e.policySteps(state.RoundSteps),
 					KnowledgeRefs:           state.KnowledgeRefs,
 					CurrentRound:            state.CurrentRound + 1,
 					TurnUsage:               state.TurnUsage,
 				}
-				intermediate := verdict.step
+				intermediate := e.policySteps([]types.AgentStep{verdict.step})[0]
 				intermediate.IntermediateAnswer = true
 				checkpoint.CompletedSteps = append(checkpoint.CompletedSteps, intermediate)
-				data, err := json.Marshal(checkpoint)
+				data, err := encodeRunSnapshot(&checkpoint)
 				if err != nil {
 					return iterOutcomeBreak, err
 				}
@@ -1316,7 +1329,7 @@ func (e *AgentEngine) runReActIteration(
 			}
 		}
 		if e.holdCollaborationAnswer && response.FinishReason != "content_filter" {
-			_ = e.eventBus.Emit(
+			_ = e.emitEvent(
 				ctx,
 				event.Event{
 					ID: verdict.answerID, Type: event.EventAgentFinalAnswer, SessionID: sessionID,
@@ -1359,7 +1372,7 @@ func (e *AgentEngine) runReActIteration(
 			progressID = generateEventID("collaboration-progress")
 		}
 		step.ProgressEventID = progressID
-		_ = e.eventBus.Emit(ctx, event.Event{
+		_ = e.emitEvent(ctx, event.Event{
 			ID: progressID, Type: event.EventAgentProgress, SessionID: sessionID,
 			Data: event.AgentProgressData{Content: progress, Iteration: state.CurrentRound},
 		})

@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/Tencent/WeKnora/internal/cropcanon/quarantine"
 	"github.com/Tencent/WeKnora/internal/types"
 	"github.com/Tencent/WeKnora/internal/types/interfaces"
 )
@@ -50,6 +51,7 @@ type ReadVisionPageInput struct {
 // PageVisionRequest describes one on-demand visual page inspection request.
 type PageVisionRequest struct {
 	KnowledgeID string   `json:"knowledge_id"`
+	TenantID    uint64   `json:"-"`
 	FileName    string   `json:"file_name,omitempty"`
 	FilePath    string   `json:"file_path,omitempty"`
 	Page        int      `json:"page"`
@@ -148,11 +150,21 @@ func (t *ReadVisionPageTool) Execute(ctx context.Context, args json.RawMessage) 
 		}, authErr
 	}
 	knowledge = authorized
+	if t.inspector != nil && (knowledge.TenantID == 0 || knowledge.TenantID != t.searchTargets.GetTenantIDForKB(knowledge.KnowledgeBaseID)) {
+		return &types.ToolResult{Success: false, Error: "document owner does not match the authorized scope"}, nil
+	}
+	if err := checkDocumentQuality(ctx, knowledge, nil); err != nil {
+		return &types.ToolResult{Success: false, Error: err.Error()}, err
+	}
+	if t.chunkService.GetRepository() == nil {
+		return &types.ToolResult{Success: false, Error: "chunk repository unavailable"}, fmt.Errorf("chunk repository unavailable")
+	}
 
 	meta := knowledge.GetMetadata()
-	parseRisk := strings.EqualFold(strings.TrimSpace(meta["parse_risk"]), "true")
-	riskReasons := parseRiskReasonsMetadata(meta["risk_reasons"])
-	pageClass := extractPageClassMetadata(meta["page_classes"], input.Page)
+	assessment := quarantine.EvaluateFromReadMetadata(meta)
+	parseRisk := assessment.ParseRisk
+	riskReasons := assessment.RiskReasons
+	pageClass := assessment.PageClasses[strconv.Itoa(input.Page)]
 
 	tenantID := knowledge.TenantID
 	if tenantID == 0 {
@@ -183,6 +195,12 @@ func (t *ReadVisionPageTool) Execute(ctx context.Context, args json.RawMessage) 
 			}, listErr
 		}
 		allChunks = append(allChunks, batch...)
+		if err := checkDocumentQuality(ctx, knowledge, batch); err != nil {
+			return &types.ToolResult{Success: false, Error: err.Error()}, err
+		}
+		if err := checkDocumentScanBudget(allChunks); err != nil {
+			return &types.ToolResult{Success: false, Error: err.Error()}, err
+		}
 		if len(batch) < visionPageChunkBatchSize || (total > 0 && int64(len(allChunks)) >= total) {
 			break
 		}
@@ -193,6 +211,7 @@ func (t *ReadVisionPageTool) Execute(ctx context.Context, args json.RawMessage) 
 	var ocrParts []string
 	var captionParts []string
 	var textParts []string
+	var pageChunks []*types.Chunk
 
 	addImageURL := func(u string) {
 		u = strings.TrimSpace(u)
@@ -207,20 +226,17 @@ func (t *ReadVisionPageTool) Execute(ctx context.Context, args json.RawMessage) 
 	}
 
 	for _, ch := range allChunks {
-		onPage := chunkMatchesPage(ch, input.Page)
-		imgs := parseChunkImages(ch.ImageInfo)
-		if !onPage {
-			for _, img := range imgs {
-				if imageURLMatchesPage(img.URL, input.Page) || imageURLMatchesPage(img.OriginalURL, input.Page) {
-					onPage = true
-					break
-				}
-			}
-		}
-		if !onPage {
+		if ch == nil {
 			continue
 		}
+		onPage := chunkOnlyOnPage(ch, input.Page)
+		imgs := parseChunkImages(ch.ImageInfo)
+		matchedImage := false
 		for _, img := range imgs {
+			if !imageBelongsToPage(img, input.Page, onPage) {
+				continue
+			}
+			matchedImage = true
 			addImageURL(img.URL)
 			if img.URL == "" {
 				addImageURL(img.OriginalURL)
@@ -231,6 +247,12 @@ func (t *ReadVisionPageTool) Execute(ctx context.Context, args json.RawMessage) 
 			if s := strings.TrimSpace(img.OCRText); s != "" {
 				ocrParts = append(ocrParts, s)
 			}
+		}
+		if onPage || matchedImage {
+			pageChunks = append(pageChunks, ch)
+		}
+		if !onPage {
+			continue
 		}
 		switch ch.ChunkType {
 		case types.ChunkTypeImageOCR:
@@ -264,6 +286,7 @@ func (t *ReadVisionPageTool) Execute(ctx context.Context, args json.RawMessage) 
 	if t.inspector != nil {
 		inspected, inspErr := t.inspector.InspectPage(ctx, PageVisionRequest{
 			KnowledgeID: knowledge.ID,
+			TenantID:    tenantID,
 			FileName:    knowledge.FileName,
 			FilePath:    knowledge.FilePath,
 			Page:        input.Page,
@@ -271,7 +294,7 @@ func (t *ReadVisionPageTool) Execute(ctx context.Context, args json.RawMessage) 
 			Question:    strings.TrimSpace(input.Question),
 			ImageURLs:   imageURLs,
 		})
-		if inspErr == nil && inspected != nil {
+		if inspErr == nil && inspected != nil && strings.TrimSpace(inspected.VisionSummary) != "" {
 			obs.VisionSummary = strings.TrimSpace(inspected.VisionSummary)
 			if len(inspected.ImageURLs) > 0 {
 				obs.ImageURLs = inspected.ImageURLs
@@ -284,7 +307,7 @@ func (t *ReadVisionPageTool) Execute(ctx context.Context, args json.RawMessage) 
 			}
 			obs.Source = "vlm_inspector"
 		} else if inspErr != nil {
-			obs.RiskReasons = append(obs.RiskReasons, fmt.Sprintf("vision_inspector_error:%v", inspErr))
+			obs.RiskReasons = append(obs.RiskReasons, "vision_inspector_unavailable")
 		}
 	}
 
@@ -331,10 +354,14 @@ func (t *ReadVisionPageTool) Execute(ctx context.Context, args json.RawMessage) 
 	}
 
 	return &types.ToolResult{
-		Success: true,
-		Output:  out.String(),
+		Success:        true,
+		Output:         out.String(),
+		DocumentProofs: documentProofs(ctx, []*types.Knowledge{knowledge}),
+		ReplayEvidence: replayChunkEvidence(ctx, knowledge, pageChunks),
+		Evidence:       readDocumentEvidence(ctx, knowledge, visionTextEvidenceRows(pageChunks, input.Page)),
 		Data: map[string]interface{}{
 			"knowledge_id":   obs.KnowledgeID,
+			"title":          obs.Title,
 			"page":           obs.Page,
 			"page_class":     obs.PageClass,
 			"image_urls":     obs.ImageURLs,
@@ -348,6 +375,42 @@ func (t *ReadVisionPageTool) Execute(ctx context.Context, args json.RawMessage) 
 	}, nil
 }
 
+func visionTextEvidenceRows(chunks []*types.Chunk, page int) []readChunkRow {
+	var rows []readChunkRow
+	for _, c := range chunks {
+		if chunkOnlyOnPage(c, page) {
+			rows = append(rows, readChunkRow{chunk: c})
+		}
+	}
+	return rows
+}
+
+func chunkOnlyOnPage(ch *types.Chunk, page int) bool {
+	if !chunkMatchesPage(ch, page) {
+		return false
+	}
+	for _, loc := range ch.SourceLocators {
+		if loc.Page > 0 && loc.Page != page {
+			return false
+		}
+	}
+	return true
+}
+
+func imageBelongsToPage(img types.ImageInfo, page int, chunkOnlyOnRequestedPage bool) bool {
+	matched := false
+	for _, ref := range []string{img.URL, img.OriginalURL} {
+		for _, m := range pageImageNumberRe.FindAllStringSubmatch(ref, -1) {
+			n, err := strconv.Atoi(m[1])
+			if err != nil || n != page {
+				return false
+			}
+			matched = true
+		}
+	}
+	return matched || chunkOnlyOnRequestedPage
+}
+
 func chunkMatchesPage(ch *types.Chunk, page int) bool {
 	if ch == nil {
 		return false
@@ -355,21 +418,6 @@ func chunkMatchesPage(ch *types.Chunk, page int) bool {
 	for _, loc := range ch.SourceLocators {
 		if loc.Page == page {
 			return true
-		}
-	}
-	return false
-}
-
-func imageURLMatchesPage(u string, page int) bool {
-	if u == "" {
-		return false
-	}
-	matches := pageImageNumberRe.FindAllStringSubmatch(u, -1)
-	for _, m := range matches {
-		if len(m) >= 2 {
-			if n, err := strconv.Atoi(m[1]); err == nil && n == page {
-				return true
-			}
 		}
 	}
 	return false

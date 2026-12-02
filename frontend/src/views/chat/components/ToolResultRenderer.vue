@@ -108,6 +108,10 @@
       :output="output" :data="toolData" :success="success"
     />
 
+    <template v-else-if="displayType === 'agristats' && toolData?.agristats">
+      <AgriStatsCard v-if="!statisticsShownInAnswer" :agristats="toolData.agristats as AgriStatsResult" />
+    </template>
+
     <VisionPageToolCard
       v-else-if="displayType === 'read_vision_page'"
       :data="toolData"
@@ -142,6 +146,8 @@
 
 <script setup lang="ts">
 import { computed } from 'vue';
+import AgriStatsCard from '@/components/cropcanon/AgriStatsCard.vue';
+import type { AgriStatsResult } from '@/api/cropcanon';
 import type {
   DisplayType,
   SearchResultsData,
@@ -196,11 +202,15 @@ interface Props {
   toolData?: Record<string, any>;
   output?: string;
   arguments?: Record<string, any>;
+  answerAgriStats?: AgriStatsResult;
 }
 
 const props = withDefaults(defineProps<Props>(), { success: undefined });
 
 const toolData = computed(() => props.toolData || {});
+const statisticsShownInAnswer = computed(() => Boolean(props.answerAgriStats?.matched &&
+  props.answerAgriStats.sql === toolData.value.agristats?.sql &&
+  JSON.stringify(props.answerAgriStats.rows) === JSON.stringify(toolData.value.agristats?.rows)));
 const displayType = computed(() => {
   if (props.displayType) return props.displayType;
   if (props.toolName === 'read_vision_page') return 'read_vision_page';

@@ -145,6 +145,11 @@ func SanitizeAgentStepsForStorage(steps []types.AgentStep) []types.AgentStep {
 	out := make([]types.AgentStep, len(steps))
 	for i, step := range steps {
 		out[i] = step
+		if step.VerificationProtected {
+			out[i].Thought, out[i].Progress, out[i].ProgressEventID = "", "", ""
+			out[i].ReasoningContent, out[i].ReasoningSignature, out[i].ReasoningMetadata = "", "", nil
+			out[i].VerificationProtected = false
+		}
 		if len(step.ToolCalls) == 0 {
 			continue
 		}
@@ -155,6 +160,14 @@ func SanitizeAgentStepsForStorage(steps []types.AgentStep) []types.AgentStep {
 				continue
 			}
 			result := *tc.Result
+			// Only the private suspension snapshot retains verification evidence.
+			// Completed message history keeps normal source references, not a
+			// second copy of raw tool passages and parser metadata.
+			result.Evidence = nil
+			result.DocumentProofs = nil
+			result.ReplayEvidence = nil
+			result.NoSourceContent = false
+			result.ComputedTable = nil
 			if tc.Name == "local_browser" || tc.Name == ToolSearchKnowledge || tc.Name == ToolReadFile {
 				// Screenshot bytes already live in Data for the result card;
 				// knowledge and file images are read again from storage.

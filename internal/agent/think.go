@@ -344,7 +344,7 @@ func (e *AgentEngine) streamThinkingToEventBus(
 			return
 		}
 		emittedEventTypes["thought_chunk"]++
-		e.eventBus.Emit(ctx, event.Event{
+		e.emitEvent(ctx, event.Event{
 			ID:        thinkingID,
 			Type:      event.EventAgentThought,
 			SessionID: sessionID,
@@ -384,7 +384,7 @@ func (e *AgentEngine) streamThinkingToEventBus(
 		closeThinking()
 		answerStreamed = true
 		emittedEventTypes["final_answer_chunk"]++
-		e.eventBus.Emit(ctx, event.Event{
+		e.emitEvent(ctx, event.Event{
 			ID:        answerID,
 			Type:      event.EventAgentFinalAnswer,
 			SessionID: sessionID,
@@ -408,7 +408,7 @@ func (e *AgentEngine) streamThinkingToEventBus(
 				if toolCallID != "" && toolName != "" && !pendingToolCalls[toolCallID] {
 					pendingToolCalls[toolCallID] = true
 					emittedEventTypes["tool_call_pending"]++
-					e.eventBus.Emit(ctx, event.Event{
+					e.emitEvent(ctx, event.Event{
 						ID:        fmt.Sprintf("%s-tool-call-pending", toolCallID),
 						Type:      event.EventAgentToolCall,
 						SessionID: sessionID,
@@ -421,7 +421,7 @@ func (e *AgentEngine) streamThinkingToEventBus(
 					})
 				} else if toolCallID != "" && pendingToolCalls[toolCallID] && args != nil {
 					emittedEventTypes["tool_call_progress"]++
-					_ = e.eventBus.Emit(ctx, event.Event{
+					_ = e.emitEvent(ctx, event.Event{
 						ID:        fmt.Sprintf("%s-tool-call-progress", toolCallID),
 						Type:      event.EventAgentToolCall,
 						SessionID: sessionID,
@@ -445,7 +445,7 @@ func (e *AgentEngine) streamThinkingToEventBus(
 						thinkingToolIDs[toolCallID] = eventID
 					}
 					emittedEventTypes["thinking_tool_chunk"]++
-					e.eventBus.Emit(ctx, event.Event{
+					e.emitEvent(ctx, event.Event{
 						ID:        eventID,
 						Type:      event.EventAgentThought,
 						SessionID: sessionID,
@@ -481,7 +481,7 @@ func (e *AgentEngine) streamThinkingToEventBus(
 			if chunk.Content != "" {
 				thinkPart, answerPart := splitter.Feed(chunk.Content)
 				if splitter.TakeAnswerReset() && answerStreamed {
-					_ = e.eventBus.Emit(
+					_ = e.emitEvent(
 						ctx,
 						event.Event{
 							ID: answerID, Type: event.EventAgentFinalAnswer, SessionID: sessionID,
@@ -514,7 +514,7 @@ func (e *AgentEngine) streamThinkingToEventBus(
 		// A user cancellation is the exception: there is no retry, and the
 		// partial text is the only answer the user has.
 		if ctx.Err() == nil && answerStreamed {
-			_ = e.eventBus.Emit(ctx, event.Event{
+			_ = e.emitEvent(ctx, event.Event{
 				ID:        answerID,
 				Type:      event.EventAgentFinalAnswer,
 				SessionID: sessionID,

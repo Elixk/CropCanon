@@ -486,6 +486,7 @@ func roundMetric(v float64) float64 {
 }
 
 var evalStatsPipeline = []types.EventType{
+	types.AGRI_STATS,
 	types.DOMAIN_ROUTE,
 	types.CHUNK_SEARCH,
 	types.MULTIHOP_SEARCH,
@@ -905,9 +906,6 @@ func buildEvaluationCaseResult(
 				parseRisk = true
 			}
 		}
-		if docCrop == "" && idx < len(qaPair.PassageCrops) {
-			docCrop = strings.ToLower(strings.TrimSpace(qaPair.PassageCrops[idx]))
-		}
 		if isCrossCropContaminated(qaPair, docCrop, sr.Content) {
 			crossCropContaminated = true
 		}
@@ -948,19 +946,6 @@ func buildEvaluationCaseResult(
 		}
 	}
 
-	if len(evidenceEntries) == 0 {
-		for idx, p := range qaPair.Passages {
-			if strings.TrimSpace(p) == "" {
-				continue
-			}
-			evidenceEntries = append(evidenceEntries, &verifier.EvidenceEntry{
-				CitationID:        fmt.Sprintf("S%d", idx+1),
-				Content:           p,
-				NormalizedContent: verifier.NormalizeVerificationText(p),
-			})
-		}
-	}
-
 	var vRes *verifier.VerificationResult
 	if cm != nil && cm.VerificationResult != nil {
 		switch typed := cm.VerificationResult.(type) {
@@ -986,40 +971,15 @@ func buildEvaluationCaseResult(
 	if qaPair.Unanswerable {
 		citationVerified = abstained
 	} else if !abstained {
-		citationVerified = vRes.Status == verifier.StatusSupported || len(vRes.VerifiedCitations) > 0
-		if !citationVerified && len(qaPair.ExpectedQuotes) > 0 {
-			allFound := true
-			for _, q := range qaPair.ExpectedQuotes {
-				if !strings.Contains(verifier.NormalizeVerificationText(generated), verifier.NormalizeVerificationText(q)) {
-					allFound = false
-					break
-				}
-			}
-			citationVerified = allFound
-		}
+		citationVerified = vRes.Status == verifier.StatusSupported && len(vRes.VerifiedCitations) > 0
 	}
 
 	numericAccurate := evaluateNumericAccuracy(qaPair, generated, abstained, vRes)
 
-	stageOrder := cm.PipelineTrace
-	if len(stageOrder) == 0 {
-		stageOrder = []string{
-			string(types.DOMAIN_ROUTE),
-			string(types.CHUNK_SEARCH),
-			string(types.CHUNK_RERANK),
-			string(types.EVIDENCE_GATE),
-			string(types.CHAT_COMPLETION),
-			string(types.ANSWER_VERIFY),
-		}
-	}
-	perStageMs := roundMetric(latencyMs / float64(max(len(stageOrder), 1)))
-	stages := make([]types.EvaluationStageSpan, 0, len(stageOrder))
-	for _, st := range stageOrder {
-		stages = append(stages, types.EvaluationStageSpan{
-			Stage:      st,
-			DurationMs: perStageMs,
-			Status:     "ok",
-		})
+	stages := append([]types.EvaluationStageSpan{}, cm.StageSpans...)
+	stageOrder := make([]string, 0, len(stages))
+	for _, st := range stages {
+		stageOrder = append(stageOrder, st.Stage)
 	}
 
 	conflicts := make([]string, 0, len(vRes.Conflicts))

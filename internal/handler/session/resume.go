@@ -200,6 +200,22 @@ func (h *Handler) buildResumeRequest(
 		req.AgentTenantID != session.TenantID && effectiveTenantID != req.AgentTenantID {
 		return nil, state, fmt.Errorf("shared KB workspace is no longer available for agent %s", req.AgentID)
 	}
+	ctx = types.WithQARuntimeOptions(ctx, req.RuntimeOptions)
+	if req.RuntimeOptions.AuditMode {
+		validator, ok := h.sessionService.(interface {
+			ValidateQAAuditScope(context.Context, *types.QARequest) error
+		})
+		if !ok {
+			return nil, state, fmt.Errorf("audit authorization is unavailable")
+		}
+		if err := validator.ValidateQAAuditScope(ctx, &types.QARequest{
+			Session: session, Query: req.Query, CustomAgent: customAgent,
+			KnowledgeBaseIDs: req.KnowledgeBaseIDs, KnowledgeIDs: req.KnowledgeIDs,
+			TagScopes: req.TagScopes, SharedAgentReadOnly: shared && req.SharedAgentReadOnly,
+		}); err != nil {
+			return nil, state, err
+		}
+	}
 
 	// Mark the message as generating again before the run publishes itself
 	// as live: an awaiting message is not treated as a live run.
@@ -218,9 +234,10 @@ func (h *Handler) buildResumeRequest(
 		requestID = prompt.RequestID
 	}
 	return &qaRequestContext{
-		ctx:       ctx,
-		query:     req.Query,
-		userInput: req.Query,
+		qaRuntimeOpts: req.RuntimeOptions,
+		ctx:           ctx,
+		query:         req.Query,
+		userInput:     req.Query,
 		// The run outlives this request, and gin recycles its context.
 		c:                   c.Copy(),
 		sessionID:           prompt.SessionID,

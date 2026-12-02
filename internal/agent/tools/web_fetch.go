@@ -494,6 +494,23 @@ func buildWebFetchToolResult(ctx context.Context, results []*webFetchItemResult)
 	if allFailed {
 		toolResult.Error = "all page fetches failed"
 	}
+	for _, result := range results {
+		if !collectEvidence(ctx) {
+			break
+		}
+		if result == nil || result.status != "success" {
+			continue
+		}
+		content, _ := result.data["raw_content"].(string)
+		url, _ := result.data["url"].(string)
+		if content == "" || url == "" {
+			continue
+		}
+		toolResult.Evidence = append(toolResult.Evidence, &types.SearchResult{
+			ID: fmt.Sprintf("web:%s:%v", url, result.data["offset"]), Content: content,
+			KnowledgeSource: url, KnowledgeTitle: url, MatchType: types.MatchTypeWebSearch, Score: 1,
+		})
+	}
 	return toolResult
 }
 

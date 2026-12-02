@@ -17,9 +17,11 @@ type stubEvalSessionService struct {
 	interfaces.SessionService
 	answersByQuestion map[string]string
 	docsByQuestion    map[string][]*types.SearchResult
+	stageSpans        []types.EvaluationStageSpan // fixture data for persistence assertions, not measured latency
 }
 
 func (s *stubEvalSessionService) KnowledgeQAByEvent(_ context.Context, cm *types.ChatManage, _ []types.EventType) error {
+	cm.StageSpans = append([]types.EvaluationStageSpan(nil), s.stageSpans...)
 	cm.PipelineTrace = []string{
 		string(types.DOMAIN_ROUTE),
 		string(types.CHUNK_SEARCH),
@@ -174,8 +176,9 @@ func TestEvaluationPersistenceAcrossRestartAndCrossVersionComparison(t *testing.
 
 	// Run 1 (Baseline v1: has numeric inaccuracy on SC-01, cross-crop contamination, and fails to abstain on SC-02)
 	sessV1 := &stubEvalSessionService{
+		stageSpans: []types.EvaluationStageSpan{{Stage: "domain_route", DurationMs: 12.5, Status: "ok"}},
 		answersByQuestion: map[string]string{
-			"ROC22在广西蔗区宿根蔗亩产是多少？":      "ROC22平均亩产为 9.99 吨。",
+			"ROC22在广西蔗区宿根蔗亩产是多少？":   "ROC22平均亩产为 9.99 吨。",
 			"ROC22在极地冰盖露地越冬成活率是多少？": "越冬成活率为 85%。",
 		},
 		docsByQuestion: map[string][]*types.SearchResult{
@@ -232,8 +235,9 @@ func TestEvaluationPersistenceAcrossRestartAndCrossVersionComparison(t *testing.
 
 	// Run 2 (Improved v2: verified [S1] citation + accurate 6.45 number + zero wheat contamination + proper abstention on SC-02)
 	sessV2 := &stubEvalSessionService{
+		stageSpans: []types.EvaluationStageSpan{{Stage: "domain_route", DurationMs: 9.5, Status: "ok"}},
 		answersByQuestion: map[string]string{
-			"ROC22在广西蔗区宿根蔗亩产是多少？":      "广西蔗区主栽品种 ROC22 宿根蔗平均亩产为 6.45 吨 [S1]。",
+			"ROC22在广西蔗区宿根蔗亩产是多少？":   "广西蔗区主栽品种 ROC22 宿根蔗平均亩产为 6.45 吨 [S1]。",
 			"ROC22在极地冰盖露地越冬成活率是多少？": "无法回答：当前知识库证据不足以回答极地冰盖露地越冬成活率。",
 		},
 		docsByQuestion: map[string][]*types.SearchResult{
@@ -296,7 +300,7 @@ func TestEvaluationPersistenceAcrossRestartAndCrossVersionComparison(t *testing.
 	require.Equal(t, "v1-baseline", loadedV1.Task.VersionTag)
 	require.InDelta(t, 0.3, loadedV1.Params.VectorThreshold, 1e-6)
 	require.Len(t, loadedV1.CaseResults, 2)
-	require.NotEmpty(t, loadedV1.CaseResults[0].PipelineTrace.Stages)
+	require.Equal(t, sessV1.stageSpans, loadedV1.CaseResults[0].PipelineTrace.Stages)
 	require.NotEmpty(t, loadedV1.CaseResults[0].PipelineTrace.RetrievedDocs)
 
 	loadedV2, err := svcReopened.EvaluationResult(ctx, "eval-run-v2")
@@ -305,6 +309,7 @@ func TestEvaluationPersistenceAcrossRestartAndCrossVersionComparison(t *testing.
 	require.Equal(t, "v2-cropcanon", loadedV2.Task.VersionTag)
 	require.InDelta(t, 0.6, loadedV2.Params.VectorThreshold, 1e-6)
 	require.Len(t, loadedV2.CaseResults, 2)
+	require.Equal(t, sessV2.stageSpans, loadedV2.CaseResults[0].PipelineTrace.Stages)
 	require.NotNil(t, loadedV2.Metric.AgronomyMetrics)
 	require.InDelta(t, 1.0, loadedV2.Metric.AgronomyMetrics.CitationVerificationRate, 1e-6)
 	require.InDelta(t, 1.0, loadedV2.Metric.AgronomyMetrics.NumericAccuracy, 1e-6)

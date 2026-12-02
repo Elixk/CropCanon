@@ -231,6 +231,26 @@ func TestAgentStreamHandlerEmitsAgriStatsEvent(t *testing.T) {
 	require.Equal(t, payload, streams.events[0].Data["agristats"])
 }
 
+func TestAgentToolStatisticsStayIntermediateUntilFinalSelection(t *testing.T) {
+	streams := &capturingStreamManager{}
+	msg := &types.Message{}
+	h := NewAgentStreamHandler(context.Background(), "s", "m", "r", 1, time.Now(), msg, streams, event.NewEventBus(), nil, nil, nil)
+	err := h.handleToolResult(context.Background(), event.Event{ID: "tool-stats", Data: event.AgentToolResultData{
+		ToolName: "data_analysis", Success: true, Data: map[string]interface{}{"agristats": map[string]interface{}{
+			"matched": true, "summary_markdown": "deterministic result", "sql": "SELECT 1", "row_count": 1,
+		}},
+	}})
+	require.NoError(t, err)
+	require.Len(t, streams.events, 1)
+	require.Equal(t, types.ResponseTypeToolResult, streams.events[0].Type)
+	require.Empty(t, msg.AgriStats)
+	require.NoError(t, h.handleAgriStats(context.Background(), event.Event{Data: event.AgriStatsData{Result: map[string]interface{}{"summary_markdown": "deterministic result"}}}))
+	require.Contains(t, string(msg.AgriStats), "deterministic result")
+	require.NoError(t, h.handleAgriStats(context.Background(), event.Event{Data: event.AgriStatsData{Clear: true}}))
+	require.Equal(t, "null", string(msg.AgriStats), "nonzero JSON null must clear an already persisted suspended turn")
+	require.Empty(t, msg.Verification)
+}
+
 func TestAgentStreamHandlerEmitsVerificationEventAndClearsReferencesOnAbstention(t *testing.T) {
 	streams := &capturingStreamManager{}
 	bus := event.NewEventBus()
@@ -248,11 +268,11 @@ func TestAgentStreamHandlerEmitsVerificationEventAndClearsReferencesOnAbstention
 
 	// 1. Emit unsupported verification result (keeps references, appends SSE verification event)
 	unsupportedPayload := map[string]any{
-		"status":             "unsupported",
-		"abstained":          false,
-		"VerifiedCitations":  []string{},
-		"conflicts":          []map[string]any{{"type": "numeric_mismatch", "claim_value": "17.9%"}},
-		"citations_cleared":  false,
+		"status":            "unsupported",
+		"abstained":         false,
+		"VerifiedCitations": []string{},
+		"conflicts":         []map[string]any{{"type": "numeric_mismatch", "claim_value": "17.9%"}},
+		"citations_cleared": false,
 	}
 	require.NoError(t, bus.Emit(context.Background(), event.Event{
 		ID:   "evt-verify-1",
@@ -293,3 +313,22 @@ func TestAgentStreamHandlerEmitsVerificationEventAndClearsReferencesOnAbstention
 	require.Empty(t, assistantMsg.KnowledgeReferences)
 }
 
+func TestCropCanonStreamPersistsResultsAndRejectsLateReferences(t *testing.T) {
+	ctx := context.Background()
+	streams := &capturingStreamManager{}
+	msg := &types.Message{ID: "msg", SessionID: "session"}
+	h := NewAgentStreamHandler(ctx, "session", "msg", "request", 1, time.Now(), msg, streams, nil, nil, nil, nil)
+	require.NoError(t, h.handleAgriStats(ctx, event.Event{Data: event.AgriStatsData{Result: map[string]interface{}{"rows": [][]int{{1, 2}}}}}))
+	require.JSONEq(t, `{"rows":[[1,2]]}`, string(msg.AgriStats))
+	require.NoError(t, h.handleVerification(ctx, event.Event{Data: event.VerificationData{Result: map[string]interface{}{"status": "abstained", "citations_cleared": true}, Abstained: true, CitationsCleared: true}}))
+	require.JSONEq(t, `{"status":"abstained","citations_cleared":true}`, string(msg.Verification))
+	require.NoError(t, h.handleReferences(ctx, event.Event{Data: event.AgentReferencesData{References: []*types.SearchResult{{ID: "late"}}}}))
+	require.Empty(t, msg.KnowledgeReferences)
+	require.Empty(t, h.knowledgeRefs)
+	require.Equal(t, "null", string(msg.AgriStats))
+	require.NoError(t, h.handleAgriStats(ctx, event.Event{Data: event.AgriStatsData{Result: map[string]interface{}{"matched": true}}}))
+	require.Equal(t, "null", string(msg.AgriStats))
+	require.Len(t, streams.events, 3)
+	require.Equal(t, types.ResponseTypeReferences, streams.events[1].Type)
+	require.Empty(t, streams.events[1].Data["references"])
+}

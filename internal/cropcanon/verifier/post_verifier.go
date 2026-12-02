@@ -99,6 +99,7 @@ type parsedNumber struct {
 	IsPercent  bool
 	IsYear     bool
 	ScaledBase float64 // normalized value when Chinese/English multiplier word attached
+	start, end int     // byte offsets in the original sentence
 }
 
 // VerifyQuote70 checks whether a normalized up-to-70-character prefix/probe of
@@ -340,7 +341,10 @@ func verifySingleSentence(
 		combinedRaw.WriteByte('\n')
 	}
 	allEvRaw := combinedRaw.String()
-	evNumbers := extractNumbers(allEvRaw)
+	// Bind a numeric assertion to one evidence sentence/row with its year and
+	// named codes. Pooling numbers across unrelated rows accepts swapped years.
+	numericEvidence := boundNumericEvidence(cleanSent, candidates)
+	evNumbers := extractNumbers(numericEvidence)
 
 	// 2. Alphanumeric cultivar / standard / ontology code anchor verification.
 	claimCodes := codeAnchorRe.FindAllString(cleanSent, -1)
@@ -384,23 +388,25 @@ func verifySingleSentence(
 			}
 			continue
 		}
+		comparable, bound := bindComparableNumbers(cleanSent, numericEvidence, cn, claimNumbers, evNumbers)
+		if !bound {
+			sv.Conflicts = append(sv.Conflicts, ConflictItem{
+				SentenceIndex: idx, Type: ConflictNumericMismatch, ClaimValue: strings.TrimSpace(cn.Raw + " " + cn.Unit),
+				CitationIDs: citedIDs, Detail: "same-dimension values cannot be bound to a unique local label in the cited evidence",
+			})
+			continue
+		}
 
 		// 3b. Undisclosed-as-zero guard: claiming 0 when evidence never discloses an
 		// explicit non-undisclosed 0 value.
 		if math.Abs(cn.Value) < 1e-12 {
 			hasDisclosedZero := false
-			for _, line := range strings.Split(allEvRaw, "\n") {
-				if undisclosedMarker.MatchString(line) {
-					continue
-				}
-				for _, en := range extractNumbers(line) {
-					if !en.IsYear && math.Abs(en.Value) < 1e-12 {
+			if !undisclosedMarker.MatchString(numericEvidence) {
+				for _, en := range comparable {
+					if math.Abs(en.Value) < 1e-12 {
 						hasDisclosedZero = true
 						break
 					}
-				}
-				if hasDisclosedZero {
-					break
 				}
 			}
 			if !hasDisclosedZero {
@@ -417,7 +423,7 @@ func verifySingleSentence(
 
 		// 3c. Scale-aware numeric match (1, 1e3, 1e6, 1e9) with strict 1% relative tolerance,
 		// explicitly distinguishing 10x/0.1x/100x magnitude errors from numeric tampering.
-		matched, magErr, closestEv := matchNumberAgainstEvidence(cn, evNumbers, tol)
+		matched, magErr, closestEv := matchNumberAgainstEvidence(cn, comparable, tol)
 		if !matched {
 			cType := ConflictNumericMismatch
 			detail := fmt.Sprintf("claim number %s%s not supported by evidence (closest=%s)", cn.Raw, cn.Unit, closestEv)
@@ -442,7 +448,7 @@ func verifySingleSentence(
 	}
 
 	// 5. Minimum lexical grounding check when sentence carries neither numbers nor quotes.
-	if len(sv.Conflicts) == 0 && len(claimNumbers) == 0 && !sv.QuoteVerified && bestOverlap < 0.20 {
+	if len(sv.Conflicts) == 0 && !sv.QuoteVerified && bestOverlap < 0.20 {
 		sv.Conflicts = append(sv.Conflicts, ConflictItem{
 			SentenceIndex: idx,
 			Type:          ConflictQuoteMismatch,
@@ -454,6 +460,113 @@ func verifySingleSentence(
 
 	sv.Supported = len(sv.Conflicts) == 0
 	return sv
+}
+
+// A row containing multiple measurements in the same dimension is not a bag
+// of interchangeable values. Narrow an ambiguous dimension to the unique
+// number with the same local wording, independent of its value and unit scale.
+// If names are paraphrased and cannot be aligned, leave the claim unverified.
+func bindComparableNumbers(claim, evidence string, target parsedNumber, claimNumbers, evNumbers []parsedNumber) ([]parsedNumber, bool) {
+	family, _ := unitFamilyAndFactor(target.Unit)
+	inFamily := func(n parsedNumber) bool {
+		f, _ := unitFamilyAndFactor(n.Unit)
+		return !n.IsYear && f == family
+	}
+	var eligible []parsedNumber
+	for _, n := range evNumbers {
+		if inFamily(n) {
+			eligible = append(eligible, n)
+		}
+	}
+	claimCount := 0
+	for _, n := range claimNumbers {
+		if inFamily(n) {
+			claimCount++
+		}
+	}
+	if len(eligible) <= 1 && claimCount <= 1 {
+		return eligible, true
+	}
+	left, right := numberLocalLabel(claim, target, claimNumbers)
+	if strings.IndexFunc(left+right, unicode.IsLetter) < 0 {
+		return nil, false
+	}
+	var bound []parsedNumber
+	for _, n := range eligible {
+		evLeft, evRight := numberLocalLabel(evidence, n, evNumbers)
+		if strings.HasSuffix(evLeft, left) && strings.HasPrefix(evRight, right) {
+			bound = append(bound, n)
+		}
+	}
+	return bound, len(bound) == 1
+}
+
+func numberLocalLabel(text string, n parsedNumber, all []parsedNumber) (string, string) {
+	// Exclude adjacent measurement values; preserve named codes and years in
+	// the wording. Commas inside numbers are already inside a matched span.
+	start, end := 0, len(text)
+	for _, other := range all {
+		if other.IsYear {
+			continue
+		}
+		if other.end <= n.start {
+			start = max(start, other.end)
+		}
+		if other.start >= n.end {
+			end = min(end, other.start)
+		}
+	}
+	left, right := text[start:n.start], text[n.end:end]
+	const separators = ",，、;；|\n"
+	if i := strings.LastIndexAny(left, separators); i >= 0 {
+		_, width := utf8.DecodeRuneInString(left[i:])
+		left = left[i+width:]
+	}
+	if i := strings.IndexAny(right, separators); i >= 0 {
+		right = right[:i]
+	}
+	normalize := func(s string) string {
+		return strings.TrimFunc(NormalizeVerificationText(modelHandleStripRe.ReplaceAllString(s, " ")), func(r rune) bool {
+			return unicode.IsSpace(r) || unicode.IsPunct(r)
+		})
+	}
+	return normalize(left), normalize(right)
+}
+
+func boundNumericEvidence(claim string, candidates []*EvidenceEntry) string {
+	var years []string
+	for _, number := range extractNumbers(claim) {
+		if number.IsYear {
+			years = append(years, number.Raw)
+		}
+	}
+	codes := codeAnchorRe.FindAllString(claim, -1)
+	probe := NormalizeVerificationText(numberTokenRe.ReplaceAllString(claim, " "))
+	bestScore := -1.0
+	best := ""
+	for _, candidate := range candidates {
+		for _, row := range splitClaimSentences(candidate.Content) {
+			bound := true
+			for _, year := range years {
+				if !strings.Contains(row, year) {
+					bound = false
+				}
+			}
+			for _, code := range codes {
+				if !strings.Contains(strings.ToUpper(row), strings.ToUpper(code)) {
+					bound = false
+				}
+			}
+			if !bound {
+				continue
+			}
+			score := tokenCoverage(lexicalUnits(probe), NormalizeVerificationText(numberTokenRe.ReplaceAllString(row, " ")))
+			if score > bestScore {
+				bestScore, best = score, row
+			}
+		}
+	}
+	return best
 }
 
 func selectBestEvidenceForSentence(
@@ -488,87 +601,40 @@ func selectBestEvidenceForSentence(
 	return best, bestScore, directQuote
 }
 
-// matchNumberAgainstEvidence checks cn against evNumbers using exact 1 / 1e3 / 1e6 / 1e9
-// scale factors and tol (1%) relative tolerance.
-// Identical explicit non-scalable units (e.g. both "%", or both "t/ha") require scale=1;
-// differing/converted units allow {1, 1e3, 1e6, 1e9, 1e-3, 1e-6, 1e-9}.
-// Any 10x / 0.1x / 100x / 0.01x discrepancy (or same-unit 1000x tampering) is flagged
-// specifically as magErr=true!
+// Compare only identical dimensions after explicit conversion. A missing unit
+// never licenses arbitrary powers of ten or a change of physical dimension.
 func matchNumberAgainstEvidence(cn parsedNumber, evNumbers []parsedNumber, tol float64) (matched bool, magErr bool, closest string) {
-	if len(evNumbers) == 0 {
-		return false, false, "none"
-	}
-
-	target := math.Abs(cn.ScaledBase)
-	bestRelDiff := math.Inf(1)
-
-	scales := []float64{1.0, 1e3, 1e6, 1e9, 1e-3, 1e-6, 1e-9}
-
+	family, factor := unitFamilyAndFactor(cn.Unit)
+	target := cn.ScaledBase * factor
+	best := math.Inf(1)
 	for _, en := range evNumbers {
 		if en.IsYear {
 			continue
 		}
-		evVal := math.Abs(en.ScaledBase)
-		if evVal == 0 {
+		ef, scale := unitFamilyAndFactor(en.Unit)
+		if ef != family {
 			continue
 		}
-
-		sameExplicitUnit := hasSameExplicitUnit(cn, en)
-		// 1. Direct scale=1 check (always valid unless units explicitly conflict by 1000x, e.g. kg vs t).
-		relDiff1 := math.Abs(evVal-target) / math.Max(evVal, 1e-9)
-		if relDiff1 < bestRelDiff {
-			bestRelDiff = relDiff1
-			closest = strings.TrimSpace(en.Raw + " " + en.Unit)
+		actual := en.ScaledBase * scale
+		if math.Signbit(target) != math.Signbit(actual) {
+			continue
 		}
-		if relDiff1 <= tol && !explicitUnitScaleConflict(cn, en) {
-			return true, false, strings.TrimSpace(en.Raw + " " + en.Unit)
+		diff := math.Abs(actual-target) / math.Max(math.Abs(actual), 1e-9)
+		if diff < best {
+			best, closest = diff, strings.TrimSpace(en.Raw+" "+en.Unit)
 		}
-
-		// 2. Scale-factor check across {1e3, 1e6, 1e9, 1e-3, 1e-6, 1e-9} ONLY when
-		// neither side is locked to the exact same explicit unit (prevents excusing
-		// "120 t/ha -> 120,000 t/ha" while supporting "120 t/ha -> 120,000 kg/ha" or
-		// raw table numbers scaled by 1e3/1e6/1e9).
-		if !sameExplicitUnit && !cn.IsPercent && !en.IsPercent {
-			for _, sc := range scales[1:] {
-				scaled := evVal * sc
-				relDiff := math.Abs(scaled-target) / math.Max(scaled, 1e-9)
-				if relDiff <= tol {
-					return true, false, strings.TrimSpace(en.Raw + " " + en.Unit)
-				}
+		if diff <= tol {
+			return true, false, closest
+		}
+		if actual != 0 && target != 0 {
+			ratio := math.Abs(target / actual)
+			power := math.Round(math.Log10(ratio))
+			if math.Abs(power) >= 1 && math.Abs(ratio-math.Pow(10, power))/math.Pow(10, power) <= 0.05 {
+				magErr = true
 			}
-		}
-
-		// 3. Detect power-of-10 magnitude error (e.g. 10x, 0.1x, 100x, 0.01x, or same-unit 1000x).
-		ratio := target / evVal
-		log10Ratio := math.Log10(ratio)
-		nearestPow10 := math.Round(log10Ratio)
-		if math.Abs(nearestPow10) >= 1 && math.Abs(ratio-math.Pow(10, nearestPow10))/math.Pow(10, nearestPow10) <= 0.05 {
-			magErr = true
-			closest = strings.TrimSpace(en.Raw + " " + en.Unit)
 		}
 	}
 	return false, magErr, closest
-}
-
-func hasSameExplicitUnit(a, b parsedNumber) bool {
-	if a.IsPercent && b.IsPercent {
-		return true
-	}
-	ua := canonicalUnit(a.Unit)
-	ub := canonicalUnit(b.Unit)
-	return ua != "" && ub != "" && ua == ub
-}
-
-func explicitUnitScaleConflict(a, b parsedNumber) bool {
-	if a.IsPercent != b.IsPercent && (a.Unit != "" && b.Unit != "") {
-		return true
-	}
-	ua, sa := unitFamilyAndFactor(a.Unit)
-	ub, sb := unitFamilyAndFactor(b.Unit)
-	if ua != "" && ua == ub && sa != sb {
-		return true
-	}
-	return false
 }
 
 func canonicalUnit(u string) string {
@@ -584,28 +650,44 @@ func canonicalUnit(u string) string {
 }
 
 func unitFamilyAndFactor(u string) (string, float64) {
-	switch strings.ToLower(strings.TrimSpace(u)) {
-	case "t/ha", "吨/公顷":
+	switch canonicalUnit(u) {
+	case "t/ha":
 		return "yield_area", 1e3
 	case "kg/ha":
-		return "yield_area", 1.0
+		return "yield_area", 1
+	case "kg/mu":
+		return "yield_area", 15
 	case "gt":
-		return "mass", 1e9
+		return "mass_t", 1e9
 	case "mt":
-		return "mass", 1e6
+		return "mass_t", 1e6
 	case "kt":
-		return "mass", 1e3
+		return "mass_t", 1e3
+	case "万吨":
+		return "mass_t", 1e4
 	case "g/kg":
-		return "conc", 1e3
+		return "mass_concentration", 1e3
 	case "mg/kg":
-		return "conc", 1.0
+		return "mass_concentration", 1
+	case "mg/l":
+		return "volume_concentration", 1
+	case "%":
+		return "ratio", 0.01
+	case "‰":
+		return "ratio", 0.001
+	case "m":
+		return "length", 1
+	case "cm":
+		return "length", 0.01
+	case "mm":
+		return "length", 0.001
 	default:
-		return "", 1.0
+		return "exact:" + canonicalUnit(u), 1
 	}
 }
 
 func extractNumbers(text string) []parsedNumber {
-	cleaned := modelHandleStripRe.ReplaceAllString(text, " ")
+	cleaned := modelHandleStripRe.ReplaceAllStringFunc(text, func(m string) string { return strings.Repeat(" ", len(m)) })
 	// Strip code anchors like ROC22, GT42, NY/T 1234-2020 cultivar/standard IDs first
 	// so "ROC22" does not emit "22" as a standalone measurement!
 	cleaned = codeAnchorRe.ReplaceAllStringFunc(cleaned, func(m string) string {
@@ -613,20 +695,19 @@ func extractNumbers(text string) []parsedNumber {
 		return strings.Repeat(" ", len(m))
 	})
 
-	matches := numberTokenRe.FindAllStringSubmatch(cleaned, -1)
+	matches := numberTokenRe.FindAllStringSubmatchIndex(cleaned, -1)
 	var out []parsedNumber
 	for _, m := range matches {
-		if len(m) < 2 {
-			continue
-		}
-		rawNum := strings.ReplaceAll(strings.TrimSpace(m[1]), ",", "")
+		rawNum := strings.ReplaceAll(cleaned[m[2]:m[3]], ",", "")
 		val, err := strconv.ParseFloat(rawNum, 64)
 		if err != nil || math.IsNaN(val) || math.IsInf(val, 0) {
 			continue
 		}
 		unit := ""
-		if len(m) >= 3 {
-			unit = strings.TrimSpace(m[2])
+		end := m[3]
+		if m[4] >= 0 {
+			unit = cleaned[m[4]:m[5]]
+			end = m[5]
 		}
 		isPct := unit == "%" || unit == "‰"
 		isYear := unit == "" && !strings.Contains(rawNum, ".") && val >= 1900 && val <= 2100 && len(rawNum) == 4
@@ -638,11 +719,13 @@ func extractNumbers(text string) []parsedNumber {
 			unit = ""
 		case "万":
 			scaledBase = val * 1e4
+			unit = ""
 		case "百万", "million":
 			scaledBase = val * 1e6
 			unit = ""
 		case "亿":
 			scaledBase = val * 1e8
+			unit = ""
 		case "十亿", "billion":
 			scaledBase = val * 1e9
 			unit = ""
@@ -655,6 +738,8 @@ func extractNumbers(text string) []parsedNumber {
 			IsPercent:  isPct,
 			IsYear:     isYear,
 			ScaledBase: scaledBase,
+			start:      m[2],
+			end:        end,
 		})
 	}
 	return out
@@ -908,6 +993,8 @@ func resolveSentenceEvidence(
 	for _, cid := range citedIDs {
 		if e, ok := byID[cid]; ok {
 			resolved = append(resolved, e)
+		} else {
+			return nil
 		}
 	}
 	return resolved
@@ -986,4 +1073,31 @@ func truncateRunes(s string, maxRunes int) string {
 		return s
 	}
 	return string(r[:maxRunes])
+}
+
+// NormalizeStoredCitations uses persisted chunk-to-citation identities, never
+// the position of a citation in a reordered retrieval result.
+func NormalizeStoredCitations(text string, byChunk map[string]string) (string, error) {
+	entries := make(map[string]*EvidenceEntry, len(byChunk))
+	allowed := make(map[string]bool, len(byChunk))
+	for chunk, citation := range byChunk {
+		entries[chunk] = &EvidenceEntry{CitationID: citation}
+		allowed[citation] = true
+	}
+	normalized := rewriteExpandedCitationTags(text, entries)
+	if strings.Contains(normalized, "[S0]") {
+		return "", fmt.Errorf("answer contains an unmapped citation")
+	}
+	code := regexp.MustCompile("(?s)```.*?(?:```|$)|`[^`\\n]*`")
+	prose := code.ReplaceAllString(normalized, " ")
+	brackets := regexp.MustCompile(`\[\s*S?\d+(?:[\s,，、;；]+S?\d+)*\s*\]`)
+	digits := regexp.MustCompile(`\d+`)
+	for _, bracket := range brackets.FindAllString(prose, -1) {
+		for _, number := range digits.FindAllString(bracket, -1) {
+			if !allowed["S"+number] {
+				return "", fmt.Errorf("answer references an unverified citation S%s", number)
+			}
+		}
+	}
+	return normalized, nil
 }

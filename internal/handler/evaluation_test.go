@@ -121,7 +121,7 @@ func TestEvaluationHandlerCompareAndImportDataset(t *testing.T) {
 		Task: &types.EvaluationTask{ID: "run-2", TenantID: 7, DatasetID: "sugarcane-bench"},
 	}
 	cpDir := t.TempDir()
-	h := NewEvaluationHandlerWithDistiller(svc, bookdistill.NewDistiller(nil, cpDir))
+	h := NewEvaluationHandlerWithDistiller(svc, bookdistill.NewDistiller(bookdistill.NewHeuristicBackend(), cpDir))
 
 	r := gin.New()
 	r.Use(middleware.ErrorHandler())
@@ -198,7 +198,7 @@ func TestEvaluationHandlerCompareAndImportDataset(t *testing.T) {
 func TestEvaluationHandlerBookDistillSecurityAndTenantIsolation(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	cpBase := t.TempDir()
-	h := NewEvaluationHandlerWithDistiller(newFakeEvaluationService(), bookdistill.NewDistiller(nil, cpBase))
+	h := NewEvaluationHandlerWithDistiller(newFakeEvaluationService(), bookdistill.NewDistiller(bookdistill.NewHeuristicBackend(), cpBase))
 
 	r := gin.New()
 	r.Use(middleware.ErrorHandler())

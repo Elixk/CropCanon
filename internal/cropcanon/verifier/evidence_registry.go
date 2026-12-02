@@ -19,10 +19,10 @@ import (
 // to a concrete retrieved chunk and its original document/page/BBox locator.
 type EvidenceEntry struct {
 	Order             int                  `json:"order"`
-	CitationID        string               `json:"citation_id"`    // e.g. "S1"
-	Label             string               `json:"label"`          // e.g. "[S1]"
-	ChunkID           string               `json:"chunk_id"`       // canonical chunk UUID or fallback key
-	KnowledgeID       string               `json:"knowledge_id"`   // parent document ID
+	CitationID        string               `json:"citation_id"`  // e.g. "S1"
+	Label             string               `json:"label"`        // e.g. "[S1]"
+	ChunkID           string               `json:"chunk_id"`     // canonical chunk UUID or fallback key
+	KnowledgeID       string               `json:"knowledge_id"` // parent document ID
 	KnowledgeBaseID   string               `json:"knowledge_base_id,omitempty"`
 	Title             string               `json:"title,omitempty"`
 	Page              int                  `json:"page,omitempty"`
@@ -42,6 +42,7 @@ type EvidenceRegistry struct {
 	byChunkKey  map[string]*EvidenceEntry
 	byCitation  map[string]*EvidenceEntry
 	turnChunkID map[string]bool
+	maxOrder    int
 }
 
 // NewEvidenceRegistry constructs an empty EvidenceRegistry.
@@ -128,7 +129,7 @@ func (r *EvidenceRegistry) registerOne(sr *types.SearchResult, fromHistory bool)
 	if existing, ok := r.byChunkKey[key]; ok {
 		if !fromHistory {
 			r.turnChunkID[key] = true
-			if sr.Content != "" && existing.Content == "" {
+			if sr.Content != "" {
 				existing.Content = sr.Content
 				existing.NormalizedContent = NormalizeVerificationText(sr.Content)
 			}
@@ -146,7 +147,18 @@ func (r *EvidenceRegistry) registerOne(sr *types.SearchResult, fromHistory bool)
 		return existing
 	}
 
-	order := len(r.entries) + 1
+	order := r.maxOrder + 1
+	// Only server-persisted history may reserve an existing label. Current
+	// retrieval metadata must never choose or replace another source's ID.
+	if fromHistory {
+		label := strings.TrimSpace(sr.Metadata["citation_id"])
+		if n, err := strconv.Atoi(strings.TrimPrefix(label, "S")); err == nil && n > 0 && n < 1_000_000 && label == fmt.Sprintf("S%d", n) && r.byCitation[label] == nil {
+			order = n
+		}
+	}
+	if order > r.maxOrder {
+		r.maxOrder = order
+	}
 	cid := fmt.Sprintf("S%d", order)
 	label := fmt.Sprintf("[%s]", cid)
 	entry := &EvidenceEntry{
@@ -164,6 +176,9 @@ func (r *EvidenceRegistry) registerOne(sr *types.SearchResult, fromHistory bool)
 		NormalizedContent: NormalizeVerificationText(sr.Content),
 		Score:             sr.Score,
 		FromHistory:       fromHistory,
+	}
+	if fromHistory {
+		entry.Content, entry.NormalizedContent = "", ""
 	}
 	r.entries = append(r.entries, entry)
 	r.byChunkKey[key] = entry
@@ -188,7 +203,7 @@ func (r *EvidenceRegistry) Entries() []*EvidenceEntry {
 }
 
 // CurrentTurnEntries returns evidence entries active in the current turn.
-// Falls back to all entries if none were explicitly marked for this turn.
+// History reserves labels only; it never substitutes for current retrieval.
 func (r *EvidenceRegistry) CurrentTurnEntries() []*EvidenceEntry {
 	if r == nil {
 		return nil
@@ -197,19 +212,23 @@ func (r *EvidenceRegistry) CurrentTurnEntries() []*EvidenceEntry {
 	defer r.mu.RUnlock()
 	var out []*EvidenceEntry
 	for _, e := range r.entries {
-		key := e.ChunkID
-		if key == "" {
-			key = fmt.Sprintf("%s#%d", e.KnowledgeID, e.Page)
-		}
-		if r.turnChunkID[key] {
+		if key := r.entryKey(e); r.turnChunkID[key] {
 			out = append(out, e)
 		}
 	}
-	if len(out) == 0 && len(r.entries) > 0 {
-		out = make([]*EvidenceEntry, len(r.entries))
-		copy(out, r.entries)
-	}
 	return out
+}
+
+func (r *EvidenceRegistry) entryKey(entry *EvidenceEntry) string {
+	if entry.ChunkID != "" {
+		return entry.ChunkID
+	}
+	for key, candidate := range r.byChunkKey {
+		if candidate == entry {
+			return key
+		}
+	}
+	return ""
 }
 
 // GetByCitationID looks up an entry by "S1" or "[S1]" (case-insensitive).
@@ -254,6 +273,7 @@ func (r *EvidenceRegistry) Clear() {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.entries = nil
+	r.maxOrder = 0
 	r.byChunkKey = make(map[string]*EvidenceEntry)
 	r.byCitation = make(map[string]*EvidenceEntry)
 	r.turnChunkID = make(map[string]bool)

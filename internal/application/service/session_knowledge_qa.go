@@ -115,6 +115,10 @@ func (s *sessionService) KnowledgeQA(
 		return fmt.Errorf("build search targets: %w", err)
 	}
 
+	if err := s.authorizeAuditTargets(ctx, searchTargets); err != nil {
+		return err
+	}
+
 	// Create chat management object with session settings
 	logger.Infof(
 		ctx,
@@ -177,9 +181,7 @@ func (s *sessionService) KnowledgeQA(
 	// rewrite, fallback, FAQ strategy, history turns)
 	s.applyAgentOverridesToChatManage(ctx, req.CustomAgent, chatManage)
 	if qaOpts, ok := types.QARuntimeOptionsFromContext(ctx); ok {
-		if qaOpts.AuditMode {
-			chatManage.AuditMode = true
-		}
+		chatManage.AuditMode = qaOpts.AuditMode
 		if len(qaOpts.CropScope) > 0 {
 			chatManage.CropScope = append([]string(nil), qaOpts.CropScope...)
 		}
@@ -227,6 +229,7 @@ func (s *sessionService) KnowledgeQA(
 		chatManage.UserContent = userContent
 
 		pipeline = types.NewPipelineBuilder().
+			AddIf(chatManage.DataAnalysisEnabled, types.AGRI_STATS).
 			AddIf(hasHistory, types.LOAD_HISTORY).
 			Add(types.MEMORY_RECALL).
 			Add(types.CHAT_COMPLETION_STREAM).
@@ -234,6 +237,7 @@ func (s *sessionService) KnowledgeQA(
 	} else {
 		// RAG — dynamically assemble based on feature flags.
 		pipeline = types.NewPipelineBuilder().
+			AddIf(chatManage.DataAnalysisEnabled, types.AGRI_STATS).
 			AddIf(hasHistory, types.LOAD_HISTORY).
 			Add(types.MEMORY_RECALL).
 			Add(types.QUERY_UNDERSTAND).
@@ -709,6 +713,10 @@ func (s *sessionService) KnowledgeQAByEvent(ctx context.Context,
 	var understandProgress *chatpipeline.StageProgress
 	var understandStart time.Time
 	for _, eventType := range eventList {
+		// A matched catalog query bypasses retrieval and free-form generation.
+		if chatManage.AgriStatsResult != nil && eventType != types.CHAT_COMPLETION && eventType != types.CHAT_COMPLETION_STREAM {
+			continue
+		}
 		stageStart := time.Now()
 		// Wrap each pipeline stage in a Langfuse span so the trace timeline
 		// shows the gaps between LLM/embedding/rerank generations (the work
@@ -765,6 +773,7 @@ func (s *sessionService) KnowledgeQAByEvent(ctx context.Context,
 			retrievalProgress = nil
 		}
 		stageDuration := time.Since(stageStart)
+		recordCropCanonStage(chatManage, eventType, stageDuration, err)
 		var spanErr error
 		if err != nil && err != chatpipeline.ErrSearchNothing {
 			spanErr = err.Err
@@ -800,7 +809,30 @@ func (s *sessionService) KnowledgeQAByEvent(ctx context.Context,
 				"reason":      "search_nothing",
 				"strategy":    string(chatManage.FallbackStrategy),
 			})
-			s.handleFallbackResponse(ctx, chatManage)
+			if chatManage.VerificationEnabled() {
+				// Empty recall is evidence failure, never a model-only fallback.
+				chatManage.SearchResult = nil
+				chatManage.RerankResult = nil
+				chatManage.MergeResult = nil
+				chatManage.EvidenceRegistry = nil
+				completion := types.CHAT_COMPLETION
+				for _, planned := range eventList {
+					if planned == types.CHAT_COMPLETION_STREAM {
+						completion = planned
+						break
+					}
+				}
+				for _, fallbackStage := range []types.EventType{types.EVIDENCE_GATE, completion} {
+					fallbackStart := time.Now()
+					gateErr := s.eventManager.Trigger(ctx, fallbackStage, chatManage)
+					recordCropCanonStage(chatManage, fallbackStage, time.Since(fallbackStart), gateErr)
+					if gateErr != nil {
+						return gateErr.Err
+					}
+				}
+			} else {
+				s.handleFallbackResponse(ctx, chatManage)
+			}
 			return nil
 		}
 
@@ -1416,4 +1448,17 @@ func (s *sessionService) resolveWebSearchMaxResults(ctx context.Context, req *ty
 		return types.EffectiveWebSearchConfig(tenantInfo.WebSearchConfig).MaxResults
 	}
 	return types.DefaultWebSearchMaxResults
+}
+
+func recordCropCanonStage(cm *types.ChatManage, stage types.EventType, elapsed time.Duration, err *chatpipeline.PluginError) {
+	status := "ok"
+	if err != nil {
+		status = "error"
+	} else if stage == types.CHAT_COMPLETION_STREAM {
+		status = "started"
+	}
+	if err == chatpipeline.ErrSearchNothing {
+		status = "empty"
+	}
+	cm.StageSpans = append(cm.StageSpans, types.EvaluationStageSpan{Stage: string(stage), DurationMs: float64(elapsed.Microseconds()) / 1000, Status: status})
 }

@@ -144,7 +144,7 @@ func emitAgriStatsResult(
 }
 
 func (p *PluginDataAnalysis) ActivationEvents() []types.EventType {
-	return []types.EventType{types.DATA_ANALYSIS}
+	return []types.EventType{types.AGRI_STATS, types.DATA_ANALYSIS}
 }
 
 func (p *PluginDataAnalysis) OnEvent(
@@ -153,13 +153,13 @@ func (p *PluginDataAnalysis) OnEvent(
 	chatManage *types.ChatManage,
 	next func() *PluginError,
 ) *PluginError {
-	if !chatManage.NeedsRetrieval() {
+	if eventType != types.AGRI_STATS && !chatManage.NeedsRetrieval() {
 		return next()
 	}
 
 	// 0. Prioritize the deterministic multi-table CropCanon agristats engine
 	// before falling back to legacy single-file dataFiles[0] LLM SQL generation.
-	if p.agristatsEngine != nil && p.agristatsEngine.HasTables() {
+	if chatManage.AgriStatsResult == nil && p.agristatsEngine != nil && p.agristatsEngine.HasTables() {
 		queryText := strings.TrimSpace(chatManage.Query)
 		if queryText == "" {
 			queryText = strings.TrimSpace(chatManage.RewriteQuery)
@@ -197,14 +197,18 @@ func (p *PluginDataAnalysis) OnEvent(
 				}
 				chatManage.MergeResult = append([]*types.SearchResult{analysisResult}, chatManage.MergeResult...)
 				pipelineInfo(ctx, "DataAnalysis", "agristats_matched", map[string]interface{}{
-					"scope":       agriRes.Scope,
-					"tables_used": agriRes.TablesUsed,
-					"row_count":   agriRes.RowCount,
+					"scope":        agriRes.Scope,
+					"tables_used":  agriRes.TablesUsed,
+					"row_count":    agriRes.RowCount,
 					"out_of_range": agriRes.OutOfRange,
 				})
 				return next()
 			}
 		}
+	}
+
+	if eventType == types.AGRI_STATS || chatManage.AgriStatsResult != nil {
+		return next()
 	}
 
 	// 1. Lossless fallback to legacy single-file CSV/Excel DuckDB analysis when

@@ -3,6 +3,7 @@ package milvus
 import (
 	"context"
 	"fmt"
+	"github.com/Tencent/WeKnora/internal/types"
 )
 
 func (m *milvusRepository) MoveKnowledgeIndices(
@@ -55,7 +56,9 @@ func drainMoveRows(ctx context.Context, targetKB string,
 			seen[row.ID] = true
 			copyOfRow := row.MilvusVectorEmbedding
 			copyOfRow.KnowledgeBaseID = targetKB
-			copyOfRow.TagID = ""
+			if copyOfRow.TagID != types.DefaultParseRiskTagID {
+				copyOfRow.TagID = ""
+			}
 			batch = append(batch, &copyOfRow)
 		}
 		if err := write(ctx, batch); err != nil {

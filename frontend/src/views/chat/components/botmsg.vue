@@ -156,6 +156,8 @@
         <PromoteWikiModal
             v-if="!embeddedMode && session?.verification?.status === 'supported' && !session?.verification?.abstained"
             v-model:visible="promoteWikiOpen"
+            :session-id="sessionId"
+            :message-id="messageIdForArtifacts"
             :question="userQuery"
             :answer="getActualContent()"
             :verification="session?.verification"
@@ -287,6 +289,7 @@ const props = defineProps({
 // The popover evaluates sessionId during setup, so it must follow defineProps.
 const { float: citationFloat, rebind: rebindCitations, cancelClose: cancelCitationClose, scheduleClose: scheduleCitationClose } = useChatCitationPopover(parentMd, {
     getKnowledgeReferences: () => props.session?.knowledge_references,
+    messageId: () => persistedAssistantId(props.session) || String(props.session?.id || ''),
     sessionId: () => props.sessionId,
 });
 

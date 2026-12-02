@@ -62,14 +62,14 @@ var allowedMetadataPlatforms = map[string]bool{
 }
 
 var allowedOAFullTextProviders = map[string]bool{
-	PlatformArXiv:      true,
-	PlatformEuropePMC:  true,
-	PlatformPubMed:     true,
-	PlatformUnpaywall:  true,
-	PlatformOpenAIRE:   true,
-	PlatformOpenAlex:   true,
-	PlatformCrossRef:   true,
-	"pmc":              true,
+	PlatformArXiv:     true,
+	PlatformEuropePMC: true,
+	PlatformPubMed:    true,
+	PlatformUnpaywall: true,
+	PlatformOpenAIRE:  true,
+	PlatformOpenAlex:  true,
+	PlatformCrossRef:  true,
+	"pmc":             true,
 }
 
 // FieldSourceProvenance records the provenance of a metadata field across merged records.
@@ -109,10 +109,10 @@ type AcademicRecord struct {
 }
 
 var (
-	doiPattern       = regexp.MustCompile(`(?i)^10\.\d{4,9}/[^\s]+$`)
-	arxivModernRe    = regexp.MustCompile(`(?i)^(\d{4}\.\d{4,5})(?:v\d+)?$`)
-	arxivLegacyRe    = regexp.MustCompile(`(?i)^([a-z\-]+(?:\.[a-z]{2})?/\d{7})(?:v\d+)?$`)
-	pmidDigitsRe     = regexp.MustCompile(`^\d{1,10}$`)
+	doiPattern    = regexp.MustCompile(`(?i)^10\.\d{4,9}/[^\s]+$`)
+	arxivModernRe = regexp.MustCompile(`(?i)^(\d{4}\.\d{4,5})(?:v\d+)?$`)
+	arxivLegacyRe = regexp.MustCompile(`(?i)^([a-z\-]+(?:\.[a-z]{2})?/\d{7})(?:v\d+)?$`)
+	pmidDigitsRe  = regexp.MustCompile(`^\d{1,10}$`)
 )
 
 // IsAllowedMetadataPlatform checks whether platform is in the open metadata whitelist.
@@ -235,50 +235,61 @@ func DeduplicateAndMergeRecords(records []AcademicRecord) []AcademicRecord {
 		return nil
 	}
 
-	var merged []AcademicRecord
-	doiIdx := make(map[string]int)
-	arxivIdx := make(map[string]int)
-	pmidIdx := make(map[string]int)
-	extIdx := make(map[string]int)
-
-	for _, raw := range records {
+	// Resolve connected identifier components before merging metadata. A later
+	// bridge record may connect an existing DOI-only and arXiv-only record;
+	// selecting just the first matching index leaves a duplicate behind.
+	normalized := make([]AcademicRecord, len(records))
+	parents := make([]int, len(records))
+	indices := map[string]int{}
+	var root func(int) int
+	root = func(i int) int {
+		if parents[i] != i {
+			parents[i] = root(parents[i])
+		}
+		return parents[i]
+	}
+	for i, raw := range records {
+		parents[i] = i
 		rec := normalizeRecordIdentifiers(raw)
 		ensureRecordFieldSources(&rec)
-
-		target := -1
+		normalized[i] = rec
+		keys := []string{rec.ExternalID}
 		if rec.DOI != "" {
-			if idx, ok := doiIdx[rec.DOI]; ok {
-				target = idx
+			keys = append(keys, "doi:"+rec.DOI)
+		}
+		if rec.ArXivID != "" {
+			keys = append(keys, "arxiv:"+rec.ArXivID)
+		}
+		if rec.PMID != "" {
+			keys = append(keys, "pmid:"+rec.PMID)
+		}
+		for _, key := range keys {
+			if previous, ok := indices[key]; ok {
+				left, right := root(i), root(previous)
+				if left > right {
+					parents[left] = right
+				} else {
+					parents[right] = left
+				}
+			} else {
+				indices[key] = i
 			}
 		}
-		if target < 0 && rec.ArXivID != "" {
-			if idx, ok := arxivIdx[rec.ArXivID]; ok {
-				target = idx
-			}
-		}
-		if target < 0 && rec.PMID != "" {
-			if idx, ok := pmidIdx[rec.PMID]; ok {
-				target = idx
-			}
-		}
-		if target < 0 {
-			if idx, ok := extIdx[rec.ExternalID]; ok {
-				target = idx
-			}
-		}
-
-		if target < 0 {
-			newIdx := len(merged)
-			merged = append(merged, rec)
-			registerRecordIndices(newIdx, rec, doiIdx, arxivIdx, pmidIdx, extIdx)
-			continue
-		}
-
-		mergeIntoRecord(&merged[target], rec)
-		merged[target].ExternalID = CanonicalExternalID(merged[target])
-		registerRecordIndices(target, merged[target], doiIdx, arxivIdx, pmidIdx, extIdx)
 	}
-
+	var merged []AcademicRecord
+	positions := map[int]int{}
+	for i, rec := range normalized {
+		component := root(i)
+		if at, ok := positions[component]; ok {
+			mergeIntoRecord(&merged[at], rec)
+		} else {
+			positions[component] = len(merged)
+			merged = append(merged, rec)
+		}
+	}
+	for i := range merged {
+		merged[i].ExternalID = CanonicalExternalID(merged[i])
+	}
 	return merged
 }
 
@@ -294,25 +305,6 @@ func normalizeRecordIdentifiers(rec AcademicRecord) AcademicRecord {
 		rec.AccessStatus = AccessStatusNeedsInstitution
 	}
 	return rec
-}
-
-func registerRecordIndices(
-	idx int,
-	rec AcademicRecord,
-	doiIdx, arxivIdx, pmidIdx, extIdx map[string]int,
-) {
-	if rec.DOI != "" {
-		doiIdx[rec.DOI] = idx
-	}
-	if rec.ArXivID != "" {
-		arxivIdx[rec.ArXivID] = idx
-	}
-	if rec.PMID != "" {
-		pmidIdx[rec.PMID] = idx
-	}
-	if rec.ExternalID != "" {
-		extIdx[rec.ExternalID] = idx
-	}
 }
 
 func ensureRecordFieldSources(rec *AcademicRecord) {
@@ -511,7 +503,7 @@ func VerifyOAPDF(data []byte, expectedTitle, expectedDOI string) (string, string
 		}
 	}
 
-	return digest, PDFVerifyStatusVerified, nil
+	return digest, PDFVerifyStatusNotChecked, nil
 }
 
 func stripPDFBinaryStreams(data []byte) []byte {

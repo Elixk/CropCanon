@@ -23,11 +23,17 @@ import (
 
 // WikiPageHandler handles HTTP requests for wiki page operations
 type WikiPageHandler struct {
-	wikiService   interfaces.WikiPageService
-	kbService     interfaces.KnowledgeBaseService
-	lintService   *service.WikiLintService
-	auditService  interfaces.AuditLogService
-	memoryService interfaces.MemoryService
+	wikiService    interfaces.WikiPageService
+	kbService      interfaces.KnowledgeBaseService
+	lintService    *service.WikiLintService
+	auditService   interfaces.AuditLogService
+	memoryService  interfaces.MemoryService
+	messageService interfaces.MessageService
+}
+
+func (h *WikiPageHandler) WithMessageService(messages interfaces.MessageService) *WikiPageHandler {
+	h.messageService = messages
+	return h
 }
 
 // NewWikiPageHandler creates a new wiki page handler
@@ -1326,6 +1332,7 @@ func (h *WikiPageHandler) AutoFix(c *gin.Context) {
 // @Security     Bearer
 // @Router       /wiki/promote-qa [post]
 func (h *WikiPageHandler) PromoteQA(c *gin.Context) {
+	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, 1<<20)
 	var req service.WikiPromoteQARequest
 	if err := c.ShouldBindJSON(&req); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid request body: " + err.Error()})
@@ -1437,6 +1444,15 @@ func (h *WikiPageHandler) PromoteQA(c *gin.Context) {
 		ctx = grant.WithGrant(ctx)
 	}
 
+	if err := h.resolvePromotionSource(c, &req); err != nil {
+		status := http.StatusConflict
+		var appErr *errors.AppError
+		if stderrors.As(err, &appErr) {
+			status = appErr.HTTPCode
+		}
+		c.JSON(status, gin.H{"error": err.Error()})
+		return
+	}
 	ctx = types.WithWikiEditSource(ctx, types.WikiEditSourceUser)
 	resp, err := service.PromoteQAToWikiPage(ctx, h.wikiService, effectiveTenantID, &req)
 	if err != nil {

@@ -10,6 +10,8 @@ WeKnora 原生评测模块 `internal/application/service/evaluation.go` 仅通�
 
 ## Decision
 
+评测证据来源、阶段计时、消息核验结果持久化及生产蒸馏后端的现行约束由 [跨栈审查修复](2026-12-02-cropcanon-audit-repair.md) 补充；原规格中仍未实现的范围保持显式开放。
+
 1. **双库同步迁移与持久化评测引擎**：
    - 新增 PostgreSQL 迁移 `migrations/versioned/000135_evaluation_runs.{up,down}.sql` 与 SQLite 迁移 `migrations/sqlite/000052_evaluation_runs.{up,down}.sql`，创建 `evaluation_runs` 与 `evaluation_case_results` 两张持久化表，并在 `internal/database/migration_sqlite_versioned_schema_test.go` 登记双库一致性断言。
    - 在 `internal/application/service/evaluation.go` 中注入 `*gorm.DB` 构建 `evaluationPersistentStore`，持久化每次评测运行的检索/模型配置快照（`config_snapshot`）、聚合指标（`metric_snapshot` + 7 项农学指标列）及逐题 `EvaluationCaseResult`（含 `EvaluationPipelineTrace` 阶段耗时、召回文档作物域/风险状态与 `verifier.VerificationResult` 核验明细）。

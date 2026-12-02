@@ -213,6 +213,7 @@ type MemoryRecalledData struct {
 // payload (*agristats.AgriStatsResult) without importing agristats into event.
 type AgriStatsData struct {
 	Result interface{} `json:"result"`
+	Clear  bool        `json:"clear,omitempty"`
 }
 
 // VerificationData carries a structured CropCanon pre/post-generation evidence

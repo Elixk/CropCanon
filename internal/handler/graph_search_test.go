@@ -9,6 +9,7 @@ import (
 
 	"github.com/Tencent/WeKnora/internal/application/access"
 	"github.com/Tencent/WeKnora/internal/application/repository"
+	"github.com/Tencent/WeKnora/internal/cropcanon/graphinsights"
 	apperrors "github.com/Tencent/WeKnora/internal/errors"
 	"github.com/Tencent/WeKnora/internal/middleware"
 	"github.com/Tencent/WeKnora/internal/types"
@@ -16,6 +17,19 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/require"
 )
+
+func TestGraphInsightsRejectsStructuralAndTrailingPayloads(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	r := gin.New()
+	r.Use(middleware.ErrorHandler())
+	r.POST("/insights", NewGraphSearchHandler(nil, nil).AnalyzeAgronomicInsights)
+	for _, body := range []string{`{} {}`, `{"unknown":true}`, `{"top_k":101}`, `{"nodes":[` + strings.Repeat(`{},`, 512) + `{}]}`} {
+		w := httptest.NewRecorder()
+		r.ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/insights", strings.NewReader(body)))
+		require.Equal(t, http.StatusBadRequest, w.Code, w.Body.String())
+	}
+	require.Error(t, (AgronomicGraphInsightsRequest{Passages: []graphinsights.PassageDocument{{Entities: make([]graphinsights.OntologyNode, 2049)}}}).validateBudget())
+}
 
 type graphSearchHandlerServiceStub struct {
 	calls int

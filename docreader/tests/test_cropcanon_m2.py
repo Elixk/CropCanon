@@ -428,6 +428,24 @@ class TestDocxOmmlSymbolAndMht(unittest.TestCase):
 
 
 class TestPdfFiveWayRouterAndVlmHalfSplit(unittest.TestCase):
+    def test_vlm_callback_releases_pdfium_lock(self):
+        import threading
+        acquired = threading.Event()
+        def transcribe(items):
+            def probe():
+                with PDFIUM_LOCK:
+                    acquired.set()
+            worker = threading.Thread(target=probe, daemon=True)
+            worker.start()
+            if not acquired.wait(2):
+                raise RuntimeError("VLM call holds PDFium lock")
+            worker.join(2)
+            return {pno: "Clean page transcription" for pno, _, _ in items}
+        raw = _make_pdf_bytes([{"image_box": (20, 20, 575, 820), "lines": []}], pad_bytes=55_000)
+        result = PDFParser(file_name="lock.pdf", file_type="pdf", vlm_transcribe_fn=transcribe).parse_into_text(raw)
+        self.assertTrue(acquired.is_set())
+        self.assertEqual(result.metadata.get("vlm_recovered_pages"), [1])
+
     def test_five_way_classification(self):
         self.assertEqual(
             _classify_page(0.02, 500, text="Sugarcane sucrose content reached 14.8% in Guangxi."),

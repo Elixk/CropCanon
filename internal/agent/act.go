@@ -393,7 +393,7 @@ func (e *AgentEngine) emitToolOutcome(
 		result = &types.ToolResult{Success: false, Error: "no result"}
 	}
 
-	e.eventBus.Emit(ctx, event.Event{
+	e.emitEvent(ctx, event.Event{
 		ID:        toolCall.ID + "-tool-result",
 		Type:      event.EventAgentToolResult,
 		SessionID: sessionID,
@@ -409,7 +409,7 @@ func (e *AgentEngine) emitToolOutcome(
 		},
 	})
 
-	e.eventBus.Emit(ctx, event.Event{
+	e.emitEvent(ctx, event.Event{
 		ID:        toolCall.ID + "-tool-exec",
 		Type:      event.EventAgentTool,
 		SessionID: sessionID,
@@ -543,7 +543,7 @@ func (e *AgentEngine) runToolCallAnswered(
 
 	// Emit tool hint for UI progress display
 	toolHint := formatToolHint(executionName, executionArgs)
-	e.eventBus.Emit(ctx, event.Event{
+	e.emitEvent(ctx, event.Event{
 		ID:        tc.ID + "-tool-hint",
 		Type:      event.EventAgentToolCall,
 		SessionID: sessionID,

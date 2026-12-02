@@ -3,7 +3,9 @@ package types
 import (
 	"database/sql/driver"
 	"encoding/json"
+	"fmt"
 	"log"
+	"maps"
 	"time"
 
 	"github.com/Tencent/WeKnora/internal/utils"
@@ -260,16 +262,38 @@ type Model struct {
 // Value implements the driver.Valuer interface, used to convert ModelParameters to database value.
 // Encrypts APIKey and AppSecret before persisting to database (value receiver = no memory pollution).
 func (c ModelParameters) Value() (driver.Value, error) {
+	// These provider-specific credentials are just as sensitive as APIKey.
+	// Clone the map: a value receiver alone does not isolate map mutations.
+	keys := cropCanonExtraSecretKeys(c.Provider)
+	if len(keys) > 0 && cropCanonHasCredentials(c) && utils.GetAESKey() == nil {
+		return nil, fmt.Errorf("CropCanon provider credentials require a 32-byte SYSTEM_AES_KEY")
+	}
 	if key := utils.GetAESKey(); key != nil {
-		if c.APIKey != "" {
-			if encrypted, err := utils.EncryptAESGCM(c.APIKey, key); err == nil {
-				c.APIKey = encrypted
+		if len(keys) > 0 {
+			c.ExtraConfig = maps.Clone(c.ExtraConfig)
+			for _, name := range keys {
+				if secret := c.ExtraConfig[name]; secret != "" {
+					encrypted, err := utils.EncryptAESGCM(secret, key)
+					if err != nil {
+						return nil, fmt.Errorf("encrypt provider credential: %w", err)
+					}
+					c.ExtraConfig[name] = encrypted
+				}
 			}
 		}
-		if c.AppSecret != "" {
-			if encrypted, err := utils.EncryptAESGCM(c.AppSecret, key); err == nil {
-				c.AppSecret = encrypted
+		if c.APIKey != "" {
+			encrypted, err := utils.EncryptAESGCM(c.APIKey, key)
+			if err != nil {
+				return nil, fmt.Errorf("encrypt model api key: %w", err)
 			}
+			c.APIKey = encrypted
+		}
+		if c.AppSecret != "" {
+			encrypted, err := utils.EncryptAESGCM(c.AppSecret, key)
+			if err != nil {
+				return nil, fmt.Errorf("encrypt model app secret: %w", err)
+			}
+			c.AppSecret = encrypted
 		}
 	}
 	return json.Marshal(c)
@@ -287,6 +311,16 @@ func (c *ModelParameters) Scan(value interface{}) error {
 	}
 	if err := json.Unmarshal(b, c); err != nil {
 		return err
+	}
+	for _, name := range cropCanonExtraSecretKeys(c.Provider) {
+		if plain, ok := utils.DecryptStoredSecretLenient(c.ExtraConfig[name]); ok {
+			if c.ExtraConfig != nil {
+				c.ExtraConfig[name] = plain
+			}
+		} else {
+			c.ExtraConfig[name] = ""
+			log.Printf("[crypto] provider extra credential unavailable; reconfigure credentials")
+		}
 	}
 	// Lenient decrypt: a row with broken ciphertext (key rotated/removed)
 	// must still load — otherwise a single failure breaks ListModels and

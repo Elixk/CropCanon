@@ -223,6 +223,9 @@ func (t *MCPTool) Execute(ctx context.Context, args json.RawMessage) (*types.Too
 						if snapshot, snapshotVersion, snapErr = meta.Snapshot(); snapErr != nil {
 							// Without run state the approval can still block in memory.
 							logger.Warnf(ctx, "[Tool][MCPTool] capture run state for approval: %v", snapErr)
+							if collectEvidence(ctx) {
+								return &types.ToolResult{Success: false, Error: "Cannot persist this turn for approval; start a smaller turn."}, nil
+							}
 							snapshot = nil
 						}
 					}

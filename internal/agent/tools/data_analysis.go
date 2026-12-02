@@ -14,6 +14,7 @@ import (
 
 	filesvc "github.com/Tencent/WeKnora/internal/application/service/file"
 	"github.com/Tencent/WeKnora/internal/cropcanon/agristats"
+	"github.com/Tencent/WeKnora/internal/cropcanon/quarantine"
 
 	"github.com/Tencent/WeKnora/internal/logger"
 	"github.com/Tencent/WeKnora/internal/types"
@@ -179,7 +180,7 @@ func buildMissingColumnSuggestion(sqlErr error, schema *TableSchema) string {
 type DataAnalysisInput struct {
 	KnowledgeID string `json:"knowledge_id,omitempty" jsonschema:"doc://N document handle to query for ad-hoc uploaded CSV/Excel files"`
 	SQL         string `json:"sql,omitempty" jsonschema:"Read-only SELECT executed on the document. Reference the document as the table \"dataset\" (for example SELECT COUNT(*) FROM dataset); it is the only table available"` //nolint:lll // jsonschema tag
-	Query       string `json:"query,omitempty" jsonschema:"Optional natural-language agricultural statistics question routed first to CropCanon's deterministic multi-table DuckDB agristats engine"`                             //nolint:lll // jsonschema tag
+	Query       string `json:"query,omitempty" jsonschema:"Optional natural-language agricultural statistics question routed first to CropCanon's deterministic multi-table DuckDB agristats engine"`                            //nolint:lll // jsonschema tag
 }
 
 type DataAnalysisTool struct {
@@ -400,6 +401,16 @@ func (t *DataAnalysisTool) Execute(ctx context.Context, args json.RawMessage) (*
 			Error:   fmt.Sprintf("Failed to load knowledge ID '%s': %v", input.KnowledgeID, err),
 		}, err
 	}
+	var source *types.Knowledge
+	if collectEvidence(ctx) {
+		source, err = authorizeKnowledgeInSearchTargets(ctx, t.searchTargets, input.KnowledgeID, t.knowledgeService)
+		if err != nil {
+			return nil, err
+		}
+		if !types.AuditModeFromContext(ctx) && quarantine.EvaluateFromReadMetadata(source.GetMetadata()).ParseRisk {
+			return nil, fmt.Errorf("table source is quarantined")
+		}
+	}
 
 	if rewrittenSQL, fixes := reconcileSQLColumnsWithSchema(input.SQL, schema); len(fixes) > 0 {
 		logger.Infof(ctx, "[Tool][DataAnalysis] Auto-rewrote SQL identifiers for session %s: %v", t.sessionID, fixes)
@@ -444,11 +455,17 @@ func (t *DataAnalysisTool) Execute(ctx context.Context, args json.RawMessage) (*
 		}, err
 	}
 
-	queryOutput := t.formatQueryResults(results, input.SQL)
+	queryOutput := TruncateToolOutput(t.formatQueryResults(results, input.SQL), OutputBudget(ctx))
+	var computed *types.ComputedTableResult
+	if source != nil {
+		computed = &types.ComputedTableResult{KnowledgeID: source.ID, KnowledgeBaseID: source.KnowledgeBaseID,
+			FileHash: source.FileHash, UpdatedAt: source.UpdatedAt, SQL: input.SQL, Summary: queryOutput}
+	}
 	logger.Infof(ctx, "[Tool][DataAnalysis] Completed execution query, total %d rows for session %s", len(results), t.sessionID)
 	return &types.ToolResult{
-		Success: true,
-		Output:  queryOutput,
+		Success:       true,
+		Output:        queryOutput,
+		ComputedTable: computed,
 		Data: map[string]interface{}{
 			"rows":         results,
 			"row_count":    len(results),

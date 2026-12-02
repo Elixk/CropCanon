@@ -3,6 +3,7 @@ package handler
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"slices"
@@ -125,6 +126,23 @@ type AgronomicGraphInsightsRequest struct {
 	Resolution      float64                         `json:"resolution,omitempty"`
 }
 
+func (r AgronomicGraphInsightsRequest) validateBudget() error {
+	// Body bytes alone do not bound community/PPR work: many tiny entities
+	// or relations fit under 2 MiB. Count nested passages as well.
+	nodes, edges := len(r.Nodes), len(r.Edges)
+	for _, p := range r.Passages {
+		nodes += len(p.Entities)
+		edges += len(p.Relations)
+		if len(p.Content) > 32768 {
+			return fmt.Errorf("passage content exceeds 32 KiB")
+		}
+	}
+	if len(r.Nodes) > 512 || nodes > 2048 || edges > 4096 || len(r.Passages) > 512 || len(r.Query) > 2048 || r.TopK < 0 || r.TopK > 100 {
+		return fmt.Errorf("graph insights exceeds structural/query budget")
+	}
+	return nil
+}
+
 // AgronomicGraphInsightsResponse bundles the validated ontology snapshot,
 // Louvain community density & research gaps, and HippoRAG-2 PPR results.
 type AgronomicGraphInsightsResponse struct {
@@ -152,10 +170,19 @@ func (h *GraphSearchHandler) AnalyzeAgronomicInsights(c *gin.Context) {
 	var req AgronomicGraphInsightsRequest
 	if c.Request.Body != nil {
 		dec := json.NewDecoder(c.Request.Body)
+		dec.DisallowUnknownFields()
 		if err := dec.Decode(&req); err != nil && err != io.EOF {
 			_ = c.Error(apperrors.NewBadRequestError("Invalid agronomic graph insights request"))
 			return
 		}
+		if err := dec.Decode(new(interface{})); err != io.EOF {
+			_ = c.Error(apperrors.NewBadRequestError("Expected a single JSON graph request"))
+			return
+		}
+	}
+	if err := req.validateBudget(); err != nil {
+		_ = c.Error(apperrors.NewBadRequestError(err.Error()))
+		return
 	}
 
 	pathKBID := strings.TrimSpace(secutils.SanitizeForLog(c.Param("id")))
@@ -203,6 +230,13 @@ func (h *GraphSearchHandler) AnalyzeAgronomicInsights(c *gin.Context) {
 		}
 	}
 
+	if err := req.validateBudget(); err != nil {
+		_ = c.Error(apperrors.NewBadRequestError(err.Error()))
+		return
+	}
+	if err := c.Request.Context().Err(); err != nil {
+		return
+	}
 	snap := graphinsights.BuildValidatedSnapshot(req.Nodes, req.Edges)
 	louvain := graphinsights.AnalyzeLouvainInsights(snap, req.Resolution)
 
@@ -217,7 +251,13 @@ func (h *GraphSearchHandler) AnalyzeAgronomicInsights(c *gin.Context) {
 	if len(req.Passages) > 0 || req.Query != "" {
 		idx := graphinsights.NewPassageGraphIndex(taxonomy.DefaultCatalog())
 		for _, pdoc := range req.Passages {
-			_ = idx.AddDocumentIncremental(pdoc)
+			if err := c.Request.Context().Err(); err != nil {
+				return
+			}
+			if err := idx.AddDocumentIncremental(pdoc); err != nil {
+				_ = c.Error(apperrors.NewBadRequestError("Invalid passage in graph insights request"))
+				return
+			}
 		}
 		topK := req.TopK
 		if topK <= 0 {
@@ -250,6 +290,9 @@ func (h *GraphSearchHandler) populateRequestFromKBGraph(
 
 	cat := taxonomy.DefaultCatalog()
 	if h.graphRepo != nil {
+		if h.evidenceRepo == nil {
+			return nil, apperrors.NewServiceUnavailableError("Graph source validation is not configured")
+		}
 		candidates, err := h.graphRepo.SearchGraph(ctx, types.NameSpace{KnowledgeBase: kb.ID}, strings.TrimSpace(req.Query))
 		if err != nil {
 			logger.ErrorWithFields(ctx, err, nil)

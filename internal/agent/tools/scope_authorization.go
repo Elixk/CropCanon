@@ -90,6 +90,9 @@ func authorizeLoadedKnowledge(
 	if knowledge == nil {
 		return nil, fmt.Errorf("knowledge_id is required")
 	}
+	if excludedDocument(ctx, knowledge.ID) {
+		return nil, fmt.Errorf("document is excluded from the current retrieval scope")
+	}
 	if !searchTargets.ContainsKB(knowledge.KnowledgeBaseID) {
 		return nil, fmt.Errorf("knowledge base %s is not within the current Agent scope", knowledge.KnowledgeBaseID)
 	}
@@ -132,6 +135,9 @@ func authorizeChunkInSearchTargets(
 	}
 	if !chunk.IsEnabled {
 		return nil, fmt.Errorf("chunk %s is disabled", chunk.ID)
+	}
+	if excludedDocument(ctx, chunk.KnowledgeID) {
+		return nil, fmt.Errorf("document is excluded from the current retrieval scope")
 	}
 	if !searchTargets.ContainsKB(chunk.KnowledgeBaseID) {
 		return nil, fmt.Errorf("knowledge base %s is not within the current Agent scope", chunk.KnowledgeBaseID)

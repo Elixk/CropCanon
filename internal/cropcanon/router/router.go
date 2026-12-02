@@ -232,6 +232,18 @@ func RouteDomain(
 		targetSet[c] = struct{}{}
 	}
 
+	docCropsByID := make(map[string][]string, len(docs))
+	docCropsByKB := map[string][]string{}
+	for _, doc := range docs {
+		crops := documentCrops(doc, cat)
+		docCropsByID[doc.ID] = crops
+		for _, crop := range crops {
+			if !slices.Contains(docCropsByKB[doc.KnowledgeBaseID], crop) {
+				docCropsByKB[doc.KnowledgeBaseID] = append(docCropsByKB[doc.KnowledgeBaseID], crop)
+			}
+		}
+	}
+
 	// 2. Filter candidate KBs according to routing mode.
 	var selectedKBIDs []string
 	var excludedKBIDs []string
@@ -248,6 +260,13 @@ func RouteDomain(
 		}
 
 		kbCrops, isPublic := ClassifyKB(kb, cat)
+		// Neutral or mixed workspaces commonly lack crop names. Classify from
+		// the actual document metadata too; naming alone is not a partition.
+		for _, crop := range docCropsByKB[kb.ID] {
+			if !slices.Contains(kbCrops, crop) {
+				kbCrops = append(kbCrops, crop)
+			}
+		}
 		matchesTarget := false
 		matchesForeignCrop := false
 		for _, kc := range kbCrops {
@@ -318,6 +337,19 @@ func RouteDomain(
 			}
 		}
 		versionStatus := ""
+		if len(targetSet) > 0 {
+			crops := docCropsByID[doc.ID]
+			matched := false
+			for _, crop := range crops {
+				if _, ok := targetSet[crop]; ok {
+					matched = true
+					break
+				}
+			}
+			if len(crops) > 0 && !matched {
+				addExcludedDoc(doc.ID)
+			}
+		}
 		parseRisk := false
 		if doc.Metadata != nil {
 			versionStatus = doc.Metadata[MetadataKeyVersionStatus]
@@ -355,6 +387,13 @@ func RouteDomain(
 	}
 	decision.SuggestMultiHop = ShouldTriggerMultiHop(query, decision)
 	return decision
+}
+
+func documentCrops(doc DocDescriptor, cat *taxonomy.Catalog) []string {
+	if explicit := strings.TrimSpace(doc.Metadata["crop_domain"] + " " + doc.Metadata[MetadataKeyCropScope]); explicit != "" {
+		return normalizeCropList([]string{explicit})
+	}
+	return cat.DetectCrops(doc.Title).AllCrops
 }
 
 func normalizeCropList(raw []string) []string {

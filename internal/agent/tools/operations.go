@@ -539,6 +539,9 @@ func (t *RunOperationTool) confirm(
 			var snapErr error
 			if snapshot, snapshotVersion, snapErr = meta.Snapshot(); snapErr != nil {
 				logger.Warnf(ctx, "[Tool][RunOperation] capture run state for approval: %v", snapErr)
+				if collectEvidence(ctx) {
+					return confirmedCall{}, operationFailure("Cannot persist this turn for approval; start a smaller turn.")
+				}
 				snapshot = nil
 			}
 		}

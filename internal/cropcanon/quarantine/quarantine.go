@@ -157,54 +157,12 @@ func ApplyToKnowledge(knowledge *types.Knowledge, a Assessment) (string, error) 
 
 // ExtractFromKnowledge reads ParseRisk fields back out of knowledge.Metadata.
 func ExtractFromKnowledge(knowledge *types.Knowledge) Assessment {
-	a := Assessment{
-		ParseQualityScore: 1.0,
-		RiskReasons:       []string{},
+	if knowledge == nil {
+		return EvaluateFromReadMetadata(nil)
 	}
-	if knowledge == nil || len(knowledge.Metadata) == 0 {
-		return a
-	}
-	var raw map[string]any
-	if err := json.Unmarshal(knowledge.Metadata, &raw); err != nil {
-		return a
-	}
-	if v, ok := raw[MetadataKeyParseRisk]; ok {
-		switch b := v.(type) {
-		case bool:
-			a.ParseRisk = b
-		case string:
-			a.ParseRisk = strings.EqualFold(strings.TrimSpace(b), "true")
-		}
-	}
-	if v, ok := raw[MetadataKeyParseQualityScore]; ok {
-		switch n := v.(type) {
-		case float64:
-			a.ParseQualityScore = clamp01(n)
-		case string:
-			if parsed, err := strconv.ParseFloat(strings.TrimSpace(n), 64); err == nil {
-				a.ParseQualityScore = clamp01(parsed)
-			}
-		}
-	}
-	if v, ok := raw[MetadataKeyRiskReasons]; ok {
-		switch list := v.(type) {
-		case []any:
-			for _, item := range list {
-				if s := strings.TrimSpace(fmt.Sprint(item)); s != "" {
-					a.RiskReasons = append(a.RiskReasons, s)
-				}
-			}
-		case string:
-			a.RiskReasons = parseReasons(list)
-		}
-	}
-	if v, ok := raw[MetadataKeyQuarantineTagID].(string); ok {
-		a.QuarantineTagID = strings.TrimSpace(v)
-	}
-	if a.ParseRisk && a.QuarantineTagID == "" {
-		a.QuarantineTagID = ParseRiskTagID
-	}
-	return a
+	// Read and write paths must agree on legacy flags (yes, 1 and reason-only
+	// assessments). Reindexing must bind the same deterministic exclusion tag.
+	return EvaluateFromReadMetadata(knowledge.GetMetadata())
 }
 
 // ResolveChunkTagID returns the effective TagID for any chunk or index entry

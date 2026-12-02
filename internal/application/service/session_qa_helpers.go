@@ -351,8 +351,6 @@ func (s *sessionService) applyAgentOverridesToChatManage(
 	switch customAgent.ID {
 	case types.BuiltinCropCanonResearchQAID:
 		cm.EnableMultiHop = true
-	case types.BuiltinCropCanonParseRiskAuditID:
-		cm.AuditMode = true
 	}
 
 	if len(customAgent.Config.IntentPrompts) > 0 {

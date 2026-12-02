@@ -153,24 +153,19 @@ function findMatchingAssistantMessages(
 ): Array<Record<string, any>> {
   const dataId = typeof parsed?.id === 'string' ? parsed.id : '';
   const assistantId =
-    (typeof parsed?.assistant_message_id === 'string' && parsed.assistant_message_id) ||
-    currentAssistantMessageId ||
-    '';
+    (typeof parsed?.assistant_message_id === 'string' && parsed.assistant_message_id) || '';
 
   const matched = messagesList.filter((item) => {
     if (item?.role !== 'assistant') return false;
-    if (dataId && (item.request_id === dataId || item.id === dataId)) return true;
-    if (
-      assistantId &&
-      (item.id === assistantId ||
-        item.assistant_message_id === assistantId ||
-        item.request_id === assistantId)
-    ) {
-      return true;
-    }
-    return false;
+    // Event identity takes precedence over the currently active turn. A late
+    // event must never be OR-matched with the next turn's assistant ID.
+    if (assistantId) return item.id === assistantId || item.assistant_message_id === assistantId;
+    if (dataId) return item.request_id === dataId || item.id === dataId;
+    return !!currentAssistantMessageId &&
+      (item.id === currentAssistantMessageId || item.assistant_message_id === currentAssistantMessageId);
   });
   if (matched.length > 0) return matched;
+  if (dataId || assistantId || currentAssistantMessageId) return [];
 
   for (let i = messagesList.length - 1; i >= 0; i--) {
     const item = messagesList[i];
@@ -264,6 +259,7 @@ export function applyCropCanonStreamEvent(
       target.verification = verification;
       if (verification.abstained || verification.citations_cleared) {
         for (const msg of targets) {
+          msg.agristats = undefined;
           msg.knowledge_references = [];
           options.onReferencesCleared?.(msg);
         }
@@ -273,6 +269,11 @@ export function applyCropCanonStreamEvent(
   }
 
   if (responseType === 'agristats') {
+    if (parsed.data?.cleared === true || parsed.data?.agristats === null || parsed.agristats === null) {
+      for (const msg of targets) msg.agristats = undefined;
+      return true;
+    }
+    if (target.verification?.abstained || target.verification?.citations_cleared) return true;
     const agristats = (parsed.data?.agristats ?? parsed.agristats) as AgriStatsResult | undefined;
     if (agristats) {
       target.agristats = agristats;

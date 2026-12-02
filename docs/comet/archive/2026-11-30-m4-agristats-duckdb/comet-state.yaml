@@ -127,7 +127,7 @@ verification:
           truncated: false
         - text: -Command
           truncated: false
-        - text: git archive --format=tar HEAD | ssh -o BatchMode=yes linux5 'docker run
+        - text: git archive --format=tar HEAD | ssh -o BatchMode=yes <private-hostname> 'docker run
             --rm -i -e CGO_ENABLED=1 -e GOPROXY=https://goproxy.cn,direct -v
             cropcanon_gomod:/go/pkg/mod -v
             cropcanon_gocache:/root/.cache/go-build
@@ -160,7 +160,7 @@ verification:
             exit 1 }; $files = git diff --name-only
             7512d94e44b9934bb15a35873df19ad28a1547da..HEAD; $hits =
             Select-String -Path $files -Pattern
-            '<local-user>|172\\.21\\.72\\.28|linux5|sk-[A-Za-z0-9]{16,}|C:\\\\Users|D:\
+            '<private-user>|<private-host>|<private-hostname>|sk-[A-Za-z0-9]{16,}|C:\\\\Users|D:\
             \\\\user' -CaseSensitive:$false; if ($hits) { Write-Error \"hygiene
             leak: $hits\"; exit 1 }; Write-Output \"CLEAN_AND_SANITIZED\""
           truncated: false

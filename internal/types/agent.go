@@ -100,6 +100,9 @@ const UnlimitedMaxIterations = -1
 // AgentConfig represents the full agent configuration (used at tenant level and runtime)
 // This includes all configuration parameters for agent execution
 type AgentConfig struct {
+	// CropCanon is request-local, after authorization and domain routing.
+	CropCanon       *ChatManage                                                                           `json:"-"`
+	ExpandKnowledge func(context.Context, string, SearchTargets, []*SearchResult) ([]*SearchResult, bool) `json:"-"`
 	// MaxIterations caps ReAct rounds. Zero is unset (filled with a default);
 	// a negative value is unlimited — the loop runs until the model stops,
 	// the user cancels, or another guard fires. See UnlimitedMaxIterations.
@@ -389,6 +392,22 @@ type Cleanable interface {
 
 // ToolResult represents the result of a tool execution
 type ToolResult struct {
+	// NoSourceContent is set only by a server tool on a successful empty
+	// lookup. It permits replay of diagnostics, never evidentiary content.
+	NoSourceContent bool `json:"no_source_content,omitempty"`
+	// DocumentProofs authorize replay of document metadata, independently of
+	// the passages eligible for final-answer verification.
+	DocumentProofs []DocumentSourceProof `json:"document_proofs,omitempty"`
+	// ReplayEvidence covers sources used to render navigation/visual metadata
+	// without treating them as passages read for final-answer synthesis.
+	ReplayEvidence []*SearchResult `json:"replay_evidence,omitempty"`
+	// ComputedTable is produced only after a validated read-only query has
+	// executed successfully. It is private turn/suspension provenance.
+	ComputedTable *ComputedTableResult `json:"computed_table,omitempty"`
+	// Evidence is populated only by server-side source tools, never model input.
+	// It survives suspension so the resumed turn can verify against the exact
+	// source passages returned by completed tool calls.
+	Evidence []*SearchResult `json:"evidence,omitempty"`
 	// OutputFiles holds sandbox references for this live result only. History
 	// uses the final answer's persistent resource references instead.
 	// A non-nil empty slice means output inspection found no eligible changes;
@@ -410,6 +429,20 @@ type ToolResult struct {
 	// Suspend, when set, means the call did not run: it is waiting on a user
 	// prompt and the run must end so it can be resumed later. Live only.
 	Suspend *PromptSuspension `json:"-"`
+}
+
+type DocumentSourceProof struct {
+	KnowledgeID string `json:"knowledge_id"`
+	Fingerprint string `json:"fingerprint"`
+}
+
+type ComputedTableResult struct {
+	KnowledgeID     string    `json:"knowledge_id"`
+	KnowledgeBaseID string    `json:"knowledge_base_id"`
+	FileHash        string    `json:"file_hash"`
+	UpdatedAt       time.Time `json:"updated_at"`
+	SQL             string    `json:"sql"`
+	Summary         string    `json:"summary"`
 }
 
 // Image description detail levels requested by a file read.
@@ -481,8 +514,11 @@ type BackgroundInjection struct {
 
 // AgentStep represents one iteration of the ReAct loop
 type AgentStep struct {
-	Iteration int    `json:"iteration"` // Iteration number (0-indexed)
-	Thought   string `json:"thought"`   // LLM's reasoning/thinking (Think phase)
+	// VerificationProtected marks private run snapshots. Public/history
+	// projections remove speculative prose but private provider replay keeps it.
+	VerificationProtected bool   `json:"verification_protected,omitempty"`
+	Iteration             int    `json:"iteration"` // Iteration number (0-indexed)
+	Thought               string `json:"thought"`   // LLM's reasoning/thinking (Think phase)
 	// Progress is user-facing commentary from a non-terminal round. Thought stays intact for model replay.
 	Progress        string `json:"progress,omitempty"`
 	ProgressEventID string `json:"progress_event_id,omitempty"`
@@ -571,6 +607,9 @@ func (s *AgentStep) GetObservations() []string {
 
 // AgentState tracks the execution state of an agent across iterations
 type AgentState struct {
+	// AnswerInstructions contains actual current-turn user input, never model
+	// candidate prose. It is rebuilt from the run transcript before verification.
+	AnswerInstructions   []string              `json:"-"`
 	PendingSteerMessages []string              `json:"-"`
 	PendingBackground    []BackgroundInjection `json:"-"`
 	CurrentRound         int                   `json:"current_round"`  // Current round number

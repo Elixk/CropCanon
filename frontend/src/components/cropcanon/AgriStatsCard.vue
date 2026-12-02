@@ -1349,7 +1349,6 @@ async function copySql() {
   stroke-width: 2.5;
   stroke-linecap: round;
   stroke-linejoin: round;
-  stroke-dasharray: 620;
   animation: cc-line-draw var(--app-motion-slow) var(--app-ease-out) both;
 
   &.is-series-0 {

@@ -34,6 +34,8 @@ type ReaderDeps struct {
 	Overrides map[string]string
 	// Remote is the docreader client. Nil when the service is not connected.
 	Remote interfaces.DocReader
+	// RequireQualityInspection protects CropCanon ingestion; upstream native readers remain available independently.
+	RequireQualityInspection bool
 	// WeKnoraCloudCredentials resolves the tenant's WeKnora Cloud
 	// credentials. It is a function rather than a value because resolving
 	// them can hit the database, which most engines never need. Nil, or a
@@ -70,7 +72,14 @@ func NewReader(
 	ctx context.Context, engine, fileType string, isURL bool, deps ReaderDeps,
 ) (interfaces.DocReader, error) {
 	if registration, ok := lookupEngine(engine); ok {
-		return registration.NewReader(ctx, deps)
+		reader, err := registration.NewReader(ctx, deps)
+		if err != nil {
+			return nil, err
+		}
+		if deps.RequireQualityInspection && (engine == GrobidEngineName || engine == MinerUEngineName || engine == MinerUCloudEngineName) {
+			return &qualityCheckedReader{native: reader, preflight: deps.Remote}, nil
+		}
+		return reader, nil
 	}
 	if engine == "" && !isURL && IsSimpleFormat(fileType) {
 		return &SimpleFormatReader{}, nil

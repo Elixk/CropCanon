@@ -10,10 +10,19 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 	"unicode/utf8"
 
 	"github.com/stretchr/testify/require"
 )
+
+func TestPagesDigestBindsPageBoundaries(t *testing.T) {
+	// These distinct page arrays collide under the former delimiter encoding.
+	a := []string{"first\n===PAGE:2===\nsecond"}
+	b := []string{"first", "second"}
+	require.NotEqual(t, ComputePagesSHA256(a), ComputePagesSHA256(b))
+	require.Equal(t, ComputePagesSHA256(b), ComputePagesSHA256(append([]string(nil), b...)))
+}
 
 type recordingBackend struct {
 	mu               sync.Mutex
@@ -161,7 +170,7 @@ func TestRollingMemoryWindowBoundsAndEvery20PageCompression(t *testing.T) {
 
 func TestDistillerMultiTenantIsolationAndPathConfinement(t *testing.T) {
 	baseDir := t.TempDir()
-	distiller := NewDistiller(nil, baseDir)
+	distiller := NewDistiller(NewHeuristicBackend(), baseDir)
 
 	// 1. Same book_id across Tenant 101 and Tenant 202 with different content: zero SHA-256 collision, separate tenant_<id> dirs
 	resA, err := distiller.Distill(context.Background(), DistillRequest{
@@ -341,4 +350,18 @@ func TestDistillerConcurrentSerializationAndCompressionFaultCheckpoint(t *testin
 	for _, ent := range entries {
 		require.False(t, strings.HasSuffix(ent.Name(), ".tmp"), "no leftover .tmp files should remain")
 	}
+}
+
+func TestNoImplicitHeuristicAndCheckpointLockHonorsCancellation(t *testing.T) {
+	dir := t.TempDir()
+	_, err := NewDistiller(nil, dir).Distill(context.Background(), DistillRequest{BookID: "book", Pages: []string{"text"}})
+	require.ErrorContains(t, err, "no model backend")
+	path := filepath.Join(dir, "book.json")
+	unlock, err := lockCheckpoint(context.Background(), path)
+	require.NoError(t, err)
+	defer unlock()
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+	_, err = lockCheckpoint(ctx, path)
+	require.ErrorIs(t, err, context.DeadlineExceeded)
 }

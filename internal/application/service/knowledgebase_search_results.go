@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"slices"
 
 	"github.com/Tencent/WeKnora/internal/cropcanon/quarantine"
@@ -403,6 +404,17 @@ func (s *knowledgeBaseService) buildSearchResult(chunk *types.Chunk,
 		MatchedContent:          matchedContent,
 		KnowledgeBaseID:         knowledge.KnowledgeBaseID,
 		SourceLocators:          chunk.SourceLocators,
+	}
+	var custom map[string]any
+	if json.Unmarshal(knowledge.CustomMetadata, &custom) == nil {
+		if res.Metadata == nil {
+			res.Metadata = make(map[string]string)
+		}
+		for _, key := range []string{"version_status", "version_year", "publish_year", "crop_domain"} {
+			if value, ok := custom[key]; ok {
+				res.Metadata[key] = fmt.Sprint(value)
+			}
+		}
 	}
 	quarantine.AnnotateSearchResult(res, knowledge)
 	return res

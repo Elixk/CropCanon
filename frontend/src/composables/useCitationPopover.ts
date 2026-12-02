@@ -22,6 +22,7 @@ export type CitationFloatState = {
 
 type CitationPopoverOptions = {
   mode: 'chat' | 'embed'
+  getMessageId?: () => string | undefined
   getKnowledgeReferences?: () => CitationKnowledgeRef[] | null | undefined
   getCacheScope: () => string
   fetchChunk: (chunkId: string) => Promise<{ data?: { content?: unknown } } | undefined>
@@ -177,6 +178,7 @@ export function useCitationPopover(rootRef: Ref<HTMLElement | null>, options: Ci
     if (!referencesDrawer || !refs.length) return false
     referencesDrawer.open({
       references: refs,
+      messageId: options.getMessageId?.(),
       highlight: payload,
     })
     return true

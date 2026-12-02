@@ -14,7 +14,7 @@ services:
       dockerfile: Dockerfile
     container_name: cropcanon-frontend
     ports:
-      - "${CROPCANON_FRONTEND_PORT:-18080}:80"
+      - "127.0.0.1:${CROPCANON_FRONTEND_PORT:-18080}:80"
     depends_on:
       app:
         condition: service_healthy
@@ -29,23 +29,32 @@ services:
       dockerfile: docker/Dockerfile.app
     container_name: cropcanon-app
     ports:
-      - "${CROPCANON_APP_PORT:-18081}:8080"
+      - "127.0.0.1:${CROPCANON_APP_PORT:-18081}:8080"
     volumes:
       - ../config/cropcanon.yaml:/app/config/cropcanon.yaml:ro
       - ../config/builtin_agents.yaml:/app/config/builtin_agents.yaml:ro
       - cropcanon-data-files:/data/files
+      - type: bind
+        source: ${CROPCANON_AGRISTATS_DIR:?Set CROPCANON_AGRISTATS_DIR to a populated catalog directory}
+        target: /data/agristats
+        read_only: true
+        bind:
+          create_host_path: false
+      - cropcanon-bookdistill:/data/bookdistill
       - cropcanon-docreader-tmp:/tmp/docreader:ro
     environment:
       - GIN_MODE=${GIN_MODE:-release}
       - LOG_LEVEL=${LOG_LEVEL:-info}
       - TZ=${TZ:-Asia/Shanghai}
+      - CROP_AGRISTATS_DIR=/data/agristats
+      - CROPCANON_BOOKDISTILL_CHECKPOINT_DIR=/data/bookdistill
       - CROPCANON_EDITION=cropcanon
       - WEKNORA_EDITION=cropcanon
       - CROPCANON_CONFIG_FILE=/app/config/cropcanon.yaml
       - WEKNORA_CONFIG_FILE=/app/config/cropcanon.yaml
       - WEKNORA_SANDBOX_DOCKER_ENABLED=false
       - AUTO_MIGRATE=${AUTO_MIGRATE:-true}
-      - SYSTEM_AES_KEY=${SYSTEM_AES_KEY:-${CROPCANON_SYSTEM_AES_KEY:-}}
+      - SYSTEM_AES_KEY=${SYSTEM_AES_KEY:-${CROPCANON_SYSTEM_AES_KEY:?Set a persistent 32-byte SYSTEM_AES_KEY or CROPCANON_SYSTEM_AES_KEY}}
       - JWT_SECRET=${JWT_SECRET:-${CROPCANON_JWT_SECRET:-}}
       - SSRF_WHITELIST=${SSRF_WHITELIST:-}
       - SSRF_WHITELIST_EXTRA=${SSRF_WHITELIST_EXTRA:-minio,grobid,mineru,local-crop-inference}
@@ -53,16 +62,16 @@ services:
       - DB_HOST=postgres
       - DB_PORT=5432
       - DB_USER=${CROPCANON_DB_USER:-cropcanon}
-      - DB_PASSWORD=${CROPCANON_DB_PASSWORD:-change_me_db_password}
+      - DB_PASSWORD=${CROPCANON_DB_PASSWORD:?Set CROPCANON_DB_PASSWORD}
       - DB_NAME=${CROPCANON_DB_NAME:-cropcanon}
       - RETRIEVE_DRIVER=${RETRIEVE_DRIVER:-postgres}
       - REDIS_ADDR=redis:6379
-      - REDIS_PASSWORD=${CROPCANON_REDIS_PASSWORD:-change_me_redis_password}
+      - REDIS_PASSWORD=${CROPCANON_REDIS_PASSWORD:?Set CROPCANON_REDIS_PASSWORD}
       - REDIS_DB=${CROPCANON_REDIS_DB:-0}
       - STORAGE_TYPE=${CROPCANON_STORAGE_TYPE:-minio}
       - MINIO_ENDPOINT=minio:9000
       - MINIO_ACCESS_KEY_ID=${CROPCANON_MINIO_ROOT_USER:-cropcanonminio}
-      - MINIO_SECRET_ACCESS_KEY=${CROPCANON_MINIO_ROOT_PASSWORD:-change_me_minio_password}
+      - MINIO_SECRET_ACCESS_KEY=${CROPCANON_MINIO_ROOT_PASSWORD:?Set CROPCANON_MINIO_ROOT_PASSWORD}
       - MINIO_BUCKET_NAME=${CROPCANON_MINIO_BUCKET:-cropcanon}
       - MINIO_USE_SSL=${CROPCANON_MINIO_USE_SSL:-false}
       - DOCREADER_ADDR=docreader:50051
@@ -70,7 +79,7 @@ services:
       - NEO4J_ENABLE=${CROPCANON_NEO4J_ENABLE:-true}
       - NEO4J_URI=bolt://neo4j:7687
       - NEO4J_USERNAME=${CROPCANON_NEO4J_USER:-neo4j}
-      - NEO4J_PASSWORD=${CROPCANON_NEO4J_PASSWORD:-change_me_neo4j_password}
+      - NEO4J_PASSWORD=${CROPCANON_NEO4J_PASSWORD:?Set CROPCANON_NEO4J_PASSWORD}
       - CROPCANON_OPENCODE_BASE_URL=${CROPCANON_OPENCODE_BASE_URL:-https://opencode.ai/zen/go/v1}
       - CROPCANON_OPENCODE_API_KEY=${CROPCANON_OPENCODE_API_KEY:-}
       - CROPCANON_OPENCODE_USER_AGENT=${CROPCANON_OPENCODE_USER_AGENT:-opencode/1.0}
@@ -110,7 +119,7 @@ services:
       dockerfile: docker/Dockerfile.docreader
     container_name: cropcanon-docreader
     ports:
-      - "${CROPCANON_DOCREADER_PORT:-15051}:50051"
+      - "127.0.0.1:${CROPCANON_DOCREADER_PORT:-15051}:50051"
     volumes:
       - cropcanon-docreader-tmp:/tmp/docreader
     environment:
@@ -141,10 +150,10 @@ services:
     image: paradedb/paradedb:v0.25.11-pg17
     container_name: cropcanon-postgres
     ports:
-      - "${CROPCANON_DB_PORT:-15432}:5432"
+      - "127.0.0.1:${CROPCANON_DB_PORT:-15432}:5432"
     environment:
       - POSTGRES_USER=${CROPCANON_DB_USER:-cropcanon}
-      - POSTGRES_PASSWORD=${CROPCANON_DB_PASSWORD:-change_me_db_password}
+      - POSTGRES_PASSWORD=${CROPCANON_DB_PASSWORD:?Set CROPCANON_DB_PASSWORD}
       - POSTGRES_DB=${CROPCANON_DB_NAME:-cropcanon}
       - TZ=${TZ:-Asia/Shanghai}
     volumes:
@@ -162,13 +171,13 @@ services:
     platform: linux/amd64
     image: redis:7-alpine
     container_name: cropcanon-redis
-    command: ["redis-server", "--appendonly", "yes", "--requirepass", "${CROPCANON_REDIS_PASSWORD:-change_me_redis_password}"]
+    command: ["redis-server", "--appendonly", "yes", "--requirepass", "${CROPCANON_REDIS_PASSWORD:?Set CROPCANON_REDIS_PASSWORD}"]
     ports:
-      - "${CROPCANON_REDIS_PORT:-16379}:6379"
+      - "127.0.0.1:${CROPCANON_REDIS_PORT:-16379}:6379"
     volumes:
       - cropcanon-redis-data:/data
     healthcheck:
-      test: ["CMD-SHELL", "redis-cli -a \"${CROPCANON_REDIS_PASSWORD:-change_me_redis_password}\" ping | grep -q PONG"]
+      test: ["CMD-SHELL", "redis-cli -a \"${CROPCANON_REDIS_PASSWORD:?Set CROPCANON_REDIS_PASSWORD}\" ping | grep -q PONG"]
       interval: 10s
       timeout: 5s
       retries: 10
@@ -182,11 +191,11 @@ services:
     container_name: cropcanon-minio
     command: server /data --console-address ":9001"
     ports:
-      - "${CROPCANON_MINIO_PORT:-19000}:9000"
-      - "${CROPCANON_MINIO_CONSOLE_PORT:-19001}:9001"
+      - "127.0.0.1:${CROPCANON_MINIO_PORT:-19000}:9000"
+      - "127.0.0.1:${CROPCANON_MINIO_CONSOLE_PORT:-19001}:9001"
     environment:
       - MINIO_ROOT_USER=${CROPCANON_MINIO_ROOT_USER:-cropcanonminio}
-      - MINIO_ROOT_PASSWORD=${CROPCANON_MINIO_ROOT_PASSWORD:-change_me_minio_password}
+      - MINIO_ROOT_PASSWORD=${CROPCANON_MINIO_ROOT_PASSWORD:?Set CROPCANON_MINIO_ROOT_PASSWORD}
     volumes:
       - cropcanon-minio-data:/data
     healthcheck:
@@ -203,10 +212,10 @@ services:
     image: neo4j:5-community
     container_name: cropcanon-neo4j
     ports:
-      - "${CROPCANON_NEO4J_HTTP_PORT:-17474}:7474"
-      - "${CROPCANON_NEO4J_BOLT_PORT:-17687}:7687"
+      - "127.0.0.1:${CROPCANON_NEO4J_HTTP_PORT:-17474}:7474"
+      - "127.0.0.1:${CROPCANON_NEO4J_BOLT_PORT:-17687}:7687"
     environment:
-      - NEO4J_AUTH=${CROPCANON_NEO4J_USER:-neo4j}/${CROPCANON_NEO4J_PASSWORD:-change_me_neo4j_password}
+      - NEO4J_AUTH=${CROPCANON_NEO4J_USER:-neo4j}/${CROPCANON_NEO4J_PASSWORD:?Set CROPCANON_NEO4J_PASSWORD}
       - NEO4J_apoc_export_file_enabled=true
       - NEO4J_apoc_import_file_enabled=true
       - NEO4J_apoc_import_file_use__neo4j__config=true
@@ -222,7 +231,7 @@ services:
     image: ${CROPCANON_GROBID_IMAGE:-grobid/grobid:0.8.2-crf}
     container_name: cropcanon-grobid
     ports:
-      - "${CROPCANON_GROBID_PORT:-18070}:8070"
+      - "127.0.0.1:${CROPCANON_GROBID_PORT:-18070}:8070"
     networks:
       - cropcanon-network
     profiles:
@@ -235,7 +244,7 @@ services:
     image: ${CROPCANON_MINERU_IMAGE:-opendatalab/mineru:latest}
     container_name: cropcanon-mineru
     ports:
-      - "${CROPCANON_MINERU_PORT:-18071}:8000"
+      - "127.0.0.1:${CROPCANON_MINERU_PORT:-18071}:8000"
     networks:
       - cropcanon-network
     profiles:
@@ -257,3 +266,4 @@ volumes:
   cropcanon-docreader-tmp:
   cropcanon-minio-data:
   cropcanon-neo4j-data:
+  cropcanon-bookdistill:

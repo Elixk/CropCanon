@@ -111,6 +111,15 @@ func (t *ListDocumentsTool) Execute(ctx context.Context, args json.RawMessage) (
 	if err != nil {
 		return &types.ToolResult{Success: false, Error: fmt.Sprintf("failed to list documents: %v", err)}, err
 	}
+	// A listing exposes descriptions as well as titles. Do not let that path
+	// return quarantined or crop-excluded document prose.
+	visible := make([]*types.Knowledge, 0, len(filtered))
+	for _, k := range filtered {
+		if k != nil && !excludedDocument(ctx, k.ID) && checkDocumentQuality(ctx, k, nil) == nil {
+			visible = append(visible, k)
+		}
+	}
+	filtered = visible
 
 	documents := make([]map[string]interface{}, 0, len(filtered))
 	var b strings.Builder
@@ -177,7 +186,7 @@ func (t *ListDocumentsTool) Execute(ctx context.Context, args json.RawMessage) (
 			output = fmt.Sprintf("Knowledge base %s has no documents.", kbID)
 		}
 	}
-	return &types.ToolResult{Success: true, Output: output, Data: data}, nil
+	return &types.ToolResult{Success: true, Output: output, Data: data, DocumentProofs: documentProofs(ctx, filtered), NoSourceContent: len(filtered) == 0}, nil
 }
 
 // listDocumentsScopeCap bounds how many tagged documents are loaded when a

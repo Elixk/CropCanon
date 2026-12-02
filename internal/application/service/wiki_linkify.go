@@ -925,6 +925,8 @@ type WikiPromoteQASource struct {
 
 // WikiPromoteQARequest is the payload for POST /api/v1/wiki/promote-qa.
 type WikiPromoteQARequest struct {
+	SessionID          string                `json:"session_id"`
+	MessageID          string                `json:"message_id"`
 	KnowledgeBaseID    string                `json:"knowledge_base_id"`
 	Question           string                `json:"question"`
 	Title              string                `json:"title,omitempty"`
@@ -942,10 +944,10 @@ type WikiPromoteQARequest struct {
 // WikiPromoteQAResponse wraps the promoted WikiPage together with the ordered
 // renumbered citations kept in the bibliography.
 type WikiPromoteQAResponse struct {
-	Page                *types.WikiPage       `json:"page"`
-	RenumberedAnswer    string                `json:"renumbered_answer"`
-	KeptSources         []WikiPromoteQASource `json:"kept_sources"`
-	CitationMapping     map[string]int        `json:"citation_mapping"`
+	Page             *types.WikiPage       `json:"page"`
+	RenumberedAnswer string                `json:"renumbered_answer"`
+	KeptSources      []WikiPromoteQASource `json:"kept_sources"`
+	CitationMapping  map[string]int        `json:"citation_mapping"`
 }
 
 var (
@@ -987,6 +989,7 @@ func RenumberWikiCitations(answer string, sources []WikiPromoteQASource) (string
 			if strings.HasPrefix(lbl, "S") {
 				labelToIdx[strings.TrimPrefix(lbl, "S")] = i
 			}
+			continue // Explicit identities must never acquire positional aliases.
 		}
 		numStr := strconv.Itoa(i + 1)
 		if _, exists := labelToIdx[numStr]; !exists {
@@ -1029,7 +1032,7 @@ func RenumberWikiCitations(answer string, sources []WikiPromoteQASource) (string
 				srcIdx, ok = labelToIdx[rawNum]
 			}
 			if !ok {
-				if n <= len(sources) {
+				if n <= len(sources) && strings.TrimSpace(sources[n-1].Label) == "" {
 					srcIdx = n - 1
 					ok = true
 				}
@@ -1264,4 +1267,3 @@ func derivePromotedWikiSlug(pageType, title string) string {
 	}
 	return prefix + "/" + slugBody
 }
-

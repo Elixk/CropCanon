@@ -875,6 +875,26 @@ func TestSearch_UsesSharedAcrossQueryForSingleKB(t *testing.T) {
 	assert.Equal(t, hit.ID, pages[0].ID)
 }
 
+func TestWikiContentOnlySearchFiltersIndexBeforeLimit(t *testing.T) {
+	db := setupWikiPagesTestDB(t)
+	repo := NewWikiPageRepository(db)
+	ctx := context.Background()
+	index := makeWikiPage("kb", "index", types.WikiPageTypeIndex, types.WikiPageStatusPublished)
+	index.Title = "needle"
+	page := makeWikiPage("kb", "concept/page", types.WikiPageTypeConcept, types.WikiPageStatusPublished)
+	page.Content = "needle factual page"
+	require.NoError(t, repo.Create(ctx, index))
+	require.NoError(t, repo.Create(ctx, page))
+	legacy, err := repo.Search(ctx, "kb", "needle", 1)
+	require.NoError(t, err)
+	require.Len(t, legacy, 1)
+	require.Equal(t, index.ID, legacy[0].ID)
+	filtered, err := repo.Search(types.WithWikiContentOnlySearch(ctx), "kb", "needle", 1)
+	require.NoError(t, err)
+	require.Len(t, filtered, 1)
+	require.Equal(t, page.ID, filtered[0].ID)
+}
+
 func TestSearchAcross_ClampsLimit(t *testing.T) {
 	db := setupWikiPagesTestDB(t)
 	repo := NewWikiPageRepository(db)

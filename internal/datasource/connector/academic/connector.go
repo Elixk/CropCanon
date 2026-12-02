@@ -24,11 +24,11 @@ import (
 )
 
 const (
-	ConnectorTypeAcademic   = "academic"
-	defaultHTTPTimeout      = 25 * time.Second
-	maxRetryAfterWait       = 5 * time.Second
-	maxRateLimitAttempts    = 3
-	maxPDFBytes             = 32 << 20 // 32 MiB
+	ConnectorTypeAcademic = "academic"
+	defaultHTTPTimeout    = 25 * time.Second
+	maxRetryAfterWait     = 5 * time.Second
+	maxRateLimitAttempts  = 3
+	maxPDFBytes           = 32 << 20 // 32 MiB
 )
 
 var (
@@ -112,7 +112,7 @@ func (c *Connector) Validate(_ context.Context, dsCfg *types.DataSourceConfig) e
 		if !IsAllowedMetadataPlatform(key) && key != PlatformUnpaywall {
 			return fmt.Errorf("%w: %q", ErrDisallowedSourcePlatform, platform)
 		}
-		if err := datasource.ValidateConnectorBaseURL(baseURL); err != nil {
+		if err := validateAcademicEndpoint(key, baseURL); err != nil {
 			return fmt.Errorf("invalid endpoint_base_url for %s: %w", platform, err)
 		}
 	}
@@ -218,7 +218,7 @@ func (c *Connector) syncRecords(
 	}
 
 	for platform, baseURL := range cfg.EndpointBaseURL {
-		if err := datasource.ValidateConnectorBaseURL(baseURL); err != nil {
+		if err := validateAcademicEndpoint(platform, baseURL); err != nil {
 			return nil, nil, fmt.Errorf("invalid endpoint_base_url for %s: %w", platform, err)
 		}
 	}
@@ -280,7 +280,7 @@ func (c *Connector) syncRecords(
 			} else {
 				shaHex, status, verifyErr := VerifyOAPDF(pdfBytes, rec.Title, rec.DOI)
 				rec.PDFVerificationStatus = status
-				if verifyErr != nil {
+				if verifyErr != nil || status != PDFVerifyStatusVerified {
 					// Reject fake/HTML-intercepted PDFs while preserving paper metadata/abstract!
 					logger.Warnf(ctx, "[Academic] rejected fake/invalid OA PDF for %s (%s), preserving metadata as needs_institution: %v",
 						rec.ExternalID, rec.PDFURL, verifyErr)
@@ -743,25 +743,25 @@ func (c *Connector) fetchEuropePMC(ctx context.Context, cfg Config, platform str
 	}
 
 	type epmcItem struct {
-		ID                    string `json:"id"`
-		Source                string `json:"source"`
-		PMID                  string `json:"pmid"`
-		PMCID                 string `json:"pmcid"`
-		DOI                   string `json:"doi"`
-		Title                 string `json:"title"`
-		AuthorString          string `json:"authorString"`
-		JournalTitle          string `json:"journalTitle"`
-		VenueAlt              string `json:"venue"`
-		PubYear               string `json:"pubYear"`
-		YearAlt               int    `json:"year"`
-		FirstPublicationDate  string `json:"firstPublicationDate"`
-		AbstractText          string `json:"abstractText"`
-		AbstractAlt           string `json:"abstract"`
-		IsOpenAccess          any    `json:"isOpenAccess"`
-		IsOAAlt               bool   `json:"is_open_access"`
-		PDFURLAlt             string `json:"pdf_url"`
-		URLAlt                string `json:"url"`
-		AuthorList            *struct {
+		ID                   string `json:"id"`
+		Source               string `json:"source"`
+		PMID                 string `json:"pmid"`
+		PMCID                string `json:"pmcid"`
+		DOI                  string `json:"doi"`
+		Title                string `json:"title"`
+		AuthorString         string `json:"authorString"`
+		JournalTitle         string `json:"journalTitle"`
+		VenueAlt             string `json:"venue"`
+		PubYear              string `json:"pubYear"`
+		YearAlt              int    `json:"year"`
+		FirstPublicationDate string `json:"firstPublicationDate"`
+		AbstractText         string `json:"abstractText"`
+		AbstractAlt          string `json:"abstract"`
+		IsOpenAccess         any    `json:"isOpenAccess"`
+		IsOAAlt              bool   `json:"is_open_access"`
+		PDFURLAlt            string `json:"pdf_url"`
+		URLAlt               string `json:"url"`
+		AuthorList           *struct {
 			Author []struct {
 				FullName string `json:"fullName"`
 			} `json:"author"`
@@ -1077,7 +1077,7 @@ func (c *Connector) enrichRecordWithUnpaywall(ctx context.Context, cfg Config, r
 	}
 	prov := FieldSourceProvenance{
 		Platform:     PlatformUnpaywall,
-		SourceURL:    endpoint,
+		SourceURL:    publicAcademicURL(endpoint),
 		CheckedAt:    time.Now().UTC().Format(time.RFC3339),
 		EvidenceType: "oa_location",
 	}
@@ -1093,10 +1093,10 @@ var (
 )
 
 type xmlFeedEnvelope struct {
-	Title   string           `xml:"title"`
-	Channel *xmlRSSChannel   `xml:"channel"`
-	Items   []xmlRSSItem     `xml:"item"`
-	Entries []xmlAtomEntry   `xml:"entry"`
+	Title   string         `xml:"title"`
+	Channel *xmlRSSChannel `xml:"channel"`
+	Items   []xmlRSSItem   `xml:"item"`
+	Entries []xmlAtomEntry `xml:"entry"`
 }
 
 type xmlRSSChannel struct {
@@ -1452,13 +1452,41 @@ func parseFeedTimestamp(values ...string) (time.Time, int) {
 }
 
 func (c *Connector) doGETWithRetryAfter(ctx context.Context, targetURL string) ([]byte, error) {
+	publicURL := publicAcademicURL(targetURL)
 	if err := utils.ValidateURLForSSRF(targetURL); err != nil {
-		return nil, fmt.Errorf("SSRF validation failed for %s: %w", targetURL, err)
+		return nil, fmt.Errorf("SSRF validation failed for %s: %w", publicURL, err)
 	}
 	client := c.httpClient
 	if client == nil {
 		client = datasource.NewConnectorHTTPClient(defaultHTTPTimeout)
 	}
+	// API provenance stays on the official origin even after redirects. PDF
+	// downloads may move between safe public origins; SSRF validation remains.
+	origin, _ := url.Parse(targetURL)
+	pinned := false
+	for _, platform := range []string{PlatformOpenAlex, PlatformCrossRef, PlatformSemanticScholar, PlatformEuropePMC, PlatformPubMed, PlatformArXiv, PlatformUnpaywall} {
+		if origin != nil && strings.EqualFold(origin.Hostname(), academicEndpointHost(platform)) {
+			pinned = true
+		}
+	}
+	copyClient := *client
+	previousRedirect := client.CheckRedirect
+	copyClient.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+		if len(via) >= 10 {
+			return fmt.Errorf("too many academic redirects")
+		}
+		if pinned && (req.URL.Scheme != "https" || !strings.EqualFold(req.URL.Host, origin.Host)) {
+			return fmt.Errorf("academic metadata redirect changed origin")
+		}
+		if err := utils.ValidateURLForSSRF(req.URL.String()); err != nil {
+			return err
+		}
+		if previousRedirect != nil {
+			return previousRedirect(req, via)
+		}
+		return nil
+	}
+	client = &copyClient
 	sleepFn := c.sleepFn
 	if sleepFn == nil {
 		sleepFn = defaultContextSleep
@@ -1475,6 +1503,11 @@ func (c *Connector) doGETWithRetryAfter(ctx context.Context, targetURL string) (
 
 		resp, err := client.Do(req)
 		if err != nil {
+			if detail, ok := err.(*url.Error); ok {
+				copyError := *detail
+				copyError.URL = publicAcademicURL(detail.URL)
+				return nil, &copyError
+			}
 			return nil, err
 		}
 		body, readErr := io.ReadAll(io.LimitReader(resp.Body, maxPDFBytes+1))
@@ -1483,12 +1516,12 @@ func (c *Connector) doGETWithRetryAfter(ctx context.Context, targetURL string) (
 			return nil, readErr
 		}
 		if int64(len(body)) > maxPDFBytes {
-			return nil, fmt.Errorf("response from %s exceeds maximum allowed size (%d bytes)", targetURL, maxPDFBytes)
+			return nil, fmt.Errorf("response from %s exceeds maximum allowed size (%d bytes)", publicURL, maxPDFBytes)
 		}
 
 		if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode == http.StatusServiceUnavailable {
 			waitDur := parseRetryAfterHeader(resp.Header.Get("Retry-After"))
-			lastErr = fmt.Errorf("HTTP %d from %s (Retry-After=%s)", resp.StatusCode, targetURL, waitDur)
+			lastErr = fmt.Errorf("HTTP %d from %s (Retry-After=%s)", resp.StatusCode, publicURL, waitDur)
 			if attempt < maxRateLimitAttempts {
 				if err := sleepFn(ctx, waitDur); err != nil {
 					return nil, err
@@ -1499,11 +1532,21 @@ func (c *Connector) doGETWithRetryAfter(ctx context.Context, targetURL string) (
 		}
 
 		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-			return nil, fmt.Errorf("HTTP %d from %s", resp.StatusCode, targetURL)
+			return nil, fmt.Errorf("HTTP %d from %s", resp.StatusCode, publicURL)
 		}
 		return body, nil
 	}
 	return nil, lastErr
+}
+
+func publicAcademicURL(raw string) string {
+	parsed, err := url.Parse(raw)
+	if err != nil {
+		return "invalid URL"
+	}
+	parsed.User = nil
+	parsed.RawQuery, parsed.Fragment = "", ""
+	return parsed.String()
 }
 
 func computeRecordMetaFingerprint(rec AcademicRecord, downloadOAPDF bool) string {
@@ -1568,14 +1611,14 @@ func buildFetchedItem(rec AcademicRecord) types.FetchedItem {
 	platformsJSON, _ := json.Marshal(rec.SourcePlatforms)
 
 	meta := map[string]string{
-		"external_id":     rec.ExternalID,
-		"doi":             rec.DOI,
-		"arxiv_id":        rec.ArXivID,
-		"pmid":            rec.PMID,
-		"venue":           rec.Venue,
-		"access_status":   rec.AccessStatus,
-		"is_open_access":  strconv.FormatBool(rec.IsOpenAccess),
-		"field_sources":   string(fieldSourcesJSON),
+		"external_id":      rec.ExternalID,
+		"doi":              rec.DOI,
+		"arxiv_id":         rec.ArXivID,
+		"pmid":             rec.PMID,
+		"venue":            rec.Venue,
+		"access_status":    rec.AccessStatus,
+		"is_open_access":   strconv.FormatBool(rec.IsOpenAccess),
+		"field_sources":    string(fieldSourcesJSON),
 		"source_platforms": string(platformsJSON),
 	}
 	if rec.Year > 0 {

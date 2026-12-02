@@ -69,6 +69,28 @@ func (m promoteQAMockKBService) GetKnowledgeBaseByID(_ context.Context, id strin
 	}, nil
 }
 
+type promoteQAMessageStore struct {
+	interfaces.MessageService
+	message *types.Message
+}
+
+func (s *promoteQAMessageStore) GetMessage(ctx context.Context, sessionID, messageID string) (*types.Message, error) {
+	if sessionID != "session-1" || messageID != "message-1" || types.CallerFromContext(ctx).TenantID != 1 {
+		return nil, errors.New("not found")
+	}
+	return s.message, nil
+}
+func storedPromotion(body service.WikiPromoteQARequest, kbID string) *promoteQAMessageStore {
+	refs := make([]*types.SearchResult, 0, len(body.Sources))
+	labels := make([]string, 0, len(body.Sources))
+	for _, src := range body.Sources {
+		refs = append(refs, &types.SearchResult{ID: src.ChunkID, KnowledgeID: src.KnowledgeID, KnowledgeBaseID: kbID, KnowledgeTitle: src.Title, Content: src.Snippet, Metadata: map[string]string{"citation_id": src.Label}})
+		labels = append(labels, src.Label)
+	}
+	verification, _ := json.Marshal(map[string]interface{}{"status": "supported", "verified_citations": labels})
+	return &promoteQAMessageStore{message: &types.Message{ID: "message-1", SessionID: "session-1", Role: "assistant", IsCompleted: true, Content: body.Answer, Verification: verification, KnowledgeReferences: refs}}
+}
+
 func newPromoteQATestRouter(h *WikiPageHandler, caller types.Caller) *gin.Engine {
 	r := gin.New()
 	r.Use(func(c *gin.Context) {
@@ -105,6 +127,7 @@ func TestPromoteQA_EndpointRenumbersCitationsAndCreatesTopicWikiPage(t *testing.
 	})
 
 	reqBody := service.WikiPromoteQARequest{
+		SessionID: "session-1", MessageID: "message-1",
 		KnowledgeBaseID:    "kb-sugarcane-wiki",
 		Question:           "新台糖22号在干旱胁迫下的蔗糖分变化与水肥一体化调控效果如何？",
 		Title:              "新台糖22号水肥一体化与蔗糖分调控专题",
@@ -138,6 +161,12 @@ func TestPromoteQA_EndpointRenumbersCitationsAndCreatesTopicWikiPage(t *testing.
 		},
 	}
 
+	store := storedPromotion(reqBody, "kb-sugarcane-wiki")
+	h.WithMessageService(store)
+	// Caller supplies a different answer and fabricated sources. Stored
+	// provenance must determine the page content regardless of these fields.
+	reqBody.Answer = "伪造的答案 [S1]"
+	reqBody.Sources = []service.WikiPromoteQASource{{Label: "S1", KnowledgeID: "forged"}}
 	raw, _ := json.Marshal(reqBody)
 	w := httptest.NewRecorder()
 	req := httptest.NewRequest(http.MethodPost, "/api/v1/wiki/promote-qa", bytes.NewReader(raw))
@@ -171,17 +200,18 @@ func TestPromoteQA_EndpointRenumbersCitationsAndCreatesTopicWikiPage(t *testing.
 		t.Fatalf("expected page SourceRefs=[kn-003 kn-001], got %v", resp.Page.SourceRefs)
 	}
 
-	// Verify abstained QA is rejected with HTTP 400.
+	// Persisted abstention cannot be overridden by a forged client success flag.
+	store.message.Verification = types.JSON(`{"status":"abstained","abstained":true,"citations_cleared":true}`)
 	abstainedReq := reqBody
-	abstainedReq.Abstained = true
-	abstainedReq.VerificationStatus = "abstained"
+	abstainedReq.Abstained = false
+	abstainedReq.VerificationStatus = "supported"
 	rawAbstained, _ := json.Marshal(abstainedReq)
 	w2 := httptest.NewRecorder()
 	req2 := httptest.NewRequest(http.MethodPost, "/api/v1/wiki/promote-qa", bytes.NewReader(rawAbstained))
 	req2.Header.Set("Content-Type", "application/json")
 	r.ServeHTTP(w2, req2)
-	if w2.Code != http.StatusBadRequest {
-		t.Fatalf("expected HTTP 400 when promoting abstained QA, got %d: %s", w2.Code, w2.Body.String())
+	if w2.Code != http.StatusConflict {
+		t.Fatalf("expected HTTP 409 when promoting stored abstained QA, got %d: %s", w2.Code, w2.Body.String())
 	}
 }
 
@@ -207,9 +237,14 @@ func TestPromoteQA_EnforcesTenantIsolationAndRBACWriteAccess(t *testing.T) {
 		},
 	}
 	h := NewWikiPageHandler(wikiSvc, kbSvc, nil, nil, nil)
+	h.WithMessageService(storedPromotion(service.WikiPromoteQARequest{
+		Answer:  "破垄松蔸结合早施壮尾肥可显著提升宿根蔗产量 <kb chunk_id=\"chk-101\"/>。",
+		Sources: []service.WikiPromoteQASource{{Label: "S8", Title: "宿根蔗高产栽培规程", KnowledgeID: "kn-101", ChunkID: "chk-101"}},
+	}, "kb-tenant1"))
 
 	buildBody := func(kbID, slug string) []byte {
 		raw, _ := json.Marshal(service.WikiPromoteQARequest{
+			SessionID: "session-1", MessageID: "message-1",
 			KnowledgeBaseID:    kbID,
 			Question:           "甘蔗宿根管理关键措施有哪些？",
 			Slug:               slug,

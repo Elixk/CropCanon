@@ -100,3 +100,14 @@ func TestResolveChunkTagIDPrecedence(t *testing.T) {
 	require.Empty(t, ResolveChunkTagID(clean, ""))
 	require.Equal(t, "user-tag", ResolveChunkTagID(nil, " user-tag "))
 }
+
+func TestLegacyKnowledgeMetadataUsesCanonicalQuarantineOnReadAndReindex(t *testing.T) {
+	for _, metadata := range []string{`{"parse_risk":" \tYES "}`, `{"parse_risk":1}`, `{"risk_reasons":["unreadable page"]}`} {
+		k := &types.Knowledge{Metadata: types.JSON(metadata)}
+		require.True(t, ExtractFromKnowledge(k).ParseRisk)
+		require.Equal(t, ParseRiskTagID, ResolveChunkTagID(k, "user-tag"))
+	}
+	clean := &types.Knowledge{Metadata: types.JSON(`{"parse_risk":false,"risk_reasons":["used recovery route"]}`)}
+	require.False(t, ExtractFromKnowledge(clean).ParseRisk)
+	require.Equal(t, "user-tag", ResolveChunkTagID(clean, "user-tag"))
+}

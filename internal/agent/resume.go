@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"time"
 
+	agenttools "github.com/Tencent/WeKnora/internal/agent/tools"
 	"github.com/Tencent/WeKnora/internal/event"
 	"github.com/Tencent/WeKnora/internal/logger"
 	"github.com/Tencent/WeKnora/internal/models/chat"
@@ -22,6 +23,13 @@ func (e *AgentEngine) Resume(
 	snapshot []byte,
 	answered *types.AgentPrompt,
 ) (*types.AgentState, error) {
+	if e.config.CropCanon != nil {
+		ctx = agenttools.WithExcludedDocuments(ctx, e.config.CropCanon.ExcludeKnowledgeIDs)
+	}
+	if e.answerPolicy != nil || e.config.CropCanon != nil {
+		ctx = agenttools.WithEvidenceCollection(ctx)
+		ctx = agenttools.WithEvidenceScope(ctx, e.config.SearchTargets)
+	}
 	snap, err := DecodeRunSnapshot(snapshot)
 	if err != nil {
 		return nil, err
@@ -137,7 +145,7 @@ func (e *AgentEngine) Resume(
 
 	if _, err := e.executeLoop(ctx, state, snap.Query, messages, tools, sessionID, messageID); err != nil {
 		logger.Errorf(ctx, "[Agent] Resumed execution failed: %v", err)
-		if emitErr := e.eventBus.Emit(ctx, event.Event{
+		if emitErr := e.emitEvent(ctx, event.Event{
 			ID:        generateEventID("error"),
 			Type:      event.EventError,
 			SessionID: sessionID,

@@ -28,7 +28,7 @@ func (e *elasticsearchRepository) MoveKnowledgeIndices(
 			},
 		},
 	}}}
-	source := "ctx._source.knowledge_base_id = params.target; ctx._source.tag_id = ''"
+	source := "ctx._source.knowledge_base_id = params.target; if (ctx._source.tag_id != 'parse_risk') { ctx._source.tag_id = ''; }"
 	target, err := json.Marshal(targetKB)
 	if err != nil {
 		return err
