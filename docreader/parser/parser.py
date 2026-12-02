@@ -2,6 +2,7 @@ import logging
 from typing import Any, Optional
 
 from docreader.models.document import Document
+from docreader.parser.book_pages import BOOK_PAGES_FILE_TYPE, parse_book_pages
 from docreader.parser.pdf_page_inspection import PDF_PAGE_FILE_TYPE, inspect_pdf_page
 from docreader.parser.preflight import (
     PreflightConfig,
@@ -111,6 +112,13 @@ class Parser:
             engine or "builtin",
         )
 
+        if (file_type or "").strip().lower() == BOOK_PAGES_FILE_TYPE:
+            return parse_book_pages(
+                content,
+                file_name=file_name,
+                overrides=overrides,
+            )
+
         effective_file_type = detect_effective_file_type(file_type, content)
         if effective_file_type == PDF_PAGE_FILE_TYPE:
             return inspect_pdf_page(content, overrides.get("page", ""))
@@ -148,6 +156,17 @@ class Parser:
         """Parse a file for ReadStream, using a parser's lazy image path when available."""
         engine = parser_engine or ""
         overrides = engine_overrides or {}
+        if (file_type or "").strip().lower() == BOOK_PAGES_FILE_TYPE:
+            result = parse_book_pages(
+                content,
+                file_name=file_name,
+                overrides=overrides,
+            )
+            return ParsedDocumentStream(
+                document=result,
+                image_count=len(result.images or {}),
+            )
+
         effective_file_type = detect_effective_file_type(file_type, content)
         if effective_file_type == PDF_PAGE_FILE_TYPE:
             result = inspect_pdf_page(content, overrides.get("page", ""))

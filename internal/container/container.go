@@ -742,7 +742,21 @@ func BuildContainer(container *dig.Container) *dig.Container {
 		cpRoot := strings.TrimSpace(os.Getenv("CROPCANON_BOOKDISTILL_CHECKPOINT_DIR"))
 		return bookdistill.NewDistiller(service.NewBookDistillModelBackend(models), cpRoot)
 	}))
-	must(container.Provide(handler.NewEvaluationHandlerWithDistiller))
+	must(container.Provide(func(
+		knowledgeSvc interfaces.KnowledgeService,
+		modelSvc interfaces.ModelService,
+		tenantSvc interfaces.TenantService,
+		reader interfaces.DocumentReader,
+	) *service.BookDistillIngestor {
+		return service.NewBookDistillIngestor(knowledgeSvc, modelSvc, tenantSvc, reader)
+	}))
+	must(container.Provide(func(
+		evalSvc interfaces.EvaluationService,
+		distiller *bookdistill.Distiller,
+		ingestor *service.BookDistillIngestor,
+	) *handler.EvaluationHandler {
+		return handler.NewEvaluationHandlerWithDistiller(evalSvc, distiller).WithBookDistillIngestor(ingestor)
+	}))
 	must(container.Provide(handler.NewInitializationHandler))
 	must(container.Provide(handler.NewAuthHandler))
 	must(container.Provide(handler.NewSystemHandler))

@@ -642,33 +642,41 @@ Quick-Answer and evaluation try `AGRI_STATS` before text recall when data analys
 ### 6.2 Long-Monograph Rolling Memory Distillation (`internal/cropcanon/bookdistill/` & `internal/handler/evaluation.go`)
 
 - **Endpoints** (API key capability `run_evaluations`, non-zero authenticated `tenant_id` required):
-  - `POST /api/v1/cropcanon/book-distill` (alias `POST /api/v1/evaluation/book-distill`, `Admin+`)
+  - `POST /api/v1/cropcanon/book-distill` (alias `POST /api/v1/evaluation/book-distill`, `Admin+`) — accepts inline `pages[]` **or** `knowledge_id` (reads tenant-owned file directly from server storage without re-uploading, capped at `64 MiB`), plus `ocr_mode`, `start_page`, `max_pages`, and `source_format`.
+  - `POST /api/v1/cropcanon/book-distill/upload` (alias `POST /api/v1/evaluation/book-distill/upload`, `Admin+`) — `multipart/form-data` direct file upload (`64 MiB` binary file limit + `4 MiB` form overhead, returning `413 Request Entity Too Large` when exceeded) supporting `.pdf` (native or scanned/photocopied), `.epub`, `.docx`, `.md`, and `.txt`. Form fields: `file`, `book_id`, `book_title`, `crop_domain`, `ocr_mode`, `start_page`, `max_pages`, `stop_after_page`, `reset`.
   - `GET /api/v1/cropcanon/book-distill/:book_id/status` (alias `GET /api/v1/evaluation/book-distill/:book_id`, `Viewer+`)
-- **Multi-Tenant Isolation, Concurrency & Body/Error Guards**:
+- **Multi-Tenant Isolation, Format Preflight & Body/Error Guards**:
   - Checkpoints are strictly server-managed under `<CROPCANON_BOOKDISTILL_CHECKPOINT_DIR>/tenant_<tenant_id>/<safe_book_id>.checkpoint.json` (default `data/bookdistill`, durable volume in CropCanon Compose), validated via `filepath.Abs` + `filepath.Rel` with traversal tokens stripped from `book_id` and `CheckpointState.tenant_id` verified fail-closed (`ErrTenantMismatch`) on load/resume. Public HTTP results never contain server checkpoint paths.
   - Concurrent `Distill` invocations on the same `(tenant_id, book_id)` are serialized across the entire run using operating-system file locks, including separate processes sharing the directory. Lock waits respect context cancellation; filesystem lock semantics are required. Checkpoints use unique `os.CreateTemp` files before atomic `os.Rename`.
-  - Request bodies are capped at `32 MiB` via `http.MaxBytesReader` (`413 Request Entity Too Large`). Client-supplied `checkpoint_dir` in either the JSON request body or URL query string is **explicitly rejected** with `400 Bad Request` (`"checkpoint_dir override is not permitted"`). `ErrTenantMismatch` maps to `403 Forbidden`, `ErrInvalidBookPath` / `ErrSHA256Mismatch` / `ErrInterrupted` / empty `pages` map to `400 Bad Request`, `context.Canceled` / `context.DeadlineExceeded` map to `504 Gateway Timeout`, and backend/IO failures map to `500 Internal Server Error`.
+  - JSON request bodies on `/book-distill` are capped at `32 MiB` via `http.MaxBytesReader` (`413 Request Entity Too Large`); multipart upload bodies on `/book-distill/upload` are capped at `64 MiB` (`+ 4 MiB` form overhead, returning `413`). Client-supplied `checkpoint_dir` in the JSON body, URL query string, or multipart form fields is **explicitly rejected** with `400 Bad Request` (`"checkpoint_dir override is not permitted"`). Proprietary/legacy formats `.caj`/`.kdh`/`.nh`/`.teb` are rejected (`ERR_CNKI_CAJ_UNSUPPORTED`, `400`), as are `.mobi`/`.azw`/`.azw3`/`.doc` (`400` with conversion guidance). `ErrTenantMismatch` maps to `403 Forbidden`, `ErrInvalidBookPath` / `ErrSHA256Mismatch` / `ErrInterrupted` / empty `pages` map to `400 Bad Request`, `context.Canceled` / `context.DeadlineExceeded` map to `504 Gateway Timeout`, and backend/IO failures map to `500 Internal Server Error`.
+- **Three-Tier Speed × Quality OCR Routing & Pagination (`ocr_mode`, `start_page`, `max_pages`)**:
+  - Supported `ocr_mode` enum: `"auto"` (default: Tier 0 `pdf_inspector`/`pypdfium2` fast native extraction -> Tier 1 local Baidu `RapidOCR` PP-OCR -> Tier 2 selective escalation on low-confidence/empty/garbled pages to MinerU, PaddleOCR-VL, or Tenant VLM with safe Tier-1 fallback), `"rapidocr"` (local Baidu PP-OCR ONNX), `"paddleocr"` (Baidu PaddleOCR-VL / local PP-OCR), `"mineru"` (MinerU API high-precision formula & table extraction), `"vision"` (Tenant VLM page-by-page transcription), `"off"` (native text layer only; skips OCR).
+  - `start_page` (1-indexed, default `1`) and `max_pages` (`0` = all remaining pages from `start_page`) allow progressive chapter/trial reading on large monographs while hashing the original source file + `ocr_mode` (independent of `start_page`/`max_pages`) so consecutive batches resume the same `CheckpointState`. Empty/blank pages are skipped with zero LLM extraction calls while advancing `last_completed_page`.
 - **Rolling Memory State Machine Invariants**:
   - Production resolves the caller's active default `KnowledgeQA` model. Missing models fail explicitly; the heuristic backend is test-only and never increments model-call counters. Each model invocation has a 120-second timeout. Page extraction requires valid structured fields; empty or truncated model output fails without advancing that page. The HTTP operation remains synchronous and subject to reverse-proxy timeouts; it is not an asynchronous job queue.
   - `PrevTailRunes = 600` (`prev_tail_600`: trailing 600 runes of page `N-1`)
   - `RecentGistsWindow = 5` (`recent_gists`: last 5 non-empty page gists)
   - `RecentNotesWindow = 8` (`recent_notes`: last 8 agronomic notes)
   - `CompressInterval = 20` (`running_understanding` folded every 20 pages, capped at `MaxUnderstandingRunes = 2500`; completed page state is persisted before surfacing any boundary compression error, and trailing notes are folded and saved atomically at end-of-book)
-  - Atomic per-page JSON checkpoint verified by `content_sha256` on resume (`ErrSHA256Mismatch` if input changed without `reset: true`). The digest uses a versioned, length-prefixed page encoding, binding page count and boundaries; older digests require explicit `reset: true`. Page-count and completed-page bounds must also match before resume.
-- **Request (`DistillRequest` over HTTP)**:
+  - Atomic per-page JSON checkpoint verified by `content_sha256` on resume (`ErrSHA256Mismatch` if input changed without `reset: true`). The digest uses a versioned, length-prefixed page encoding (or binary source file SHA-256 + `ocr_mode`), binding page count and boundaries; older digests require explicit `reset: true`. Page-count and completed-page bounds must also match before resume.
+- **Request (`DistillRequest` over JSON HTTP)**:
   ```json
   {
     "book_id": "sugarcane-monograph-01",
     "book_title": "现代甘蔗遗传育种与高产栽培学",
     "crop_domain": "sugarcane",
     "pages": ["# 第一章 甘蔗种质资源...", "第二页内容..."],
+    "knowledge_id": "",
+    "ocr_mode": "auto",
+    "start_page": 1,
+    "max_pages": 0,
     "reset": false,
     "stop_after_page": 0
   }
   ```
 - **Responses**:
-  - `POST` (`DistillationResult`): Returns `book_id`, `book_title`, `crop_domain`, `content_sha256`, `total_pages`, `processed_pages`, `resumed_from_page`, `running_understanding`, `chapter_outlines`, `wiki_draft_pages`, `pages`, `run_page_llm_calls`, `run_compression_llm_calls`, `total_page_llm_calls`, and `total_compression_llm_calls`. `checkpoint_path` is omitted.
-  - `GET` (`CheckpointState`): Returns `tenant_id`, `book_id`, `book_title`, `crop_domain`, `content_sha256`, `total_pages`, `last_completed_page`, `running_understanding`, `pages`, `notes`, `notes_since_compress`, `page_llm_calls`, `compression_llm_calls`, and `updated_at`.
+  - `POST` (`DistillationResult`): Returns `book_id`, `book_title`, `crop_domain`, `content_sha256`, `total_pages`, `processed_pages`, `resumed_from_page`, `running_understanding`, `source_format`, `ocr_mode`, `page_routing_stats` (`source_format`, `ocr_mode`, `inspector_engine`, `ocr_engine`, `start_page`, `end_page`, `native_text_pages`, `local_ocr_pages`, `mineru_pages`, `paddle_vl_pages`, `vlm_pages`, `empty_pages`, `elapsed_ms`), `chapter_outlines`, `wiki_draft_pages`, `pages`, `run_page_llm_calls`, `run_compression_llm_calls`, `total_page_llm_calls`, and `total_compression_llm_calls`. `checkpoint_path` is omitted.
+  - `GET` (`CheckpointState`): Returns `tenant_id`, `book_id`, `book_title`, `crop_domain`, `content_sha256`, `total_pages`, `last_completed_page`, `running_understanding`, `source_format`, `ocr_mode`, `page_routing_stats`, `pages`, `notes`, `notes_since_compress`, `page_llm_calls`, `compression_llm_calls`, and `updated_at`.
 
 ---
 
@@ -692,4 +700,4 @@ The M7 UI parent change (`cropcanon-ui-v1`, executing via the `design` workflow)
 5. **Agronomy Bench Evaluation & Monograph Distillation Console**:
    - Import tenant-isolated `SugarcaneLit` / `AgriLit` / `CropBridge` / `Stats` benchmarks via `POST /api/v1/evaluation/datasets/import`.
    - Inspect per-case `pipeline_trace` stages and compare runs across versions via `GET /api/v1/evaluation/compare` or `POST /api/v1/evaluation/runs/compare`.
-   - Trigger and monitor tenant-isolated long-monograph rolling distillation via `POST /api/v1/cropcanon/book-distill` and `GET /api/v1/cropcanon/book-distill/:book_id/status` (server-managed checkpoint paths; never send `checkpoint_dir`).
+   - Trigger and monitor tenant-isolated long-monograph rolling distillation via `POST /api/v1/cropcanon/book-distill` (inline `pages` or `knowledge_id`), `POST /api/v1/cropcanon/book-distill/upload` (`64 MiB` multipart upload for `.pdf`/`.epub`/`.docx`/`.md`/`.txt`), and `GET /api/v1/cropcanon/book-distill/:book_id/status`, supporting `ocr_mode` (`auto|rapidocr|paddleocr|mineru|vision|off`), `start_page`/`max_pages` progressive pagination, and `page_routing_stats` telemetry (server-managed checkpoint paths; never send `checkpoint_dir`).

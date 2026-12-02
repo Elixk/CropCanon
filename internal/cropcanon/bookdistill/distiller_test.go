@@ -365,3 +365,334 @@ func TestNoImplicitHeuristicAndCheckpointLockHonorsCancellation(t *testing.T) {
 	_, err = lockCheckpoint(ctx, path)
 	require.ErrorIs(t, err, context.DeadlineExceeded)
 }
+
+func TestStartPageMaxPagesSlicedWindowAndBlankPageSkipping(t *testing.T) {
+	baseDir := t.TempDir()
+
+	// 1. Legacy full-book StartPage + MaxPages progressive resume without ErrInterrupted
+	fullPages := buildSyntheticAgronomyMonograph(10)
+	fullPages[4] = "   \n\t  " // page 5 is blank -> 0 LLM calls
+	rec1 := newRecordingBackend()
+	d1 := NewDistiller(rec1, baseDir)
+
+	res1, err := d1.Distill(context.Background(), DistillRequest{
+		TenantID:   11,
+		BookID:     "legacy-ranged",
+		BookTitle:  "甘蔗分批试读",
+		CropDomain: "sugarcane",
+		Pages:      fullPages,
+		StartPage:  3,
+		MaxPages:   4, // pages 3, 4, 5(blank), 6
+	})
+	require.NoError(t, err)
+	require.Equal(t, 10, res1.TotalPages)
+	require.Equal(t, 6, res1.ProcessedPages)
+	require.Equal(t, 0, res1.ResumedFromPage)
+	// Page 5 is blank, so only pages 3, 4, 6 invoked ExtractPage
+	require.Equal(t, []int{3, 4, 6}, rec1.extractedPages)
+	require.Empty(t, rec1.compressedAtPage, "trailing compression must not run before final page")
+
+	// Resume remaining pages (7..10)
+	rec2 := newRecordingBackend()
+	d2 := NewDistiller(rec2, baseDir)
+	res2, err := d2.Distill(context.Background(), DistillRequest{
+		TenantID:   11,
+		BookID:     "legacy-ranged",
+		BookTitle:  "甘蔗分批试读",
+		CropDomain: "sugarcane",
+		Pages:      fullPages,
+		StartPage:  1,
+		MaxPages:   0,
+	})
+	require.NoError(t, err)
+	require.Equal(t, 6, res2.ResumedFromPage)
+	require.Equal(t, 10, res2.ProcessedPages)
+	require.Equal(t, []int{7, 8, 9, 10}, rec2.extractedPages)
+	require.Equal(t, 10, res2.RunningUnderstanding.ThroughPage)
+
+	// 2. Sliced binary book window with printed PageNumbers + TotalBookPages + SourceSHA256
+	rawSourceDigest := ComputeBytesSHA256([]byte("binary-pdf-payload"))
+	routingStats := &PageRoutingStats{
+		SourceFormat:    "pdf",
+		OCRMode:         OCRModeAuto,
+		InspectorEngine: "pdf_inspector",
+		OCREngine:       "rapidocr_ppocr",
+		StartPage:       31,
+		EndPage:         35,
+		NativeTextPages: 3,
+		LocalOCRPages:   1,
+		MinerUPages:     1,
+	}
+
+	slice1Backend := newRecordingBackend()
+	dSlice := NewDistiller(slice1Backend, baseDir)
+	slice1, err := dSlice.Distill(context.Background(), DistillRequest{
+		TenantID:         12,
+		BookID:           "scanned-monograph-320p",
+		BookTitle:        "甘蔗影印专著",
+		CropDomain:       "sugarcane",
+		SourceFormat:     "pdf",
+		OCRMode:          OCRModeAuto,
+		StartPage:        31,
+		MaxPages:         5,
+		SourceSHA256:     rawSourceDigest,
+		TotalBookPages:   320,
+		PageNumbers:      []int{31, 32, 33, 34, 35},
+		PageRoutingStats: routingStats,
+		Pages: []string{
+			"# 第3章 甘蔗宿根培育\n宿根蔗根系分布深度 35 cm。",
+			"   ", // page 32 blank -> 0 LLM calls
+			"第33页：ROC22 宿根蔗产量 6.72 t/亩。",
+			"第34页：桂糖42号蔗糖分 15.10%。",
+			"第35页：灌溉阈值土壤含水率 65%。",
+		},
+	})
+	require.NoError(t, err)
+	require.Equal(t, 320, slice1.TotalPages)
+	require.Equal(t, 35, slice1.ProcessedPages)
+	require.Equal(t, "pdf", slice1.SourceFormat)
+	require.Equal(t, OCRModeAuto, slice1.OCRMode)
+	require.NotNil(t, slice1.PageRoutingStats)
+	require.Equal(t, 1, slice1.PageRoutingStats.MinerUPages)
+	// Blank page 32 skipped -> ExtractPage called only for 31, 33, 34, 35
+	require.Equal(t, []int{31, 33, 34, 35}, slice1Backend.extractedPages)
+	require.Equal(t, 31, slice1.WikiDraftPages[0].StartPage)
+	require.Equal(t, 35, slice1.WikiDraftPages[0].EndPage)
+
+	// Changing OCRMode on resume without reset must fail SHA-256 verification
+	_, err = dSlice.Distill(context.Background(), DistillRequest{
+		TenantID:       12,
+		BookID:         "scanned-monograph-320p",
+		SourceFormat:   "pdf",
+		OCRMode:        OCRModeVision,
+		StartPage:      36,
+		MaxPages:       5,
+		SourceSHA256:   rawSourceDigest,
+		TotalBookPages: 320,
+		PageNumbers:    []int{36, 37, 38, 39, 40},
+		Pages:          []string{"p36", "p37", "p38", "p39", "p40"},
+	})
+	require.ErrorIs(t, err, ErrSHA256Mismatch)
+
+	// Same SourceSHA256 + OCRMode resumes cleanly for pages 36..40 and compresses at page 40
+	slice2Backend := newRecordingBackend()
+	dSlice2 := NewDistiller(slice2Backend, baseDir)
+	slice2, err := dSlice2.Distill(context.Background(), DistillRequest{
+		TenantID:       12,
+		BookID:         "scanned-monograph-320p",
+		SourceFormat:   "pdf",
+		OCRMode:        OCRModeAuto,
+		StartPage:      36,
+		MaxPages:       5,
+		SourceSHA256:   rawSourceDigest,
+		TotalBookPages: 320,
+		PageNumbers:    []int{36, 37, 38, 39, 40},
+		Pages: []string{
+			"第36页：氮钾配比 1:1.2。",
+			"第37页：有机肥基施 1500 kg/亩。",
+			"第38页：虫害绿色防控技术。",
+			"第39页：机械收割留茬高度 5 cm。",
+			"第40页：宿根年限经济评价指标。",
+		},
+	})
+	require.NoError(t, err)
+	require.Equal(t, 35, slice2.ResumedFromPage)
+	require.Equal(t, 40, slice2.ProcessedPages)
+	require.Equal(t, []int{36, 37, 38, 39, 40}, slice2Backend.extractedPages)
+	require.Equal(t, []int{40}, slice2Backend.compressedAtPage)
+	require.Equal(t, 40, slice2.RunningUnderstanding.ThroughPage)
+	require.Contains(t, slice2.WikiDraftPages[0].PageCitations, 31)
+	require.Contains(t, slice2.WikiDraftPages[0].PageCitations, 40)
+
+	// 3. Validation guards
+	_, err = d1.Distill(context.Background(), DistillRequest{
+		TenantID: 11,
+		BookID:   "invalid-mode",
+		OCRMode:  "invalid_ocr",
+		Pages:    []string{"text"},
+	})
+	require.ErrorContains(t, err, "unsupported ocr_mode")
+
+	_, err = d1.Distill(context.Background(), DistillRequest{
+		TenantID:  11,
+		BookID:    "bad-start",
+		Pages:     []string{"text"},
+		StartPage: 5,
+	})
+	require.ErrorContains(t, err, "exceeds total_pages")
+}
+
+func TestSlicedWindowLastPageTailAndRoutingStatsAccumulation(t *testing.T) {
+	baseDir := t.TempDir()
+	pages := buildSyntheticAgronomyMonograph(40)
+	srcDigest := ComputeBytesSHA256([]byte("sliced-monograph-40p"))
+
+	pageNums1 := make([]int, 20)
+	for i := range pageNums1 {
+		pageNums1[i] = i + 1
+	}
+	rec1 := newRecordingBackend()
+	d1 := NewDistiller(rec1, baseDir)
+	res1, err := d1.Distill(context.Background(), DistillRequest{
+		TenantID:       15,
+		BookID:         "sliced-40p",
+		BookTitle:      "甘蔗宿根生理专著",
+		CropDomain:     "sugarcane",
+		SourceFormat:   "pdf",
+		OCRMode:        OCRModeAuto,
+		StartPage:      1,
+		MaxPages:       20,
+		SourceSHA256:   srcDigest,
+		TotalBookPages: 40,
+		PageNumbers:    pageNums1,
+		Pages:          pages[:20],
+		PageRoutingStats: &PageRoutingStats{
+			SourceFormat:    "pdf",
+			OCRMode:         OCRModeAuto,
+			InspectorEngine: "pdf_inspector",
+			OCREngine:       "rapidocr_ppocr",
+			StartPage:       1,
+			EndPage:         20,
+			NativeTextPages: 15,
+			LocalOCRPages:   3,
+			MinerUPages:     1,
+			EmptyPages:      1,
+			ElapsedMs:       500,
+		},
+	})
+	require.NoError(t, err)
+	require.Equal(t, 20, res1.ProcessedPages)
+	require.Equal(t, 20, res1.RunningUnderstanding.ThroughPage)
+
+	cp1, err := d1.LoadCheckpoint(15, "sliced-40p", "")
+	require.NoError(t, err)
+	require.Equal(t, PrevTailRunes, utf8.RuneCountInString(cp1.LastPageTail))
+	require.True(t, strings.HasSuffix(cp1.LastPageTail, "[END_PAGE_20]"))
+
+	// Resume window 2 (pages 21..40): page 21 must receive page 20's LastPageTail in <previous_page_end>
+	// and PageRoutingStats must accumulate across windows.
+	pageNums2 := make([]int, 20)
+	for i := range pageNums2 {
+		pageNums2[i] = 21 + i
+	}
+	rec2 := newRecordingBackend()
+	d2 := NewDistiller(rec2, baseDir)
+	res2, err := d2.Distill(context.Background(), DistillRequest{
+		TenantID:       15,
+		BookID:         "sliced-40p",
+		BookTitle:      "甘蔗宿根生理专著",
+		CropDomain:     "sugarcane",
+		SourceFormat:   "pdf",
+		OCRMode:        OCRModeAuto,
+		StartPage:      21,
+		MaxPages:       20,
+		SourceSHA256:   srcDigest,
+		TotalBookPages: 40,
+		PageNumbers:    pageNums2,
+		Pages:          pages[20:40],
+		PageRoutingStats: &PageRoutingStats{
+			SourceFormat:    "pdf",
+			OCRMode:         OCRModeAuto,
+			InspectorEngine: "pdf_inspector",
+			OCREngine:       "rapidocr_ppocr",
+			StartPage:       21,
+			EndPage:         40,
+			NativeTextPages: 14,
+			LocalOCRPages:   2,
+			PaddleVLPages:   2,
+			VLMPages:        1,
+			EmptyPages:      1,
+			ElapsedMs:       750,
+		},
+	})
+	require.NoError(t, err)
+	require.Equal(t, 20, res2.ResumedFromPage)
+	require.Equal(t, 40, res2.ProcessedPages)
+	require.Equal(t, 40, res2.RunningUnderstanding.ThroughPage)
+	require.Equal(t, 2, res2.RunningUnderstanding.CompressionCount)
+
+	w21 := rec2.lastWindows[21]
+	require.Equal(t, TrailingRunes600(pages[19]), w21.PrevTail600)
+	require.True(t, strings.HasSuffix(w21.PrevTail600, "[END_PAGE_20]"))
+
+	require.NotNil(t, res2.PageRoutingStats)
+	require.Equal(t, 1, res2.PageRoutingStats.StartPage)
+	require.Equal(t, 40, res2.PageRoutingStats.EndPage)
+	require.Equal(t, 29, res2.PageRoutingStats.NativeTextPages)
+	require.Equal(t, 5, res2.PageRoutingStats.LocalOCRPages)
+	require.Equal(t, 1, res2.PageRoutingStats.MinerUPages)
+	require.Equal(t, 2, res2.PageRoutingStats.PaddleVLPages)
+	require.Equal(t, 1, res2.PageRoutingStats.VLMPages)
+	require.Equal(t, 2, res2.PageRoutingStats.EmptyPages)
+	require.Equal(t, int64(1250), res2.PageRoutingStats.ElapsedMs)
+	require.Equal(t, "pdf_inspector", res2.PageRoutingStats.InspectorEngine)
+
+	// Replaying window 2 with 0 new pages must NOT double-count PageRoutingStats.
+	recReplay := newRecordingBackend()
+	dReplay := NewDistiller(recReplay, baseDir)
+	resReplay, err := dReplay.Distill(context.Background(), DistillRequest{
+		TenantID:       15,
+		BookID:         "sliced-40p",
+		SourceFormat:   "pdf",
+		OCRMode:        OCRModeAuto,
+		StartPage:      21,
+		MaxPages:       20,
+		SourceSHA256:   srcDigest,
+		TotalBookPages: 40,
+		PageNumbers:    pageNums2,
+		Pages:          pages[20:40],
+		PageRoutingStats: &PageRoutingStats{
+			StartPage:       21,
+			EndPage:         40,
+			NativeTextPages: 14,
+			ElapsedMs:       750,
+		},
+	})
+	require.NoError(t, err)
+	require.Empty(t, recReplay.extractedPages)
+	require.Equal(t, 29, resReplay.PageRoutingStats.NativeTextPages)
+	require.Equal(t, int64(1250), resReplay.PageRoutingStats.ElapsedMs)
+
+	// BuildResultFromCheckpoint returns complete state with no checkpoint path leak.
+	cpDone, err := dReplay.LoadCheckpoint(15, "sliced-40p", "")
+	require.NoError(t, err)
+	fromCP := dReplay.BuildResultFromCheckpoint(cpDone)
+	require.NotNil(t, fromCP)
+	require.Equal(t, 40, fromCP.ProcessedPages)
+	require.Empty(t, fromCP.CheckpointPath)
+	require.Equal(t, 29, fromCP.PageRoutingStats.NativeTextPages)
+	require.Equal(t, len(res2.ChapterOutlines), len(fromCP.ChapterOutlines))
+
+	// If window ends on a blank page, LastPageTail resets to "" so the next page does not inherit stale text.
+	blankDigest := ComputeBytesSHA256([]byte("blank-boundary"))
+	recBlank1 := newRecordingBackend()
+	dBlank := NewDistiller(recBlank1, baseDir)
+	_, err = dBlank.Distill(context.Background(), DistillRequest{
+		TenantID:       16,
+		BookID:         "blank-tail-check",
+		OCRMode:        OCRModeAuto,
+		StartPage:      1,
+		MaxPages:       2,
+		SourceSHA256:   blankDigest,
+		TotalBookPages: 3,
+		PageNumbers:    []int{1, 2},
+		Pages:          []string{"Page 1 solid content", "   "},
+	})
+	require.NoError(t, err)
+
+	recBlank2 := newRecordingBackend()
+	dBlank2 := NewDistiller(recBlank2, baseDir)
+	_, err = dBlank2.Distill(context.Background(), DistillRequest{
+		TenantID:       16,
+		BookID:         "blank-tail-check",
+		OCRMode:        OCRModeAuto,
+		StartPage:      3,
+		MaxPages:       1,
+		SourceSHA256:   blankDigest,
+		TotalBookPages: 3,
+		PageNumbers:    []int{3},
+		Pages:          []string{"Page 3 resumed"},
+	})
+	require.NoError(t, err)
+	require.Empty(t, recBlank2.lastWindows[3].PrevTail600)
+}

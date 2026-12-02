@@ -193,16 +193,15 @@ instance.interceptors.response.use(
       }
     }
     
-    // 处理 Nginx 413 Request Entity Too Large
+    // 处理 Nginx / 后端 413 Request Entity Too Large
     const ERR_ENTITY_TOO_LARGE = 413;
     if (error.response.status === ERR_ENTITY_TOO_LARGE) {
-      const skillUpload = isSkillBundleUploadUrl(error.config?.url)
+      const { data } = error.response;
       return Promise.reject(withHttpStatus({
         status: ERR_ENTITY_TOO_LARGE,
-        message: skillUpload
-          ? i18n.global.t('settings.sandbox.skillBundleTooLarge', { size: MAX_SKILL_BUNDLE_SIZE_MB })
-          : i18n.global.t('error.fileSizeExceeded', { size: MAX_FILE_SIZE_MB }),
-        success: false
+        ...(typeof data === 'object' && data !== null ? data : {}),
+        message: resolveEntityTooLargeMessage(error.config?.url, data),
+        success: false,
       }, ERR_ENTITY_TOO_LARGE));
     }
 
@@ -210,25 +209,52 @@ instance.interceptors.response.use(
     // 将HTTP状态码一并抛出，方便上层判断401等场景
     // 后端返回格式: { success: false, error: { code, message, details } }
     // 提取 error.message 作为顶层 message，方便前端使用 error?.message 获取
-    let errorMessage: string | undefined;
-    if (typeof data === 'object') {
-      if (typeof data?.error === 'string') {
-        errorMessage = data.error;
-      } else if (data?.error?.message) {
-        errorMessage = data.error.message;
-      } else {
-        errorMessage = data?.message;
-      }
-    } else if (typeof data === 'string') {
+    let errorMessage = extractBackendErrorMessage(data);
+    if (!errorMessage && typeof data === 'string') {
       errorMessage = data;
     }
     return Promise.reject(withHttpStatus({
       status,
       message: errorMessage,
-      ...(typeof data === 'object' ? data : {}) 
+      ...(typeof data === 'object' && data !== null ? data : {}),
     }, status));
   }
 );
+
+function extractBackendErrorMessage(data: unknown): string | undefined {
+  if (!data || typeof data !== 'object') return undefined;
+  const obj = data as Record<string, any>;
+  if (typeof obj.error === 'string' && obj.error.trim()) {
+    return obj.error;
+  }
+  if (typeof obj.error?.message === 'string' && obj.error.message.trim()) {
+    return obj.error.message;
+  }
+  if (typeof obj.message === 'string' && obj.message.trim()) {
+    return obj.message;
+  }
+  return undefined;
+}
+
+/**
+ * Resolve the user-facing error message for HTTP 413 responses.
+ * Prefers structured backend messages (e.g. Go's 64 MiB / 32 MiB error JSON)
+ * and falls back to route-specific localized limits when Nginx rejects the body.
+ */
+export function resolveEntityTooLargeMessage(url: string | undefined, data: unknown): string {
+  const backendMessage = extractBackendErrorMessage(data);
+  if (backendMessage) {
+    return backendMessage;
+  }
+  if (isSkillBundleUploadUrl(url)) {
+    return i18n.global.t('settings.sandbox.skillBundleTooLarge', { size: MAX_SKILL_BUNDLE_SIZE_MB });
+  }
+  const path = (url || '').split('?')[0].replace(/\/+$/, '');
+  if (/(?:^|\/)api\/v1\/(?:cropcanon|evaluation)\/book-distill\/upload$/.test(path)) {
+    return i18n.global.t('error.fileSizeExceeded', { size: 64 });
+  }
+  return i18n.global.t('error.fileSizeExceeded', { size: MAX_FILE_SIZE_MB });
+}
 
 export function get<T = any>(url: string, config?: any): Promise<WithStatus<T>> {
   return instance.get<T>(url, config) as unknown as Promise<WithStatus<T>>;

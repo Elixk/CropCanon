@@ -1,21 +1,31 @@
 import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
 import { describe, it } from 'node:test'
+import { runInNewContext } from 'node:vm'
+import ts from 'typescript'
 import {
+  MAX_BOOK_DISTILL_UPLOAD_BYTES,
   MAX_EVALUATION_BODY_BYTES,
+  buildBookDistillFormData,
   buildComparisonMetricBars,
   buildLatencyComparisonSummary,
   buildPipelineWaterfall,
   buildSafeBookDistillPayload,
+  formatBookRoutingSummary,
   formatEvalTaskStatus,
   formatSignedDelta,
   isCheckpointBoundaryStopError,
   measureUtf8Bytes,
+  normalizeBookDistillResult,
+  normalizeBookDistillStatus,
   normalizeChapterOutlines,
   normalizeEvaluationRunList,
   normalizeRunningUnderstanding,
   normalizeWikiDrafts,
   parseAndValidateDatasetInput,
   splitMonographPages,
+  suggestBookIdFromFileName,
+  validateBookDistillUploadFile,
   validatePayloadByteBudget,
 } from './evaluationHelpers'
 
@@ -252,6 +262,348 @@ describe('evaluationHelpers — book distill splitter, checkpoint_dir stripping 
         details: 'bookdistill: distillation interrupted at checkpoint boundary',
       }),
       true,
+    )
+  })
+})
+
+describe('evaluationHelpers — ebook upload validation, FormData builder & routing summary', () => {
+  it('validates allowed ebook/PDF extensions, 64 MiB limit, and proprietary format rejections', () => {
+    assert.equal(MAX_BOOK_DISTILL_UPLOAD_BYTES, 64 * 1024 * 1024)
+
+    for (const [name, fmt] of [
+      ['甘蔗育种学.pdf', 'pdf'],
+      ['rice-handbook.EPUB', 'epub'],
+      ['maize-guide.docx', 'docx'],
+      ['notes.md', 'md'],
+      ['draft.txt', 'txt'],
+    ] as const) {
+      const ok = validateBookDistillUploadFile(name, 2048)
+      assert.equal(ok.ok, true)
+      assert.equal(ok.sourceFormat, fmt)
+    }
+
+    const oversized = validateBookDistillUploadFile('big.pdf', MAX_BOOK_DISTILL_UPLOAD_BYTES + 1)
+    assert.equal(oversized.ok, false)
+    assert.match(oversized.error || '', /64 MiB/)
+
+    const zeroBytes = validateBookDistillUploadFile('empty.pdf', 0)
+    assert.equal(zeroBytes.ok, false)
+
+    const caj = validateBookDistillUploadFile('cnki-paper.caj', 1024)
+    assert.equal(caj.ok, false)
+    assert.match(caj.error || '', /CAJ.*PDF/)
+
+    const mobi = validateBookDistillUploadFile('book.azw3', 1024)
+    assert.equal(mobi.ok, false)
+    assert.match(mobi.error || '', /EPUB|PDF/)
+
+    const doc = validateBookDistillUploadFile('legacy.doc', 1024)
+    assert.equal(doc.ok, false)
+    assert.match(doc.error || '', /\.docx/)
+  })
+
+  it('derives deterministic safe book_id for ASCII and CJK filenames', () => {
+    assert.equal(suggestBookIdFromFileName('Modern Sugarcane Breeding 2025.pdf'), 'modern-sugarcane-breeding-2025')
+    const zhId1 = suggestBookIdFromFileName('现代甘蔗遗传育种与高产栽培学.pdf')
+    const zhId2 = suggestBookIdFromFileName('现代甘蔗遗传育种与高产栽培学.pdf')
+    assert.equal(zhId1, zhId2)
+    assert.match(zhId1, /^[A-Za-z0-9._-]+$/)
+  })
+
+  it('supports knowledge_id, ocr_mode, start_page, and max_pages in buildSafeBookDistillPayload', () => {
+    const kbPayload = buildSafeBookDistillPayload({
+      book_id: 'kb-sugarcane-book',
+      book_title: '甘蔗栽培专著',
+      crop_domain: 'sugarcane',
+      knowledge_id: 'doc-uuid-1001',
+      ocr_mode: 'mineru',
+      start_page: 31,
+      max_pages: 5,
+      checkpoint_dir: '/tmp/evil',
+    })
+    assert.equal(kbPayload.ok, true)
+    assert.equal(kbPayload.payload?.knowledge_id, 'doc-uuid-1001')
+    assert.equal(kbPayload.payload?.pages, undefined)
+    assert.equal(kbPayload.payload?.ocr_mode, 'mineru')
+    assert.equal(kbPayload.payload?.start_page, 31)
+    assert.equal(kbPayload.payload?.max_pages, 5)
+    assert.equal('checkpoint_dir' in (kbPayload.payload as unknown as Record<string, unknown>), false)
+
+    const badStart = buildSafeBookDistillPayload({
+      book_id: 'kb-sugarcane-book',
+      book_title: '甘蔗栽培专著',
+      knowledge_id: 'doc-1',
+      start_page: 0,
+    })
+    assert.equal(badStart.ok, false)
+
+    const badMode = buildSafeBookDistillPayload({
+      book_id: 'kb-sugarcane-book',
+      book_title: '甘蔗栽培专著',
+      knowledge_id: 'doc-1',
+      ocr_mode: 'unknown_mode',
+    })
+    assert.equal(badMode.ok, false)
+  })
+
+  it('builds multipart FormData safely and strips checkpoint_dir', () => {
+    const blob = new Blob(['%PDF-1.7 sample bytes'], { type: 'application/pdf' })
+    const built = buildBookDistillFormData({
+      file: blob,
+      fileName: 'scanned-sugarcane.pdf',
+      book_id: 'scanned-sc-01',
+      book_title: '甘蔗影印专著',
+      crop_domain: 'sugarcane',
+      ocr_mode: 'auto',
+      start_page: 11,
+      max_pages: 3,
+      stop_after_page: 12,
+      reset: true,
+      checkpoint_dir: '/etc/shadow',
+      checkpointDir: '/var/tmp',
+      tenant_id: 42,
+    })
+
+    assert.equal(built.ok, true)
+    assert.equal(built.sourceFormat, 'pdf')
+    assert.ok(built.formData)
+    assert.equal(built.formData?.get('book_id'), 'scanned-sc-01')
+    assert.equal(built.formData?.get('ocr_mode'), 'auto')
+    assert.equal(built.formData?.get('start_page'), '11')
+    assert.equal(built.formData?.get('max_pages'), '3')
+    assert.equal(built.formData?.get('stop_after_page'), '12')
+    assert.equal(built.formData?.get('reset'), 'true')
+    assert.equal(built.formData?.has('checkpoint_dir'), false)
+    assert.equal(built.formData?.has('checkpointDir'), false)
+    assert.equal(built.formData?.has('tenant_id'), false)
+
+    const badUpload = buildBookDistillFormData({
+      file: new Blob(['caj']),
+      fileName: 'paper.caj',
+      book_id: 'paper-caj',
+      book_title: '知网文献',
+    })
+    assert.equal(badUpload.ok, false)
+    assert.match(badUpload.error || '', /CAJ/)
+  })
+
+  it('formats page_routing_stats to natural Chinese without snake_case and preserves metadata in normalizers', () => {
+    const summary = formatBookRoutingSummary({
+      source_format: 'pdf',
+      ocr_mode: 'auto',
+      inspector_engine: 'pdf_inspector',
+      ocr_engine: 'rapidocr_ppocr',
+      start_page: 31,
+      end_page: 35,
+      native_text_pages: 3,
+      local_ocr_pages: 1,
+      mineru_pages: 1,
+      paddle_vl_pages: 0,
+      vlm_pages: 0,
+      empty_pages: 0,
+      elapsed_ms: 420,
+    })
+    assert.ok(summary)
+    assert.equal(summary.sourceFormatLabel, 'PDF 文献')
+    assert.equal(summary.ocrModeLabel, '智能三级分流')
+    assert.equal(summary.inspectorLabel, 'Rust 极速版面检视')
+    assert.equal(summary.ocrEngineLabel, '本地百度 PP-OCR')
+    assert.equal(summary.pageRangeLabel, '第 31–35 页')
+    assert.equal(summary.totalEscalatedPages, 1)
+    assert.equal(summary.elapsedDisplay, '420 ms')
+    assert.equal(summary.sourceFormatLabel.includes('_'), false)
+    assert.equal(summary.inspectorLabel.includes('_'), false)
+    assert.equal(summary.ocrEngineLabel.includes('_'), false)
+    assert.equal(summary.summaryText.includes('_'), false)
+    assert.equal(formatBookRoutingSummary(null), null)
+
+    const reflowSummary = formatBookRoutingSummary({
+      source_format: 'epub',
+      ocr_mode: 'off',
+      inspector_engine: 'reflowable',
+      ocr_engine: 'rapidocr_ppocr+mineru',
+      native_text_pages: 12,
+      local_ocr_pages: 0,
+      mineru_pages: 0,
+      paddle_vl_pages: 0,
+      vlm_pages: 0,
+      empty_pages: 0,
+    })
+    assert.equal(reflowSummary?.inspectorLabel, '流式文档智能分页')
+    assert.equal(reflowSummary?.ocrEngineLabel, '本地百度 PP-OCR + MinerU 高精解析')
+    assert.equal(reflowSummary?.inspectorLabel.includes('_'), false)
+    assert.equal(reflowSummary?.ocrEngineLabel.includes('_'), false)
+
+    const normalizedResult = normalizeBookDistillResult({
+      book_id: 'sc-01',
+      book_title: '现代甘蔗学',
+      crop_domain: 'sugarcane',
+      content_sha256: 'abc123',
+      total_pages: 100,
+      processed_pages: 5,
+      resumed_from_page: 0,
+      running_understanding: { text: '综述', through_page: 5, compression_count: 0 },
+      source_format: 'pdf',
+      ocr_mode: 'auto',
+      checkpoint_path: '/secret/server/path.json',
+      page_routing_stats: {
+        source_format: 'pdf',
+        ocr_mode: 'auto',
+        inspector_engine: 'pdf_inspector',
+        ocr_engine: 'rapidocr_ppocr',
+        native_text_pages: 4,
+        local_ocr_pages: 1,
+        mineru_pages: 0,
+        paddle_vl_pages: 0,
+        vlm_pages: 0,
+        empty_pages: 0,
+        elapsed_ms: 1250,
+      },
+    })
+    assert.ok(normalizedResult)
+    assert.equal(normalizedResult.source_format, 'pdf')
+    assert.equal(normalizedResult.ocr_mode, 'auto')
+    assert.equal(normalizedResult.page_routing_stats?.local_ocr_pages, 1)
+    assert.equal('checkpoint_path' in normalizedResult, false)
+
+    const normalizedStatus = normalizeBookDistillStatus({
+      tenant_id: 1,
+      book_id: 'sc-01',
+      book_title: '现代甘蔗学',
+      crop_domain: 'sugarcane',
+      content_sha256: 'abc123',
+      total_pages: 100,
+      last_completed_page: 5,
+      running_understanding: { text: '综述', through_page: 5, compression_count: 0 },
+      source_format: 'epub',
+      ocr_mode: 'off',
+      page_routing_stats: {
+        native_text_pages: 5,
+        local_ocr_pages: 0,
+        mineru_pages: 0,
+        paddle_vl_pages: 0,
+        vlm_pages: 0,
+        empty_pages: 0,
+      },
+    })
+    assert.ok(normalizedStatus)
+    assert.equal(normalizedStatus.source_format, 'epub')
+    assert.equal(normalizedStatus.ocr_mode, 'off')
+    assert.equal(normalizedStatus.page_routing_stats?.native_text_pages, 5)
+  })
+
+  it('prefers backend 413 error message over 50MB fallback and configures 68M upload proxy in nginx.conf', async () => {
+    const nginxConf = readFileSync(new URL('../../../nginx.conf', import.meta.url), 'utf8')
+    const uploadBlockIdx = nginxConf.indexOf('location ~ ^/api/v1/(?:cropcanon|evaluation)/book-distill/upload$')
+    const apiBlockIdx = nginxConf.indexOf('\n    location /api/ {')
+    assert.ok(uploadBlockIdx > 0 && apiBlockIdx > 0 && uploadBlockIdx < apiBlockIdx)
+    assert.match(
+      nginxConf.slice(uploadBlockIdx, apiBlockIdx),
+      /client_max_body_size\s+68M;/,
+    )
+
+    const requestSrc = readFileSync(new URL('../../utils/request.ts', import.meta.url), 'utf8')
+    const compiled = ts.transpileModule(requestSrc, {
+      compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
+    }).outputText
+
+    let capturedResponseError: ((err: any) => Promise<any>) | null = null
+    const exports: Record<string, any> = {}
+    runInNewContext(compiled, {
+      exports,
+      require(id: string) {
+        if (id === 'axios') {
+          return {
+            __esModule: true,
+            default: {
+              create: () => ({
+                interceptors: {
+                  request: { use: () => {} },
+                  response: {
+                    use: (_ok: unknown, onErr: (err: any) => Promise<any>) => {
+                      capturedResponseError = onErr
+                    },
+                  },
+                },
+              }),
+            },
+          }
+        }
+        if (id === './index') {
+          return { generateRandomString: () => 'rand12345678', MAX_FILE_SIZE_MB: 50, MAX_SKILL_BUNDLE_SIZE_MB: 256 }
+        }
+        if (id === '@/i18n') {
+          return {
+            __esModule: true,
+            default: {
+              global: {
+                locale: { value: 'zh-CN' },
+                t: (key: string, params?: Record<string, unknown>) => `${key}:${params?.size ?? ''}`,
+              },
+            },
+          }
+        }
+        if (id === './api-base') return { getApiBaseUrl: () => '' }
+        if (id === './uploadLimit') {
+          return {
+            isSkillBundleUploadUrl: (u?: string) => Boolean(u && /skills\/catalog/.test(u)),
+          }
+        }
+        if (id === './requestTimeouts') {
+          return { isTimeoutError: () => false, uploadTimeoutMs: () => 300000 }
+        }
+        if (id === './authRefresh') {
+          return { forceReloginRedirect: () => {}, isEmbedPage: () => false, refreshAccessTokenShared: async () => '' }
+        }
+        throw new Error(`Unexpected module in request.ts: ${id}`)
+      },
+      localStorage: { getItem: () => null },
+      Blob,
+      Object,
+      Promise,
+      String,
+    })
+
+    assert.ok(capturedResponseError)
+    const onRejected = capturedResponseError as (err: any) => Promise<any>
+
+    await assert.rejects(
+      () =>
+        onRejected({
+          config: { url: '/api/v1/cropcanon/book-distill/upload' },
+          response: {
+            status: 413,
+            data: { success: false, error: { message: 'book-distill upload exceeds 64 MiB limit' } },
+          },
+        }),
+      (err: any) => err.message === 'book-distill upload exceeds 64 MiB limit' && err.$httpStatus === 413,
+    )
+
+    await assert.rejects(
+      () =>
+        onRejected({
+          config: { url: '/api/v1/cropcanon/book-distill/upload' },
+          response: { status: 413, data: '<html>413 Request Entity Too Large</html>' },
+        }),
+      (err: any) => err.message === 'error.fileSizeExceeded:64' && err.$httpStatus === 413,
+    )
+
+    await assert.rejects(
+      () =>
+        onRejected({
+          config: { url: '/api/v1/knowledge-bases/kb-1/knowledge/file' },
+          response: { status: 413, data: '<html>413 Request Entity Too Large</html>' },
+        }),
+      (err: any) => err.message === 'error.fileSizeExceeded:50',
+    )
+
+    await assert.rejects(
+      () =>
+        onRejected({
+          config: { url: '/api/v1/skills/catalog' },
+          response: { status: 413, data: '<html>413 Request Entity Too Large</html>' },
+        }),
+      (err: any) => err.message === 'settings.sandbox.skillBundleTooLarge:256',
     )
   })
 })

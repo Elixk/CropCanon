@@ -5,10 +5,15 @@ import (
 	"context"
 	"encoding/json"
 	stderrors "errors"
+	"fmt"
 	"io"
 	"net/http"
+	"os"
+	"path/filepath"
+	"strconv"
 	"strings"
 
+	"github.com/Tencent/WeKnora/internal/application/service"
 	"github.com/Tencent/WeKnora/internal/cropcanon/bookdistill"
 	"github.com/Tencent/WeKnora/internal/errors"
 	"github.com/Tencent/WeKnora/internal/logger"
@@ -20,8 +25,9 @@ import (
 
 // EvaluationHandler handles evaluation related HTTP requests
 type EvaluationHandler struct {
-	evaluationService interfaces.EvaluationService // Service for evaluation operations
-	bookDistiller     *bookdistill.Distiller       // Rolling-memory monograph distiller
+	evaluationService   interfaces.EvaluationService // Service for evaluation operations
+	bookDistiller       *bookdistill.Distiller       // Rolling-memory monograph distiller
+	bookDistillIngestor *service.BookDistillIngestor // Multi-format book extractor & OCR orchestrator
 }
 
 // NewEvaluationHandler creates a new EvaluationHandler instance
@@ -38,6 +44,14 @@ func NewEvaluationHandlerWithDistiller(evaluationService interfaces.EvaluationSe
 		evaluationService: evaluationService,
 		bookDistiller:     distiller,
 	}
+}
+
+// WithBookDistillIngestor attaches a multi-format book ingestor for knowledge_id and /upload distillation.
+func (e *EvaluationHandler) WithBookDistillIngestor(ingestor *service.BookDistillIngestor) *EvaluationHandler {
+	if e != nil {
+		e.bookDistillIngestor = ingestor
+	}
+	return e
 }
 
 func (e *EvaluationHandler) getBookDistiller() *bookdistill.Distiller {
@@ -63,6 +77,8 @@ func evaluationContextWithTenant(c *gin.Context) (context.Context, uint64, bool)
 const (
 	// maxEvaluationBodyBytes caps dataset import and book-distill HTTP request bodies at 32 MiB.
 	maxEvaluationBodyBytes = 32 << 20
+	// maxBookDistillUploadBodyBytes caps multipart book-distill uploads (64 MiB file + 4 MiB form overhead).
+	maxBookDistillUploadBodyBytes = service.MaxBookDistillUploadBytes + (4 << 20)
 )
 
 func handleEvaluationServiceError(c *gin.Context, err error) {
@@ -335,6 +351,104 @@ func (e *EvaluationHandler) ImportDataset(c *gin.Context) {
 	})
 }
 
+func handleBookDistillError(c *gin.Context, err error) {
+	var appErr *errors.AppError
+	if stderrors.As(err, &appErr) {
+		c.Error(appErr)
+		return
+	}
+	switch {
+	case stderrors.Is(err, bookdistill.ErrTenantMismatch),
+		stderrors.Is(err, service.ErrBookDistillTenantForbidden),
+		strings.Contains(err.Error(), "tenant ID does not match"):
+		c.Error(errors.NewForbiddenError("Forbidden"))
+	case stderrors.Is(err, service.ErrBookDistillNotFound):
+		c.Error(errors.NewNotFoundError(err.Error()))
+	case stderrors.Is(err, service.ErrBookDistillTooLarge):
+		c.Error(&errors.AppError{
+			Code:     errors.ErrBadRequest,
+			Message:  err.Error(),
+			HTTPCode: http.StatusRequestEntityTooLarge,
+		})
+	case stderrors.Is(err, bookdistill.ErrInvalidBookPath),
+		stderrors.Is(err, bookdistill.ErrSHA256Mismatch),
+		stderrors.Is(err, bookdistill.ErrInterrupted),
+		stderrors.Is(err, service.ErrBookDistillValidation),
+		strings.Contains(err.Error(), "pages cannot be empty"),
+		strings.Contains(err.Error(), "unsupported ocr_mode"),
+		strings.Contains(err.Error(), "exceeds total_pages"),
+		strings.Contains(err.Error(), "start_page must be"),
+		strings.Contains(err.Error(), "max_pages must be"):
+		c.Error(errors.NewBadRequestError("Book distillation stopped or failed").WithDetails(err.Error()))
+	case stderrors.Is(err, context.Canceled), stderrors.Is(err, context.DeadlineExceeded):
+		c.Error(&errors.AppError{
+			Code:     errors.ErrTimeout,
+			Message:  "Book distillation timed out or canceled",
+			Details:  err.Error(),
+			HTTPCode: http.StatusGatewayTimeout,
+		})
+	default:
+		c.Error(errors.NewInternalServerError("Book distillation failed").WithDetails(err.Error()))
+	}
+}
+
+func deriveBookID(fileName, fallbackID string) string {
+	stem := strings.TrimSpace(strings.TrimSuffix(filepath.Base(fileName), filepath.Ext(fileName)))
+	if stem != "" && stem != "." {
+		return bookdistill.SanitizeBookID(stem)
+	}
+	if clean := strings.TrimSpace(fallbackID); clean != "" {
+		return bookdistill.SanitizeBookID(clean)
+	}
+	return "default-monograph"
+}
+
+func deriveBookTitle(fileName, fallbackTitle string) string {
+	stem := strings.TrimSpace(strings.TrimSuffix(filepath.Base(fileName), filepath.Ext(fileName)))
+	if stem != "" && stem != "." {
+		return stem
+	}
+	return fallbackTitle
+}
+
+func parseOptionalNonNegIntForm(c *gin.Context, key string) (int, error) {
+	raw := strings.TrimSpace(c.PostForm(key))
+	if raw == "" {
+		return 0, nil
+	}
+	val, err := strconv.Atoi(raw)
+	if err != nil || val < 0 {
+		return 0, fmt.Errorf("%s must be a non-negative integer", key)
+	}
+	return val, nil
+}
+
+func parseOptionalBoolForm(c *gin.Context, key string) (bool, error) {
+	raw := strings.TrimSpace(c.PostForm(key))
+	if raw == "" {
+		return false, nil
+	}
+	val, err := strconv.ParseBool(raw)
+	if err != nil {
+		return false, fmt.Errorf("%s must be a boolean", key)
+	}
+	return val, nil
+}
+
+func peekBookDistillCheckpoint(distiller *bookdistill.Distiller, tenantID uint64, bookID string) (*bookdistill.CheckpointState, error) {
+	if distiller == nil {
+		return nil, nil
+	}
+	cp, err := distiller.LoadCheckpoint(tenantID, bookID, "")
+	if err != nil {
+		if stderrors.Is(err, os.ErrNotExist) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	return cp, nil
+}
+
 // RunBookDistill triggers or resumes rolling-memory monograph distillation with SHA-256 checkpoint verification.
 func (e *EvaluationHandler) RunBookDistill(c *gin.Context) {
 	ctx, tenantID, ok := evaluationContextWithTenant(c)
@@ -386,26 +500,276 @@ func (e *EvaluationHandler) RunBookDistill(c *gin.Context) {
 	req.TenantID = tenantID
 	req.CheckpointDir = ""
 
+	if knowledgeID := strings.TrimSpace(req.KnowledgeID); knowledgeID != "" && len(req.Pages) == 0 {
+		if e.bookDistillIngestor == nil {
+			c.Error(errors.NewInternalServerError("Book distillation ingestor is unavailable"))
+			return
+		}
+
+		distiller := e.getBookDistiller()
+		var resumeCP *bookdistill.CheckpointState
+		var resumeLookup func(fileName string) (*bookdistill.CheckpointState, error)
+		if !req.Reset && req.StartPage <= 0 {
+			if explicitBookID := strings.TrimSpace(req.BookID); explicitBookID != "" {
+				var cpErr error
+				resumeCP, cpErr = peekBookDistillCheckpoint(distiller, tenantID, explicitBookID)
+				if cpErr != nil {
+					handleBookDistillError(c, cpErr)
+					return
+				}
+			} else {
+				resumeLookup = func(fileName string) (*bookdistill.CheckpointState, error) {
+					derivedID := deriveBookID(fileName, "kb-"+knowledgeID)
+					return peekBookDistillCheckpoint(distiller, tenantID, derivedID)
+				}
+			}
+		}
+
+		ingested, ingestErr := e.bookDistillIngestor.ExtractPagesFromKnowledge(ctx, knowledgeID, service.BookDistillIngestOptions{
+			OCRMode:                req.OCRMode,
+			StartPage:              req.StartPage,
+			MaxPages:               req.MaxPages,
+			SourceFormat:           req.SourceFormat,
+			ResumeCheckpoint:       resumeCP,
+			ResumeCheckpointLookup: resumeLookup,
+		})
+		if ingestErr != nil {
+			handleBookDistillError(c, ingestErr)
+			return
+		}
+		if strings.TrimSpace(req.BookID) == "" {
+			req.BookID = deriveBookID(ingested.FileName, "kb-"+knowledgeID)
+		}
+		if strings.TrimSpace(req.BookTitle) == "" {
+			req.BookTitle = deriveBookTitle(ingested.FileName, req.BookID)
+		}
+		if ingested.AlreadyCompleted && ingested.CompletedCheckpoint != nil {
+			res := distiller.BuildResultFromCheckpoint(ingested.CompletedCheckpoint)
+			res.CheckpointPath = ""
+			c.JSON(http.StatusOK, gin.H{
+				"success": true,
+				"data":    res,
+			})
+			return
+		}
+
+		req.Pages = ingested.Pages
+		req.PageNumbers = ingested.PageNumbers
+		req.TotalBookPages = ingested.TotalPages
+		req.SourceFormat = ingested.SourceFormat
+		req.OCRMode = ingested.OCRMode
+		req.SourceSHA256 = ingested.SourceSHA256
+		req.PageRoutingStats = ingested.Stats
+		if req.StartPage <= 0 && ingested.Stats != nil && ingested.Stats.StartPage > 0 {
+			req.StartPage = ingested.Stats.StartPage
+		}
+	}
+
 	res, err := e.getBookDistiller().Distill(ctx, req)
 	if err != nil {
-		switch {
-		case stderrors.Is(err, bookdistill.ErrTenantMismatch):
-			c.Error(errors.NewForbiddenError("Forbidden"))
-		case stderrors.Is(err, bookdistill.ErrInvalidBookPath),
-			stderrors.Is(err, bookdistill.ErrSHA256Mismatch),
-			stderrors.Is(err, bookdistill.ErrInterrupted),
-			strings.Contains(err.Error(), "pages cannot be empty"):
-			c.Error(errors.NewBadRequestError("Book distillation stopped or failed").WithDetails(err.Error()))
-		case stderrors.Is(err, context.Canceled), stderrors.Is(err, context.DeadlineExceeded):
+		handleBookDistillError(c, err)
+		return
+	}
+
+	res.CheckpointPath = "" // Never publish a server filesystem path.
+
+	c.JSON(http.StatusOK, gin.H{
+		"success": true,
+		"data":    res,
+	})
+}
+
+// RunBookDistillUpload ingests an uploaded monograph (.pdf, .epub, .docx, .md, .txt) via
+// multi-format pagination and selective Speed×Quality OCR, then runs rolling distillation.
+func (e *EvaluationHandler) RunBookDistillUpload(c *gin.Context) {
+	ctx, tenantID, ok := evaluationContextWithTenant(c)
+	if !ok || tenantID == 0 {
+		c.Error(errors.NewUnauthorizedError("Unauthorized"))
+		return
+	}
+
+	if _, hasQueryCP := c.GetQuery("checkpoint_dir"); hasQueryCP {
+		c.Error(errors.NewBadRequestError("checkpoint_dir override is not permitted"))
+		return
+	}
+
+	if c.Request == nil || c.Request.Body == nil {
+		c.Error(errors.NewBadRequestError("Invalid book-distill upload request"))
+		return
+	}
+	if c.Request.ContentLength > maxBookDistillUploadBodyBytes {
+		c.Error(&errors.AppError{
+			Code:     errors.ErrBadRequest,
+			Message:  "book-distill upload exceeds 64 MiB limit",
+			HTTPCode: http.StatusRequestEntityTooLarge,
+		})
+		return
+	}
+	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, maxBookDistillUploadBodyBytes)
+
+	if err := c.Request.ParseMultipartForm(32 << 20); err != nil {
+		var maxBytesErr *http.MaxBytesError
+		if stderrors.As(err, &maxBytesErr) || strings.Contains(err.Error(), "http: request body too large") {
 			c.Error(&errors.AppError{
-				Code:     errors.ErrTimeout,
-				Message:  "Book distillation timed out or canceled",
-				Details:  err.Error(),
-				HTTPCode: http.StatusGatewayTimeout,
+				Code:     errors.ErrBadRequest,
+				Message:  "book-distill upload exceeds 64 MiB limit",
+				HTTPCode: http.StatusRequestEntityTooLarge,
 			})
-		default:
-			c.Error(errors.NewInternalServerError("Book distillation failed").WithDetails(err.Error()))
+			return
 		}
+		c.Error(errors.NewBadRequestError("Invalid multipart book-distill upload").WithDetails(err.Error()))
+		return
+	}
+	defer func() {
+		if c.Request.MultipartForm != nil {
+			_ = c.Request.MultipartForm.RemoveAll()
+		}
+	}()
+
+	if c.Request.MultipartForm != nil {
+		if _, hasFormCP := c.Request.MultipartForm.Value["checkpoint_dir"]; hasFormCP {
+			c.Error(errors.NewBadRequestError("checkpoint_dir override is not permitted"))
+			return
+		}
+		if _, hasFileCP := c.Request.MultipartForm.File["checkpoint_dir"]; hasFileCP {
+			c.Error(errors.NewBadRequestError("checkpoint_dir override is not permitted"))
+			return
+		}
+	}
+
+	fileHeader, err := c.FormFile("file")
+	if err != nil || fileHeader == nil {
+		c.Error(errors.NewBadRequestError("book file is required"))
+		return
+	}
+	if fileHeader.Size > service.MaxBookDistillUploadBytes {
+		c.Error(&errors.AppError{
+			Code:     errors.ErrBadRequest,
+			Message:  "book-distill upload exceeds 64 MiB limit",
+			HTTPCode: http.StatusRequestEntityTooLarge,
+		})
+		return
+	}
+
+	f, err := fileHeader.Open()
+	if err != nil {
+		c.Error(errors.NewBadRequestError("Failed to open uploaded book file").WithDetails(err.Error()))
+		return
+	}
+	defer f.Close()
+
+	fileBytes, err := io.ReadAll(io.LimitReader(f, service.MaxBookDistillUploadBytes+1))
+	if err != nil {
+		c.Error(errors.NewBadRequestError("Failed to read uploaded book file").WithDetails(err.Error()))
+		return
+	}
+	if len(fileBytes) > service.MaxBookDistillUploadBytes {
+		c.Error(&errors.AppError{
+			Code:     errors.ErrBadRequest,
+			Message:  "book-distill upload exceeds 64 MiB limit",
+			HTTPCode: http.StatusRequestEntityTooLarge,
+		})
+		return
+	}
+	if len(fileBytes) == 0 {
+		c.Error(errors.NewBadRequestError("uploaded book file cannot be empty"))
+		return
+	}
+
+	startPage, err := parseOptionalNonNegIntForm(c, "start_page")
+	if err != nil {
+		c.Error(errors.NewBadRequestError(err.Error()))
+		return
+	}
+	maxPages, err := parseOptionalNonNegIntForm(c, "max_pages")
+	if err != nil {
+		c.Error(errors.NewBadRequestError(err.Error()))
+		return
+	}
+	stopAfterPage, err := parseOptionalNonNegIntForm(c, "stop_after_page")
+	if err != nil {
+		c.Error(errors.NewBadRequestError(err.Error()))
+		return
+	}
+	reset, err := parseOptionalBoolForm(c, "reset")
+	if err != nil {
+		c.Error(errors.NewBadRequestError(err.Error()))
+		return
+	}
+
+	if e.bookDistillIngestor == nil {
+		c.Error(errors.NewInternalServerError("Book distillation ingestor is unavailable"))
+		return
+	}
+
+	bookID := strings.TrimSpace(c.PostForm("book_id"))
+	if bookID == "" {
+		bookID = deriveBookID(fileHeader.Filename, "upload")
+	}
+	bookTitle := strings.TrimSpace(c.PostForm("book_title"))
+	if bookTitle == "" {
+		bookTitle = deriveBookTitle(fileHeader.Filename, bookID)
+	}
+
+	distiller := e.getBookDistiller()
+	var resumeCP *bookdistill.CheckpointState
+	if !reset && startPage <= 0 {
+		var cpErr error
+		resumeCP, cpErr = peekBookDistillCheckpoint(distiller, tenantID, bookID)
+		if cpErr != nil {
+			handleBookDistillError(c, cpErr)
+			return
+		}
+	}
+
+	ocrMode := strings.TrimSpace(c.PostForm("ocr_mode"))
+	sourceFormat := strings.TrimSpace(c.PostForm("source_format"))
+	ingested, err := e.bookDistillIngestor.ExtractPagesFromBytes(ctx, fileHeader.Filename, fileBytes, service.BookDistillIngestOptions{
+		OCRMode:          ocrMode,
+		StartPage:        startPage,
+		MaxPages:         maxPages,
+		SourceFormat:     sourceFormat,
+		ResumeCheckpoint: resumeCP,
+	})
+	if err != nil {
+		handleBookDistillError(c, err)
+		return
+	}
+	if ingested.AlreadyCompleted && ingested.CompletedCheckpoint != nil {
+		res := distiller.BuildResultFromCheckpoint(ingested.CompletedCheckpoint)
+		res.CheckpointPath = ""
+		c.JSON(http.StatusOK, gin.H{
+			"success": true,
+			"data":    res,
+		})
+		return
+	}
+
+	effectiveStartPage := startPage
+	if effectiveStartPage <= 0 && ingested.Stats != nil && ingested.Stats.StartPage > 0 {
+		effectiveStartPage = ingested.Stats.StartPage
+	}
+
+	res, err := distiller.Distill(ctx, bookdistill.DistillRequest{
+		TenantID:         tenantID,
+		BookID:           bookID,
+		BookTitle:        bookTitle,
+		CropDomain:       strings.TrimSpace(c.PostForm("crop_domain")),
+		OCRMode:          ingested.OCRMode,
+		StartPage:        effectiveStartPage,
+		MaxPages:         maxPages,
+		SourceFormat:     ingested.SourceFormat,
+		Pages:            ingested.Pages,
+		PageNumbers:      ingested.PageNumbers,
+		TotalBookPages:   ingested.TotalPages,
+		SourceSHA256:     ingested.SourceSHA256,
+		PageRoutingStats: ingested.Stats,
+		CheckpointDir:    "", // Never accepted from client.
+		Reset:            reset,
+		StopAfterPage:    stopAfterPage,
+	})
+	if err != nil {
+		handleBookDistillError(c, err)
 		return
 	}
 

@@ -102,11 +102,13 @@ func RegisterEvaluationRoutes(r *gin.RouterGroup, handler *handler.EvaluationHan
 		evaluationRoutes.POST("/runs/compare", g.Viewer(), handler.CompareEvaluationRuns)
 		evaluationRoutes.POST("/datasets/import", g.Admin(), handler.ImportDataset)
 		evaluationRoutes.POST("/book-distill", g.Admin(), handler.RunBookDistill)
+		evaluationRoutes.POST("/book-distill/upload", g.Admin(), handler.RunBookDistillUpload)
 		evaluationRoutes.GET("/book-distill/:book_id", g.Viewer(), handler.GetBookDistillStatus)
 	}
 	cropcanonRoutes := g.apiKeyGroup(r.Group("/cropcanon"), apiKeyRunEvaluations(apiKeyFullAccess()))
 	{
 		cropcanonRoutes.POST("/book-distill", g.Admin(), handler.RunBookDistill)
+		cropcanonRoutes.POST("/book-distill/upload", g.Admin(), handler.RunBookDistillUpload)
 		cropcanonRoutes.GET("/book-distill/:book_id/status", g.Viewer(), handler.GetBookDistillStatus)
 	}
 }

@@ -741,11 +741,40 @@ export function importEvaluationDataset(
   return post('/api/v1/evaluation/datasets/import', payload)
 }
 
+export type BookDistillOCRMode = 'auto' | 'rapidocr' | 'paddleocr' | 'mineru' | 'vision' | 'off'
+
+export interface BookDistillPageRoutingStats {
+  source_format?: string
+  ocr_mode?: string
+  inspector_engine?: string
+  ocr_engine?: string
+  start_page?: number
+  end_page?: number
+  native_text_pages: number
+  local_ocr_pages: number
+  mineru_pages: number
+  paddle_vl_pages: number
+  vlm_pages: number
+  empty_pages: number
+  elapsed_ms?: number
+}
+
+export interface BookDistillRunningUnderstanding {
+  text: string
+  through_page?: number
+  compression_count?: number
+}
+
 export interface BookDistillRequest {
   book_id: string
   book_title: string
   crop_domain: string
-  pages: string[]
+  pages?: string[]
+  knowledge_id?: string
+  ocr_mode?: BookDistillOCRMode
+  start_page?: number
+  max_pages?: number
+  source_format?: string
   reset?: boolean
   stop_after_page?: number
 }
@@ -771,7 +800,10 @@ export interface BookDistillResult {
   total_pages: number
   processed_pages: number
   resumed_from_page: number
-  running_understanding: string
+  running_understanding: string | BookDistillRunningUnderstanding
+  source_format?: string
+  ocr_mode?: string
+  page_routing_stats?: BookDistillPageRoutingStats
   chapter_outlines?: BookDistillChapterOutline[]
   wiki_draft_pages?: BookDistillWikiDraft[]
   run_page_llm_calls?: number
@@ -789,7 +821,10 @@ export interface BookDistillCheckpointState {
   content_sha256: string
   total_pages: number
   last_completed_page: number
-  running_understanding: string
+  running_understanding: string | BookDistillRunningUnderstanding
+  source_format?: string
+  ocr_mode?: string
+  page_routing_stats?: BookDistillPageRoutingStats
   notes_since_compress?: number
   page_llm_calls?: number
   compression_llm_calls?: number
@@ -801,6 +836,23 @@ export function runBookDistill(
 ): Promise<{ success: boolean; data: BookDistillResult }> {
   // Never pass checkpoint_dir (rejected with HTTP 400 by backend security guard).
   return post('/api/v1/cropcanon/book-distill', payload, { timeout: 0 })
+}
+
+export function runBookDistillUpload(
+  formData: FormData,
+): Promise<{ success: boolean; data: BookDistillResult }> {
+  // Never pass checkpoint_dir (rejected with HTTP 400 by backend security guard).
+  // Override instance default application/json Content-Type so Axios emits multipart/form-data with boundary.
+  if (typeof formData?.delete === 'function') {
+    formData.delete('checkpoint_dir')
+    formData.delete('checkpointDir')
+  }
+  return post('/api/v1/cropcanon/book-distill/upload', formData, {
+    timeout: 0,
+    headers: {
+      'Content-Type': 'multipart/form-data',
+    },
+  })
 }
 
 export function getBookDistillStatus(

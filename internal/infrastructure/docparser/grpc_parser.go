@@ -6,6 +6,7 @@ import (
 	"io"
 	"os"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -18,13 +19,23 @@ import (
 	"google.golang.org/grpc/status"
 )
 
+// minDocReaderGRPCMessageBytes ensures 64 MiB book payloads plus protobuf framing fit without hitting RESOURCE_EXHAUSTED.
+const minDocReaderGRPCMessageBytes = 68 << 20
+
 func getMaxMessageSize() int {
-	if sizeStr := os.Getenv("MAX_FILE_SIZE_MB"); sizeStr != "" {
-		if size, err := strconv.Atoi(sizeStr); err == nil && size > 0 {
-			return size * 1024 * 1024
+	sizeBytes := minDocReaderGRPCMessageBytes
+	for _, envKey := range []string{"DOCREADER_GRPC_MAX_FILE_SIZE_MB", "MAX_FILE_SIZE_MB"} {
+		if sizeStr := strings.TrimSpace(os.Getenv(envKey)); sizeStr != "" {
+			if sizeMB, err := strconv.Atoi(sizeStr); err == nil && sizeMB > 0 {
+				candidate := sizeMB * 1024 * 1024
+				if candidate > sizeBytes {
+					sizeBytes = candidate
+				}
+				return sizeBytes
+			}
 		}
 	}
-	return 50 * 1024 * 1024
+	return sizeBytes
 }
 
 // GRPCDocumentReader implements DocumentReader over gRPC.

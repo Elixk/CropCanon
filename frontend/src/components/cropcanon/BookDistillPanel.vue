@@ -16,10 +16,16 @@
           <h2 class="cc-monograph-card__title cc-serif-title">
             {{ form.bookTitle.trim() || '现代甘蔗遗传育种与高产栽培学' }}
           </h2>
-          <p class="cc-monograph-card__meta">
+          <p class="cc-monograph-card__meta cc-tabular">
             <span>{{ formatCropLabelZh(form.cropDomain) }}</span>
             <span>·</span>
-            <span class="cc-tabular">已切分 {{ splitPages.length }} 页</span>
+            <span v-if="sourceMode === 'upload'">
+              {{ selectedUploadFile ? `${selectedUploadMeta?.sourceFormat?.toUpperCase() || '文献'} · ${formatByteSize(selectedUploadFile.size)}` : '支持 PDF / EPUB / DOCX（≤ 64 MiB）' }}
+            </span>
+            <span v-else-if="sourceMode === 'knowledge'">
+              {{ form.knowledgeId.trim() ? '知识库直读模式' : '等待输入知识库文献标识' }}
+            </span>
+            <span v-else>已切分 {{ splitPages.length }} 页</span>
           </p>
           <div class="cc-monograph-card__specs">
             <span class="cc-spec-chip">前页尾窗 600 字</span>
@@ -31,7 +37,7 @@
 
       <section class="cc-distill-form-card">
         <div class="cc-distill-form-card__head">
-          <h3 class="cc-distill-form-card__title">专著参数与分页正文</h3>
+          <h3 class="cc-distill-form-card__title">专著来源与蒸馏配置</h3>
           <button
             type="button"
             class="cc-sample-btn cc-pressable"
@@ -42,12 +48,50 @@
           </button>
         </div>
 
+        <!-- 三源模式切换 -->
+        <div class="cc-source-tabs" role="tablist" aria-label="专著来源方式">
+          <button
+            type="button"
+            role="tab"
+            :aria-selected="sourceMode === 'upload'"
+            class="cc-source-tabs__btn cc-pressable"
+            :class="{ 'is-active': sourceMode === 'upload' }"
+            :disabled="running"
+            @click="switchSourceMode('upload')"
+          >
+            电子书/影印 PDF 上传
+          </button>
+          <button
+            type="button"
+            role="tab"
+            :aria-selected="sourceMode === 'knowledge'"
+            class="cc-source-tabs__btn cc-pressable"
+            :class="{ 'is-active': sourceMode === 'knowledge' }"
+            :disabled="running"
+            @click="switchSourceMode('knowledge')"
+          >
+            知识库已有文献
+          </button>
+          <button
+            type="button"
+            role="tab"
+            :aria-selected="sourceMode === 'paste'"
+            class="cc-source-tabs__btn cc-pressable"
+            :class="{ 'is-active': sourceMode === 'paste' }"
+            :disabled="running"
+            @click="switchSourceMode('paste')"
+          >
+            粘贴文本稿
+          </button>
+        </div>
+
         <div class="cc-form-grid">
           <div class="cc-form-item">
             <label class="cc-form-item__label" for="cc-book-id">专著标识</label>
             <t-input
               id="cc-book-id"
               v-model="form.bookId"
+              clearable
               placeholder="例如：sugarcane-monograph-01"
               :disabled="running"
             />
@@ -71,36 +115,84 @@
           <t-input
             id="cc-book-title"
             v-model="form.bookTitle"
+            clearable
             placeholder="例如：现代甘蔗遗传育种与高产栽培学"
             :disabled="running"
           />
         </div>
 
-        <div class="cc-form-grid">
-          <div class="cc-form-item">
-            <label class="cc-form-item__label" for="cc-stop-page">
-              断点测试停止页（可选）
-            </label>
-            <t-input
-              id="cc-stop-page"
-              v-model="form.stopAfterPageText"
-              type="number"
-              placeholder="0 表示完整跑完"
-              :disabled="running"
-            />
-            <span class="cc-form-item__hint">设正整数可在该页落盘检查点后暂停</span>
+        <!-- 模式 1：电子书 / 影印 PDF 直接上传 -->
+        <div v-if="sourceMode === 'upload'" class="cc-form-item">
+          <div class="cc-switch-row">
+            <label class="cc-form-item__label">专著文件（PDF / EPUB / DOCX / MD / TXT）</label>
+            <span class="cc-form-item__hint cc-tabular">上限 64 MiB</span>
           </div>
-
-          <div class="cc-form-item cc-form-item--switch">
-            <div class="cc-switch-row">
-              <span class="cc-form-item__label">重置已有检查点</span>
-              <t-switch v-model="form.reset" :disabled="running" />
-            </div>
-            <span class="cc-form-item__hint">正文修订后需开启以重算 SHA-256 指纹</span>
+          <input
+            ref="ebookUploadInputRef"
+            type="file"
+            accept=".pdf,.epub,.docx,.md,.txt"
+            class="cc-hidden-file"
+            @change="handleEbookUploadChange"
+          />
+          <div
+            class="cc-upload-zone cc-pressable"
+            :class="{ 'is-dragging': isDragOver, 'is-selected': Boolean(selectedUploadFile), 'is-disabled': running }"
+            role="button"
+            tabindex="0"
+            @click="!running && triggerEbookUpload()"
+            @keydown.enter.prevent="!running && triggerEbookUpload()"
+            @keydown.space.prevent="!running && triggerEbookUpload()"
+            @dragover.prevent="handleDragOver"
+            @dragleave.prevent="handleDragLeave"
+            @drop.prevent="handleDropUpload"
+          >
+            <template v-if="selectedUploadFile">
+              <div class="cc-upload-zone__file">
+                <div class="cc-upload-zone__file-meta">
+                  <span class="cc-upload-zone__badge">{{ uploadFormatBadgeText }}</span>
+                  <strong class="cc-upload-zone__name">{{ selectedUploadFile.name }}</strong>
+                  <span class="cc-upload-zone__size cc-tabular">
+                    {{ formatByteSize(selectedUploadFile.size) }} / 64.00 MiB
+                  </span>
+                </div>
+                <div class="cc-upload-zone__btns" @click.stop>
+                  <t-button size="small" variant="outline" :disabled="running" @click="triggerEbookUpload">
+                    更换文件
+                  </t-button>
+                  <t-button size="small" variant="text" :disabled="running" @click="clearSelectedUpload">
+                    移除
+                  </t-button>
+                </div>
+              </div>
+            </template>
+            <template v-else>
+              <div class="cc-upload-zone__prompt">
+                <strong class="cc-upload-zone__cta">点击选择或拖拽电子书 / 影印 PDF 到此处</strong>
+                <span class="cc-upload-zone__sub">
+                  支持原生文字版与扫描影印版 PDF、EPUB、DOCX、Markdown 与纯文本（暂不支持 CAJ / MOBI / DOC，请先转 PDF 或 EPUB）
+                </span>
+              </div>
+            </template>
           </div>
         </div>
 
-        <div class="cc-form-item">
+        <!-- 模式 2：知识库已有文献直读 -->
+        <div v-else-if="sourceMode === 'knowledge'" class="cc-form-item">
+          <label class="cc-form-item__label" for="cc-knowledge-id">知识库文献标识</label>
+          <t-input
+            id="cc-knowledge-id"
+            v-model="form.knowledgeId"
+            clearable
+            placeholder="输入当前租户知识库内已有文献 ID（无需重复上传）"
+            :disabled="running"
+          />
+          <span class="cc-form-item__hint">
+            直接从服务端租户隔离存储读取原始文献（上限 64 MiB）并按指定识别模式分页蒸馏
+          </span>
+        </div>
+
+        <!-- 模式 3：粘贴文本稿 -->
+        <div v-else class="cc-form-item">
           <div class="cc-switch-row">
             <label class="cc-form-item__label" for="cc-book-pages">
               分页正文（支持换页符、=== PAGE === 或段落自动切分）
@@ -145,6 +237,75 @@
           </div>
         </div>
 
+        <!-- OCR 质量与速度模式 -->
+        <div class="cc-form-item">
+          <label class="cc-form-item__label" for="cc-ocr-mode">OCR 质量与速度模式</label>
+          <t-select id="cc-ocr-mode" v-model="form.ocrMode" :disabled="running">
+            <t-option
+              v-for="opt in BOOK_DISTILL_OCR_MODE_OPTIONS"
+              :key="opt.value"
+              :value="opt.value"
+              :label="opt.label"
+            />
+          </t-select>
+          <span class="cc-form-item__hint">{{ activeOcrModeDescription }}</span>
+        </div>
+
+        <!-- 起始页、试读页数、断点停止与重置 -->
+        <div class="cc-form-grid">
+          <div class="cc-form-item">
+            <label class="cc-form-item__label" for="cc-start-page">起始页（可选）</label>
+            <t-input
+              id="cc-start-page"
+              v-model="form.startPageText"
+              type="number"
+              min="1"
+              placeholder="默认从第 1 页起"
+              :disabled="running"
+            />
+          </div>
+
+          <div class="cc-form-item">
+            <label class="cc-form-item__label" for="cc-max-pages">本次试读页数（可选）</label>
+            <t-input
+              id="cc-max-pages"
+              v-model="form.maxPagesText"
+              type="number"
+              min="0"
+              placeholder="0 表示读完全书"
+              :disabled="running"
+            />
+          </div>
+        </div>
+        <span class="cc-form-item__hint cc-range-hint">
+          可跳过封面目录（如从第 31 页开读）或先试读 3 页验收效果；保持同一专著标识即可跨批次无缝续跑。
+        </span>
+
+        <div class="cc-form-grid">
+          <div class="cc-form-item">
+            <label class="cc-form-item__label" for="cc-stop-page">
+              断点测试停止页（可选）
+            </label>
+            <t-input
+              id="cc-stop-page"
+              v-model="form.stopAfterPageText"
+              type="number"
+              min="0"
+              placeholder="0 表示完整跑完"
+              :disabled="running"
+            />
+            <span class="cc-form-item__hint">设正整数可在该页落盘检查点后暂停</span>
+          </div>
+
+          <div class="cc-form-item cc-form-item--switch">
+            <div class="cc-switch-row">
+              <span class="cc-form-item__label">重置已有检查点</span>
+              <t-switch v-model="form.reset" :disabled="running" />
+            </div>
+            <span class="cc-form-item__hint">文献换版或更换模式后开启以重建指纹</span>
+          </div>
+        </div>
+
         <div v-if="noticeBanner" class="cc-notice-callout" :class="`is-${noticeBanner.tone}`">
           {{ noticeBanner.text }}
         </div>
@@ -173,15 +334,15 @@
     <!-- 右栏：SHA-256 检查点状态与滚动记忆认知视图 -->
     <section class="cc-distill-right">
       <div v-if="!hasAnyState" class="cc-distill-empty">
-        <div class="cc-distill-empty__badge">SHA-256 原子断点续跑</div>
+        <div class="cc-distill-empty__badge">SHA-256 原子断点续跑 · 三级混合 OCR 分流</div>
         <h3 class="cc-distill-empty__title cc-serif-title">长专著跨章节滚动认知记忆工作台</h3>
         <p class="cc-distill-empty__desc">
-          针对数百页农学专著，系统逐页保留前页 600 字尾窗、近 5 页提要与近 8 条农学事实笔记，每满 20 页折叠更新全局认知摘要，并在每页完成后原子写入租户隔离检查点。
+          支持电子书与影印 PDF 直接上传或知识库直读。系统自动按页区分原生文字层、本地百度 PP-OCR 与疑难页高精识别（MinerU / PaddleOCR-VL / VLM），逐页保留前页 600 字尾窗、近 5 页提要与近 8 条农学笔记，每满 20 页折叠全局认知并落盘检查点。
         </p>
         <div class="cc-distill-empty__steps">
-          <span>1. 载入或上传分页专著文本</span>
-          <span>2. 启动蒸馏或按页上限验证断点</span>
-          <span>3. 审阅章节大纲并复制专题 Wiki 草稿</span>
+          <span>1. 上传 PDF/EPUB/DOCX、选库内文献或粘贴正文</span>
+          <span>2. 选定 OCR 质量模式与试读页码范围</span>
+          <span>3. 审阅页面分流统计、章节大纲与 Wiki 草稿</span>
         </div>
       </div>
 
@@ -234,6 +395,59 @@
             </div>
           </div>
         </div>
+
+        <!-- 页面分流与 OCR 统计卡 -->
+        <section v-if="routingSummary" class="cc-routing-card">
+          <header class="cc-routing-card__head">
+            <div>
+              <span class="cc-understanding-card__eyebrow">智能分流遥测</span>
+              <h4 class="cc-section-head__title">页面分流与 OCR 统计</h4>
+            </div>
+            <div class="cc-routing-card__badges cc-tabular">
+              <span class="cc-mini-pill">{{ routingSummary.sourceFormatLabel }}</span>
+              <span class="cc-mini-pill">{{ routingSummary.ocrModeLabel }}</span>
+              <span v-if="routingSummary.pageRangeLabel" class="cc-mini-pill cc-mini-pill--warm">
+                {{ routingSummary.pageRangeLabel }}
+              </span>
+              <span class="cc-mini-pill cc-mini-pill--neutral">
+                耗时 {{ routingSummary.elapsedDisplay }}
+              </span>
+            </div>
+          </header>
+
+          <div class="cc-routing-engines">
+            <span class="cc-engine-chip">
+              <span class="cc-engine-chip__k">版面检视</span>
+              <strong class="cc-engine-chip__v">{{ routingSummary.inspectorLabel }}</strong>
+            </span>
+            <span class="cc-engine-chip">
+              <span class="cc-engine-chip__k">识别引擎</span>
+              <strong class="cc-engine-chip__v">{{ routingSummary.ocrEngineLabel }}</strong>
+            </span>
+          </div>
+
+          <div class="cc-routing-grid cc-tabular">
+            <div class="cc-routing-cell">
+              <span class="cc-routing-cell__label">原生文字提取</span>
+              <strong class="cc-routing-cell__val">{{ routingSummary.nativeTextPages }} 页</strong>
+            </div>
+            <div class="cc-routing-cell">
+              <span class="cc-routing-cell__label">本地百度 OCR</span>
+              <strong class="cc-routing-cell__val">{{ routingSummary.localOcrPages }} 页</strong>
+            </div>
+            <div class="cc-routing-cell cc-routing-cell--escalated">
+              <span class="cc-routing-cell__label">高精升级识别</span>
+              <strong class="cc-routing-cell__val">{{ routingSummary.totalEscalatedPages }} 页</strong>
+              <span v-if="routingSummary.totalEscalatedPages > 0" class="cc-routing-cell__sub">
+                MinerU {{ routingSummary.escalatedMinerUPages }} · PaddleOCR-VL {{ routingSummary.escalatedPaddleVLPages }} · VLM {{ routingSummary.escalatedVlmPages }}
+              </span>
+            </div>
+            <div class="cc-routing-cell">
+              <span class="cc-routing-cell__label">空白页跳过</span>
+              <strong class="cc-routing-cell__val">{{ routingSummary.emptyPages }} 页</strong>
+            </div>
+          </div>
+        </section>
 
         <!-- 宋体滚动认知摘要卡 -->
         <article class="cc-understanding-card">
@@ -341,21 +555,32 @@ import {
   CROP_DOMAIN_OPTIONS,
   getBookDistillStatus,
   runBookDistill,
+  runBookDistillUpload,
   type BookDistillCheckpointState,
+  type BookDistillOCRMode,
   type BookDistillResult,
 } from '@/api/cropcanon'
 import {
+  BOOK_DISTILL_OCR_MODE_OPTIONS,
   MAX_EVALUATION_BODY_BYTES,
+  buildBookDistillFormData,
   buildSafeBookDistillPayload,
+  formatBookRoutingSummary,
   formatByteSize,
   formatCropLabelZh,
   formatDateTimeShort,
   isCheckpointBoundaryStopError,
+  normalizeBookDistillResult,
+  normalizeBookDistillStatus,
   normalizeChapterOutlines,
   normalizeRunningUnderstanding,
   normalizeWikiDrafts,
   splitMonographPages,
+  suggestBookIdFromFileName,
+  validateBookDistillUploadFile,
 } from '@/views/evaluation/evaluationHelpers'
+
+type DistillSourceMode = 'upload' | 'knowledge' | 'paste'
 
 const SAMPLE_MONOGRAPH_TEXT = [
   '=== PAGE 1 ===',
@@ -369,10 +594,16 @@ const SAMPLE_MONOGRAPH_TEXT = [
   '针对联合收获机作业碾压宿根蔗兜问题，宽窄行或 1.2–1.4 米等行距配置可显著降低蔗头破损率。早春破垄松蔸配合一次性施用包膜缓释氮肥，氮素利用率较常规分次追肥提高 8.5 个百分点。',
 ].join('\n\n')
 
+const sourceMode = ref<DistillSourceMode>('upload')
+
 const form = reactive({
-  bookId: 'sugarcane-monograph-01',
-  bookTitle: '现代甘蔗遗传育种与高产栽培学',
+  bookId: '',
+  bookTitle: '',
   cropDomain: 'sugarcane',
+  knowledgeId: '',
+  ocrMode: 'auto' as BookDistillOCRMode,
+  startPageText: '',
+  maxPagesText: '',
   stopAfterPageText: '',
   reset: false,
   rawPagesText: SAMPLE_MONOGRAPH_TEXT,
@@ -380,6 +611,9 @@ const form = reactive({
 
 const running = ref(false)
 const querying = ref(false)
+const isDragOver = ref(false)
+const selectedUploadFile = ref<File | null>(null)
+const ebookUploadInputRef = ref<HTMLInputElement | null>(null)
 const bookFileInputRef = ref<HTMLInputElement | null>(null)
 const noticeBanner = ref<{ tone: 'info' | 'warning' | 'error'; text: string } | null>(null)
 
@@ -390,12 +624,37 @@ const selectedDraftIndex = ref(0)
 
 const splitPages = computed(() => splitMonographPages(form.rawPagesText))
 
+const selectedUploadMeta = computed(() =>
+  selectedUploadFile.value
+    ? validateBookDistillUploadFile(selectedUploadFile.value.name, selectedUploadFile.value.size)
+    : null,
+)
+
+const uploadFormatBadgeText = computed(() => {
+  const fmt = selectedUploadMeta.value?.sourceFormat
+  if (fmt === 'pdf') return 'PDF'
+  if (fmt === 'epub') return 'EPUB'
+  if (fmt === 'docx') return 'DOCX'
+  if (fmt === 'md') return 'MD'
+  if (fmt === 'txt') return 'TXT'
+  return '文献'
+})
+
+const activeOcrModeDescription = computed(() => {
+  const matched = BOOK_DISTILL_OCR_MODE_OPTIONS.find((item) => item.value === form.ocrMode)
+  return matched?.description || ''
+})
+
 const payloadPreview = computed(() =>
   buildSafeBookDistillPayload({
     book_id: form.bookId,
     book_title: form.bookTitle,
     crop_domain: form.cropDomain,
-    pages: splitPages.value,
+    pages: sourceMode.value === 'paste' ? splitPages.value : undefined,
+    knowledge_id: sourceMode.value === 'knowledge' ? form.knowledgeId : undefined,
+    ocr_mode: form.ocrMode,
+    start_page: form.startPageText,
+    max_pages: form.maxPagesText,
     reset: form.reset,
     stop_after_page: form.stopAfterPageText,
   }),
@@ -404,7 +663,7 @@ const payloadPreview = computed(() =>
 const hasAnyState = computed(() => Boolean(distillResult.value || checkpointState.value))
 
 const displayBookTitle = computed(
-  () => distillResult.value?.book_title || checkpointState.value?.book_title || form.bookTitle,
+  () => distillResult.value?.book_title || checkpointState.value?.book_title || form.bookTitle || '专著蒸馏进度',
 )
 
 const displaySha256 = computed(
@@ -451,13 +710,19 @@ const resumeStatusText = computed(() => {
   if (distillResult.value) {
     return distillResult.value.resumed_from_page > 0
       ? `自第 ${distillResult.value.resumed_from_page} 页续跑完成`
-      : '全书蒸馏完成'
+      : '本轮蒸馏完成'
   }
   if (checkpointState.value?.updated_at) {
     return formatDateTimeShort(checkpointState.value.updated_at)
   }
   return '就绪'
 })
+
+const routingSummary = computed(() =>
+  formatBookRoutingSummary(
+    distillResult.value?.page_routing_stats ?? checkpointState.value?.page_routing_stats,
+  ),
+)
 
 const understanding = computed(() =>
   normalizeRunningUnderstanding(
@@ -472,12 +737,69 @@ const chapterOutlines = computed(() =>
 const wikiDrafts = computed(() => normalizeWikiDrafts(distillResult.value?.wiki_draft_pages))
 const activeDraft = computed(() => wikiDrafts.value[selectedDraftIndex.value] ?? wikiDrafts.value[0] ?? null)
 
+function switchSourceMode(next: DistillSourceMode) {
+  sourceMode.value = next
+  noticeBanner.value = null
+}
+
 function loadSampleMonograph() {
   noticeBanner.value = null
+  sourceMode.value = 'paste'
   form.bookId = 'sugarcane-monograph-01'
   form.bookTitle = '现代甘蔗遗传育种与高产栽培学'
   form.cropDomain = 'sugarcane'
   form.rawPagesText = SAMPLE_MONOGRAPH_TEXT
+}
+
+function triggerEbookUpload() {
+  ebookUploadInputRef.value?.click()
+}
+
+function applySelectedEbookFile(file: File | undefined | null) {
+  if (!file) return
+  noticeBanner.value = null
+  const check = validateBookDistillUploadFile(file.name, file.size)
+  if (!check.ok) {
+    selectedUploadFile.value = null
+    noticeBanner.value = { tone: 'error', text: check.error || '文件校验未通过。' }
+    return
+  }
+
+  selectedUploadFile.value = file
+  const stem = file.name.replace(/\.[^.]+$/, '').trim()
+  if (stem && !form.bookTitle.trim()) {
+    form.bookTitle = stem
+  }
+  if (!form.bookId.trim()) {
+    form.bookId = suggestBookIdFromFileName(file.name)
+  }
+}
+
+function handleEbookUploadChange(event: Event) {
+  const input = event.target as HTMLInputElement
+  const file = input.files?.[0]
+  input.value = ''
+  applySelectedEbookFile(file)
+}
+
+function handleDragOver() {
+  if (!running.value) isDragOver.value = true
+}
+
+function handleDragLeave() {
+  isDragOver.value = false
+}
+
+function handleDropUpload(event: DragEvent) {
+  isDragOver.value = false
+  if (running.value) return
+  const file = event.dataTransfer?.files?.[0]
+  applySelectedEbookFile(file)
+}
+
+function clearSelectedUpload() {
+  selectedUploadFile.value = null
+  noticeBanner.value = null
 }
 
 function triggerBookFile() {
@@ -502,9 +824,12 @@ async function handleMonographFile(event: Event) {
   try {
     const text = await file.text()
     form.rawPagesText = text
-    const stem = file.name.replace(/\.[^.]+$/, '')
+    const stem = file.name.replace(/\.[^.]+$/, '').trim()
     if (stem && !form.bookTitle.trim()) {
       form.bookTitle = stem
+    }
+    if (!form.bookId.trim()) {
+      form.bookId = suggestBookIdFromFileName(file.name)
     }
   } catch {
     noticeBanner.value = { tone: 'error', text: '读取本地专著文件失败，请确认文件为 UTF-8 编码文本。' }
@@ -546,12 +871,13 @@ async function handleQueryStatus() {
   querying.value = true
   try {
     const resp = await getBookDistillStatus(cleanId)
-    if (resp?.data) {
-      checkpointState.value = resp.data
+    const normalized = normalizeBookDistillStatus(resp?.data)
+    if (normalized) {
+      checkpointState.value = normalized
       distillResult.value = null
       noticeBanner.value = {
         tone: 'info',
-        text: `已同步「${resp.data.book_id}」持久化检查点（已完成 ${resp.data.last_completed_page}/${resp.data.total_pages} 页）。`,
+        text: `已同步「${normalized.book_id}」持久化检查点（已完成 ${normalized.last_completed_page}/${normalized.total_pages} 页）。`,
       }
     }
   } catch (err: any) {
@@ -574,52 +900,102 @@ async function handleQueryStatus() {
 
 async function handleRunDistill() {
   noticeBanner.value = null
-  const built = payloadPreview.value
-  if (!built.ok || !built.payload) {
-    noticeBanner.value = { tone: 'error', text: built.error || '请完善专著蒸馏配置。' }
-    return
+
+  let resp: { success: boolean; data: BookDistillResult }
+  let activeBookId = ''
+  let activeStopPage = 0
+
+  if (sourceMode.value === 'upload') {
+    const builtForm = buildBookDistillFormData({
+      file: selectedUploadFile.value,
+      fileName: selectedUploadFile.value?.name,
+      book_id: form.bookId,
+      book_title: form.bookTitle,
+      crop_domain: form.cropDomain,
+      ocr_mode: form.ocrMode,
+      start_page: form.startPageText,
+      max_pages: form.maxPagesText,
+      stop_after_page: form.stopAfterPageText,
+      reset: form.reset,
+    })
+    if (!builtForm.ok || !builtForm.formData) {
+      noticeBanner.value = { tone: 'error', text: builtForm.error || '请完善上传文件与专著参数配置。' }
+      return
+    }
+    activeBookId = form.bookId.trim()
+    activeStopPage = Number(form.stopAfterPageText) || 0
+
+    running.value = true
+    try {
+      resp = await runBookDistillUpload(builtForm.formData)
+    } catch (err: any) {
+      await handleDistillFailure(err, activeBookId, activeStopPage)
+      return
+    } finally {
+      running.value = false
+    }
+  } else {
+    if (sourceMode.value === 'knowledge' && !form.knowledgeId.trim()) {
+      noticeBanner.value = { tone: 'error', text: '请先输入知识库已有文献标识。' }
+      return
+    }
+    const built = payloadPreview.value
+    if (!built.ok || !built.payload) {
+      noticeBanner.value = { tone: 'error', text: built.error || '请完善专著蒸馏配置。' }
+      return
+    }
+    activeBookId = built.payload.book_id
+    activeStopPage = built.payload.stop_after_page ?? 0
+
+    running.value = true
+    try {
+      resp = await runBookDistill(built.payload)
+    } catch (err: any) {
+      await handleDistillFailure(err, activeBookId, activeStopPage)
+      return
+    } finally {
+      running.value = false
+    }
   }
 
-  running.value = true
-  try {
-    const resp = await runBookDistill(built.payload)
-    if (resp?.data) {
-      distillResult.value = resp.data
-      checkpointState.value = null
-      selectedDraftIndex.value = 0
-      expandedChapters.value = new Set(
-        normalizeChapterOutlines(resp.data.chapter_outlines)
-          .slice(0, 2)
-          .map((item) => item.index),
-      )
-      form.reset = false
-      MessagePlugin.success(`《${resp.data.book_title}》蒸馏完成（共处理 ${resp.data.processed_pages} 页）`)
-    }
-  } catch (err: any) {
-    // 若用户设置了 stop_after_page 触发页边界原子中断，自动拉取最新检查点展示进度
-    if (built.payload.stop_after_page && isCheckpointBoundaryStopError(err)) {
-      try {
-        const cpResp = await getBookDistillStatus(built.payload.book_id)
-        if (cpResp?.data) {
-          checkpointState.value = cpResp.data
-          distillResult.value = null
-          form.reset = false
-          noticeBanner.value = {
-            tone: 'info',
-            text: `已在第 ${cpResp.data.last_completed_page} 页边界原子保存 SHA-256 检查点。清空「断点测试停止页」再次启动即可无缝续跑。`,
-          }
-          return
+  const normalized = normalizeBookDistillResult(resp?.data)
+  if (normalized) {
+    distillResult.value = normalized
+    checkpointState.value = null
+    selectedDraftIndex.value = 0
+    expandedChapters.value = new Set(
+      normalizeChapterOutlines(normalized.chapter_outlines)
+        .slice(0, 2)
+        .map((item) => item.index),
+    )
+    form.reset = false
+    MessagePlugin.success(`《${normalized.book_title}》蒸馏完成（共处理 ${normalized.processed_pages} 页）`)
+  }
+}
+
+async function handleDistillFailure(err: any, bookId: string, stopAfterPage: number) {
+  // 若设置了停止页触发页边界原子中断，自动拉取最新检查点展示进度
+  if (stopAfterPage > 0 && bookId && isCheckpointBoundaryStopError(err)) {
+    try {
+      const cpResp = await getBookDistillStatus(bookId)
+      const normalized = normalizeBookDistillStatus(cpResp?.data)
+      if (normalized) {
+        checkpointState.value = normalized
+        distillResult.value = null
+        form.reset = false
+        noticeBanner.value = {
+          tone: 'info',
+          text: `已在第 ${normalized.last_completed_page} 页边界原子保存 SHA-256 检查点。清空「断点测试停止页」再次启动即可无缝续跑。`,
         }
-      } catch {
-        // 忽略二次查询异常，回退展示原始提示
+        return
       }
+    } catch {
+      // 忽略二次查询异常，回退展示原始提示
     }
-    noticeBanner.value = {
-      tone: 'error',
-      text: err?.message || '长专著滚动蒸馏执行失败，请检查模型网关与管理员权限。',
-    }
-  } finally {
-    running.value = false
+  }
+  noticeBanner.value = {
+    tone: 'error',
+    text: err?.message || '长专著滚动蒸馏执行失败，请检查模型网关与管理员权限。',
   }
 }
 </script>
@@ -762,6 +1138,136 @@ async function handleRunDistill() {
   cursor: pointer;
 }
 
+.cc-source-tabs {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: var(--app-space-1);
+  padding: var(--app-space-1);
+  border-radius: var(--app-radius-md);
+  background: var(--cc-well-bg);
+  border: 1px solid var(--cc-hairline);
+}
+
+.cc-source-tabs__btn {
+  border: 0;
+  border-radius: var(--app-radius-sm);
+  background: transparent;
+  color: var(--cc-ink-2);
+  padding: var(--app-space-2) var(--app-space-1);
+  font-size: var(--app-text-xs);
+  font-weight: 500;
+  line-height: 1.35;
+  text-align: center;
+  cursor: pointer;
+  transition: background-color var(--app-motion-fast) var(--app-ease-out),
+    color var(--app-motion-fast) var(--app-ease-out),
+    box-shadow var(--app-motion-fast) var(--app-ease-out);
+}
+
+.cc-source-tabs__btn:hover:not(:disabled) {
+  color: var(--cc-ink-1);
+}
+
+.cc-source-tabs__btn.is-active {
+  background: var(--cc-card-bg);
+  color: var(--td-brand-color);
+  font-weight: 600;
+  box-shadow: var(--cc-shadow-pill);
+}
+
+.cc-upload-zone {
+  padding: var(--app-space-4);
+  border-radius: var(--app-radius-md);
+  border: 1.5px dashed var(--cc-hairline-strong);
+  background: var(--cc-well-bg);
+  cursor: pointer;
+  transition: border-color var(--app-motion-fast) var(--app-ease-out),
+    background-color var(--app-motion-fast) var(--app-ease-out);
+}
+
+.cc-upload-zone:hover:not(.is-disabled),
+.cc-upload-zone.is-dragging {
+  border-color: var(--td-brand-color);
+  background: var(--cc-sage-well);
+}
+
+.cc-upload-zone.is-selected {
+  border-style: solid;
+  border-color: color-mix(in srgb, var(--td-brand-color) 36%, transparent);
+}
+
+.cc-upload-zone.is-disabled {
+  opacity: 0.65;
+  cursor: not-allowed;
+}
+
+.cc-upload-zone__prompt {
+  display: flex;
+  flex-direction: column;
+  gap: var(--app-space-1);
+  text-align: center;
+}
+
+.cc-upload-zone__cta {
+  font-size: var(--app-text-sm);
+  font-weight: 600;
+  color: var(--td-brand-color);
+}
+
+.cc-upload-zone__sub {
+  font-size: var(--app-text-2xs);
+  line-height: 1.5;
+  color: var(--cc-ink-3);
+}
+
+.cc-upload-zone__file {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--app-space-2);
+  flex-wrap: wrap;
+}
+
+.cc-upload-zone__file-meta {
+  display: flex;
+  align-items: center;
+  gap: var(--app-space-2);
+  min-width: 0;
+  flex: 1 1 200px;
+  flex-wrap: wrap;
+}
+
+.cc-upload-zone__badge {
+  padding: 2px 8px;
+  border-radius: var(--app-radius-pill);
+  background: var(--cc-sage-pill);
+  color: var(--cc-sage-ink);
+  font-size: var(--app-text-2xs);
+  font-weight: 600;
+  flex-shrink: 0;
+}
+
+.cc-upload-zone__name {
+  font-size: var(--app-text-xs);
+  color: var(--cc-ink-1);
+  word-break: break-all;
+}
+
+.cc-upload-zone__size {
+  font-size: var(--app-text-2xs);
+  color: var(--cc-ink-3);
+}
+
+.cc-upload-zone__btns {
+  display: flex;
+  align-items: center;
+  gap: var(--app-space-1);
+}
+
+.cc-range-hint {
+  margin-top: calc(var(--app-space-2) * -1);
+}
+
 .cc-form-grid {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -901,6 +1407,7 @@ async function handleRunDistill() {
 }
 
 .cc-checkpoint-card,
+.cc-routing-card,
 .cc-understanding-card,
 .cc-outline-card,
 .cc-wiki-draft-card {
@@ -1050,6 +1557,99 @@ async function handleRunDistill() {
   font-weight: 500;
 }
 
+.cc-mini-pill--warm {
+  background: var(--cc-terracotta-soft);
+  color: var(--cc-terracotta-ink);
+}
+
+.cc-mini-pill--neutral {
+  background: var(--cc-well-bg);
+  color: var(--cc-ink-2);
+}
+
+.cc-routing-card__head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: var(--app-space-2);
+  flex-wrap: wrap;
+}
+
+.cc-routing-card__badges {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--app-space-1);
+}
+
+.cc-routing-engines {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--app-space-2);
+}
+
+.cc-engine-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--app-space-2);
+  padding: var(--app-space-1) var(--app-space-3);
+  border-radius: var(--app-radius-pill);
+  background: var(--cc-well-bg);
+  border: 1px solid var(--cc-hairline);
+  font-size: var(--app-text-xs);
+}
+
+.cc-engine-chip__k {
+  color: var(--cc-ink-3);
+}
+
+.cc-engine-chip__v {
+  color: var(--cc-ink-1);
+  font-weight: 600;
+}
+
+.cc-routing-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: var(--app-space-2);
+}
+
+.cc-routing-cell {
+  padding: var(--app-space-3);
+  border-radius: var(--app-radius-md);
+  background: var(--cc-well-bg);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.cc-routing-cell--escalated {
+  background: var(--cc-terracotta-soft);
+
+  .cc-routing-cell__label {
+    color: var(--cc-terracotta-ink);
+  }
+
+  .cc-routing-cell__val {
+    color: var(--cc-terracotta-ink);
+  }
+}
+
+.cc-routing-cell__label {
+  font-size: var(--app-text-2xs);
+  color: var(--cc-ink-3);
+}
+
+.cc-routing-cell__val {
+  font-size: var(--app-text-base);
+  color: var(--cc-ink-1);
+}
+
+.cc-routing-cell__sub {
+  font-size: var(--app-text-2xs);
+  color: var(--cc-terracotta-ink);
+  line-height: 1.35;
+}
+
 .cc-understanding-card__body {
   margin: 0;
   font-family: var(--app-font-serif);
@@ -1181,17 +1781,25 @@ async function handleRunDistill() {
   .cc-distill-studio {
     grid-template-columns: 1fr;
   }
+
+  .cc-routing-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
 }
 
 @media (max-width: 640px) {
   .cc-form-grid,
-  .cc-telemetry-grid {
+  .cc-telemetry-grid,
+  .cc-routing-grid,
+  .cc-source-tabs {
     grid-template-columns: 1fr;
   }
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .cc-progress-track__fill {
+  .cc-progress-track__fill,
+  .cc-source-tabs__btn,
+  .cc-upload-zone {
     transition: none;
   }
 }

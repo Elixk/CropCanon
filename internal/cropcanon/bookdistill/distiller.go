@@ -28,6 +28,14 @@ const (
 	CompressInterval = 20
 	// MaxUnderstandingRunes caps the running understanding text injected into page prompts.
 	MaxUnderstandingRunes = 2500
+
+	// Supported OCR orchestration modes for multi-format monograph ingestion.
+	OCRModeAuto      = "auto"
+	OCRModeRapidOCR  = "rapidocr"
+	OCRModePaddleOCR = "paddleocr"
+	OCRModeMinerU    = "mineru"
+	OCRModeVision    = "vision"
+	OCRModeOff       = "off"
 )
 
 var (
@@ -87,21 +95,86 @@ type PageCheckpointRecord struct {
 	MemorySnapshot RollingMemoryWindow `json:"memory_snapshot"`
 }
 
+// PageRoutingStats captures per-page routing and OCR escalation telemetry for a book distillation run.
+type PageRoutingStats struct {
+	SourceFormat    string `json:"source_format,omitempty"`
+	OCRMode         string `json:"ocr_mode,omitempty"`
+	InspectorEngine string `json:"inspector_engine,omitempty"`
+	OCREngine       string `json:"ocr_engine,omitempty"`
+	StartPage       int    `json:"start_page,omitempty"`
+	EndPage         int    `json:"end_page,omitempty"`
+	NativeTextPages int    `json:"native_text_pages"`
+	LocalOCRPages   int    `json:"local_ocr_pages"`
+	MinerUPages     int    `json:"mineru_pages"`
+	PaddleVLPages   int    `json:"paddle_vl_pages"`
+	VLMPages        int    `json:"vlm_pages"`
+	EmptyPages      int    `json:"empty_pages"`
+	ElapsedMs       int64  `json:"elapsed_ms,omitempty"`
+}
+
+func clonePageRoutingStats(src *PageRoutingStats) *PageRoutingStats {
+	if src == nil {
+		return nil
+	}
+	cp := *src
+	return &cp
+}
+
+func mergePageRoutingStats(existing, incoming *PageRoutingStats) *PageRoutingStats {
+	if incoming == nil {
+		return clonePageRoutingStats(existing)
+	}
+	if existing == nil {
+		return clonePageRoutingStats(incoming)
+	}
+	merged := *existing
+	if sf := strings.TrimSpace(incoming.SourceFormat); sf != "" {
+		merged.SourceFormat = sf
+	}
+	if om := strings.TrimSpace(incoming.OCRMode); om != "" {
+		merged.OCRMode = om
+	}
+	if ie := strings.TrimSpace(incoming.InspectorEngine); ie != "" {
+		merged.InspectorEngine = ie
+	}
+	if oe := strings.TrimSpace(incoming.OCREngine); oe != "" {
+		merged.OCREngine = oe
+	}
+	if incoming.StartPage > 0 && (merged.StartPage == 0 || incoming.StartPage < merged.StartPage) {
+		merged.StartPage = incoming.StartPage
+	}
+	if incoming.EndPage > merged.EndPage {
+		merged.EndPage = incoming.EndPage
+	}
+	merged.NativeTextPages += incoming.NativeTextPages
+	merged.LocalOCRPages += incoming.LocalOCRPages
+	merged.MinerUPages += incoming.MinerUPages
+	merged.PaddleVLPages += incoming.PaddleVLPages
+	merged.VLMPages += incoming.VLMPages
+	merged.EmptyPages += incoming.EmptyPages
+	merged.ElapsedMs += incoming.ElapsedMs
+	return &merged
+}
+
 // CheckpointState is the durable on-disk JSON state saved atomically after every completed page.
 type CheckpointState struct {
 	TenantID             uint64                 `json:"tenant_id,omitempty"`
 	BookID               string                 `json:"book_id"`
 	BookTitle            string                 `json:"book_title"`
 	CropDomain           string                 `json:"crop_domain,omitempty"`
+	SourceFormat         string                 `json:"source_format,omitempty"`
+	OCRMode              string                 `json:"ocr_mode,omitempty"`
 	ContentSHA256        string                 `json:"content_sha256"`
 	TotalPages           int                    `json:"total_pages"`
 	LastCompletedPage    int                    `json:"last_completed_page"`
+	LastPageTail         string                 `json:"last_page_tail,omitempty"`
 	RunningUnderstanding RunningUnderstanding   `json:"running_understanding"`
 	Pages                []PageCheckpointRecord `json:"pages"`
 	Notes                []AgronomicNote        `json:"notes"`
 	NotesSinceCompress   []AgronomicNote        `json:"notes_since_compress"`
 	PageLLMCalls         int                    `json:"page_llm_calls"`
 	CompressionLLMCalls  int                    `json:"compression_llm_calls"`
+	PageRoutingStats     *PageRoutingStats      `json:"page_routing_stats,omitempty"`
 	UpdatedAt            time.Time              `json:"updated_at"`
 }
 
@@ -133,6 +206,8 @@ type DistillationResult struct {
 	BookID                   string                  `json:"book_id"`
 	BookTitle                string                  `json:"book_title"`
 	CropDomain               string                  `json:"crop_domain,omitempty"`
+	SourceFormat             string                  `json:"source_format,omitempty"`
+	OCRMode                  string                  `json:"ocr_mode,omitempty"`
 	ContentSHA256            string                  `json:"content_sha256"`
 	TotalPages               int                     `json:"total_pages"`
 	ProcessedPages           int                     `json:"processed_pages"`
@@ -145,20 +220,30 @@ type DistillationResult struct {
 	RunCompressionLLMCalls   int                     `json:"run_compression_llm_calls"`
 	TotalPageLLMCalls        int                     `json:"total_page_llm_calls"`
 	TotalCompressionLLMCalls int                     `json:"total_compression_llm_calls"`
+	PageRoutingStats         *PageRoutingStats       `json:"page_routing_stats,omitempty"`
 	CheckpointPath           string                  `json:"checkpoint_path,omitempty"`
 }
 
 // DistillRequest configures a book distillation execution.
 type DistillRequest struct {
-	TenantID      uint64   `json:"-"`
-	BookID        string   `json:"book_id"`
-	BookTitle     string   `json:"book_title"`
-	CropDomain    string   `json:"crop_domain,omitempty"`
-	Pages         []string `json:"pages"`
-	RawFileBytes  []byte   `json:"-"`
-	CheckpointDir string   `json:"-"`
-	Reset         bool     `json:"reset,omitempty"`
-	StopAfterPage int      `json:"stop_after_page,omitempty"`
+	TenantID         uint64            `json:"-"`
+	BookID           string            `json:"book_id"`
+	BookTitle        string            `json:"book_title"`
+	CropDomain       string            `json:"crop_domain,omitempty"`
+	KnowledgeID      string            `json:"knowledge_id,omitempty"`
+	OCRMode          string            `json:"ocr_mode,omitempty"`
+	StartPage        int               `json:"start_page,omitempty"`
+	MaxPages         int               `json:"max_pages,omitempty"`
+	SourceFormat     string            `json:"source_format,omitempty"`
+	Pages            []string          `json:"pages"`
+	RawFileBytes     []byte            `json:"-"`
+	SourceSHA256     string            `json:"-"`
+	PageNumbers      []int             `json:"-"`
+	TotalBookPages   int               `json:"-"`
+	PageRoutingStats *PageRoutingStats `json:"-"`
+	CheckpointDir    string            `json:"-"`
+	Reset            bool              `json:"reset,omitempty"`
+	StopAfterPage    int               `json:"stop_after_page,omitempty"`
 }
 
 // Backend abstracts the LLM calls for per-page extraction and 20-page understanding compression.
@@ -186,6 +271,21 @@ func NewDistiller(backend Backend, checkpointDir string) *Distiller {
 	}
 }
 
+// NormalizeOCRMode validates and canonicalizes an OCR orchestration mode.
+// An empty string defaults to OCRModeAuto ("auto").
+func NormalizeOCRMode(mode string) (string, error) {
+	cleaned := strings.ToLower(strings.TrimSpace(mode))
+	if cleaned == "" {
+		return OCRModeAuto, nil
+	}
+	switch cleaned {
+	case OCRModeAuto, OCRModeRapidOCR, OCRModePaddleOCR, OCRModeMinerU, OCRModeVision, OCRModeOff:
+		return cleaned, nil
+	default:
+		return "", fmt.Errorf("bookdistill: unsupported ocr_mode %q (want auto, rapidocr, paddleocr, mineru, vision, or off)", mode)
+	}
+}
+
 // ComputePagesSHA256 computes a deterministic SHA-256 hex digest over a slice of page texts.
 func ComputePagesSHA256(pages []string) string {
 	h := sha256.New()
@@ -203,6 +303,18 @@ func ComputePagesSHA256(pages []string) string {
 func ComputeBytesSHA256(raw []byte) string {
 	sum := sha256.Sum256(raw)
 	return hex.EncodeToString(sum[:])
+}
+
+// ComputeSourceSHA256 binds an underlying source file digest and OCR mode into a
+// deterministic checkpoint fingerprint that remains stable across start_page/max_pages windows.
+func ComputeSourceSHA256(fileSHA256 string, ocrMode string) string {
+	normMode, err := NormalizeOCRMode(ocrMode)
+	if err != nil {
+		normMode = strings.ToLower(strings.TrimSpace(ocrMode))
+	}
+	h := sha256.New()
+	_, _ = fmt.Fprintf(h, "cropcanon-source-v1:%s:%s", strings.TrimSpace(fileSHA256), normMode)
+	return hex.EncodeToString(h.Sum(nil))
 }
 
 // TrailingRunes600 returns at most the trailing 600 runes of s.
@@ -450,15 +562,142 @@ func (d *Distiller) saveCheckpointAtomic(cpPath string, state *CheckpointState) 
 	return nil
 }
 
+type distillStep struct {
+	pageNum      int
+	pageText     string
+	prevPageText string
+}
+
+func validateDistillRequest(req DistillRequest) (string, int, error) {
+	if len(req.Pages) == 0 {
+		return "", 0, errors.New("bookdistill: pages cannot be empty")
+	}
+	if req.StartPage < 0 {
+		return "", 0, fmt.Errorf("bookdistill: start_page must be >= 1, got %d", req.StartPage)
+	}
+	if req.MaxPages < 0 {
+		return "", 0, fmt.Errorf("bookdistill: max_pages must be >= 0, got %d", req.MaxPages)
+	}
+	ocrMode, err := NormalizeOCRMode(req.OCRMode)
+	if err != nil {
+		return "", 0, err
+	}
+
+	totalPages := len(req.Pages)
+	if len(req.PageNumbers) > 0 {
+		if len(req.PageNumbers) != len(req.Pages) {
+			return "", 0, fmt.Errorf("bookdistill: page_numbers length (%d) does not match pages length (%d)", len(req.PageNumbers), len(req.Pages))
+		}
+		prev := 0
+		for i, p := range req.PageNumbers {
+			if p <= 0 || p <= prev {
+				return "", 0, fmt.Errorf("bookdistill: page_numbers[%d]=%d must be positive and strictly increasing", i, p)
+			}
+			prev = p
+		}
+		if req.TotalBookPages > 0 {
+			if req.TotalBookPages < prev {
+				return "", 0, fmt.Errorf("bookdistill: total_book_pages (%d) is smaller than max page number (%d)", req.TotalBookPages, prev)
+			}
+			totalPages = req.TotalBookPages
+		} else {
+			totalPages = prev
+		}
+	} else if req.TotalBookPages > 0 {
+		if req.TotalBookPages < len(req.Pages) {
+			return "", 0, fmt.Errorf("bookdistill: total_book_pages (%d) is smaller than pages length (%d)", req.TotalBookPages, len(req.Pages))
+		}
+		totalPages = req.TotalBookPages
+	}
+
+	if req.StartPage > totalPages {
+		return "", 0, fmt.Errorf("bookdistill: start_page %d exceeds total_pages %d", req.StartPage, totalPages)
+	}
+	return ocrMode, totalPages, nil
+}
+
+func computeRequestContentSHA(req DistillRequest, normalizedOCRMode string) string {
+	if src := strings.TrimSpace(req.SourceSHA256); src != "" {
+		return ComputeSourceSHA256(src, normalizedOCRMode)
+	}
+	hasExplicitMode := strings.TrimSpace(req.OCRMode) != ""
+	if len(req.RawFileBytes) > 0 {
+		rawDigest := ComputeBytesSHA256(req.RawFileBytes)
+		if hasExplicitMode {
+			return ComputeSourceSHA256(rawDigest, normalizedOCRMode)
+		}
+		return rawDigest
+	}
+	pagesDigest := ComputePagesSHA256(req.Pages)
+	if hasExplicitMode {
+		return ComputeSourceSHA256(pagesDigest, normalizedOCRMode)
+	}
+	return pagesDigest
+}
+
+func planDistillSteps(req DistillRequest, lastCompletedPage int, totalPages int) []distillStep {
+	if len(req.PageNumbers) > 0 {
+		steps := make([]distillStep, 0, len(req.Pages))
+		for i, pageNum := range req.PageNumbers {
+			if pageNum <= lastCompletedPage {
+				continue
+			}
+			if req.StartPage > 0 && pageNum < req.StartPage {
+				continue
+			}
+			prevText := ""
+			if i > 0 && req.PageNumbers[i-1] == pageNum-1 {
+				prevText = req.Pages[i-1]
+			}
+			steps = append(steps, distillStep{
+				pageNum:      pageNum,
+				pageText:     req.Pages[i],
+				prevPageText: prevText,
+			})
+			if req.MaxPages > 0 && len(steps) >= req.MaxPages {
+				break
+			}
+		}
+		return steps
+	}
+
+	startIdx := lastCompletedPage
+	if req.StartPage > 1 && req.StartPage-1 > startIdx {
+		startIdx = req.StartPage - 1
+	}
+	runLimit := totalPages
+	if req.MaxPages > 0 && startIdx+req.MaxPages < runLimit {
+		runLimit = startIdx + req.MaxPages
+	}
+	if startIdx >= runLimit {
+		return nil
+	}
+	steps := make([]distillStep, 0, runLimit-startIdx)
+	for idx := startIdx; idx < runLimit; idx++ {
+		prevText := ""
+		if idx > 0 {
+			prevText = req.Pages[idx-1]
+		}
+		steps = append(steps, distillStep{
+			pageNum:      idx + 1,
+			pageText:     req.Pages[idx],
+			prevPageText: prevText,
+		})
+	}
+	return steps
+}
+
 // Distill executes or resumes the rolling-memory distillation state machine over req.Pages.
 func (d *Distiller) Distill(ctx context.Context, req DistillRequest) (*DistillationResult, error) {
 	if d.backend == nil {
 		return nil, errors.New("bookdistill: no model backend configured")
 	}
 	_, heuristic := d.backend.(*HeuristicBackend)
-	if len(req.Pages) == 0 {
-		return nil, errors.New("bookdistill: pages cannot be empty")
+	normalizedOCRMode, totalPages, err := validateDistillRequest(req)
+	if err != nil {
+		return nil, err
 	}
+
 	rawBookID := strings.TrimSpace(req.BookID)
 	if rawBookID == "" {
 		rawBookID = "default-monograph"
@@ -485,12 +724,7 @@ func (d *Distiller) Distill(ctx context.Context, req DistillRequest) (*Distillat
 	}
 	defer unlock()
 
-	var contentSHA string
-	if len(req.RawFileBytes) > 0 {
-		contentSHA = ComputeBytesSHA256(req.RawFileBytes)
-	} else {
-		contentSHA = ComputePagesSHA256(req.Pages)
-	}
+	contentSHA := computeRequestContentSHA(req, normalizedOCRMode)
 
 	if req.Reset {
 		_ = os.Remove(cpPath)
@@ -510,7 +744,7 @@ func (d *Distiller) Distill(ctx context.Context, req DistillRequest) (*Distillat
 		if existing.ContentSHA256 != contentSHA {
 			return nil, fmt.Errorf("%w (checkpoint=%s, current=%s)", ErrSHA256Mismatch, existing.ContentSHA256, contentSHA)
 		}
-		if existing.TotalPages != len(req.Pages) || existing.LastCompletedPage < 0 || existing.LastCompletedPage > len(req.Pages) {
+		if existing.TotalPages != totalPages || existing.LastCompletedPage < 0 || existing.LastCompletedPage > totalPages {
 			return nil, fmt.Errorf("%w: checkpoint page count does not match input; reset is required", ErrSHA256Mismatch)
 		}
 		state = existing
@@ -521,9 +755,17 @@ func (d *Distiller) Distill(ctx context.Context, req DistillRequest) (*Distillat
 			BookID:        bookID,
 			BookTitle:     bookTitle,
 			CropDomain:    strings.TrimSpace(req.CropDomain),
+			SourceFormat:  strings.TrimSpace(req.SourceFormat),
+			OCRMode:       normalizedOCRMode,
 			ContentSHA256: contentSHA,
-			TotalPages:    len(req.Pages),
+			TotalPages:    totalPages,
 		}
+	}
+	if sf := strings.TrimSpace(req.SourceFormat); sf != "" {
+		state.SourceFormat = sf
+	}
+	if strings.TrimSpace(req.OCRMode) != "" || state.OCRMode == "" {
+		state.OCRMode = normalizedOCRMode
 	}
 
 	runPageLLMCalls := 0
@@ -534,8 +776,6 @@ func (d *Distiller) Distill(ctx context.Context, req DistillRequest) (*Distillat
 			currentChapter = lastCh
 		}
 	}
-
-	totalPages := len(req.Pages)
 
 	// If a previous run completed a 20-page boundary page and saved its page extraction
 	// before a compression error occurred, finish that pending boundary compression first.
@@ -564,61 +804,83 @@ func (d *Distiller) Distill(ctx context.Context, req DistillRequest) (*Distillat
 		}
 	}
 
-	for idx := state.LastCompletedPage; idx < totalPages; idx++ {
+	steps := planDistillSteps(req, state.LastCompletedPage, totalPages)
+	statsMerged := false
+	for _, step := range steps {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		pageNum := idx + 1
+		pageNum := step.pageNum
 		if req.StopAfterPage > 0 && pageNum > req.StopAfterPage {
 			return nil, ErrInterrupted
 		}
 
-		prevPageText := ""
-		if idx > 0 {
-			prevPageText = req.Pages[idx-1]
+		prevText := step.prevPageText
+		if prevText == "" && pageNum == state.LastCompletedPage+1 && strings.TrimSpace(state.LastPageTail) != "" {
+			prevText = state.LastPageTail
 		}
-		window := BuildRollingWindow(state, prevPageText)
-		pagePrompt := BuildPagePrompt(bookTitle, pageNum, totalPages, req.Pages[idx], window)
+		window := BuildRollingWindow(state, prevText)
 
-		extraction, err := d.backend.ExtractPage(ctx, pageNum, totalPages, req.Pages[idx], window, pagePrompt)
-		if err != nil {
-			return nil, fmt.Errorf("bookdistill: failed on page %d: %w", pageNum, err)
-		}
-		if !heuristic {
-			runPageLLMCalls++
-			state.PageLLMCalls++
-		}
-
-		if ch := strings.TrimSpace(extraction.ChapterTitle); ch != "" {
-			currentChapter = ch
-		}
-
-		pageNotes := make([]AgronomicNote, 0, len(extraction.AgronomicNotes))
-		if extraction.HasContent {
-			for _, rawNote := range extraction.AgronomicNotes {
-				nt := strings.TrimSpace(rawNote)
-				if nt == "" {
-					continue
-				}
-				note := AgronomicNote{
-					Page:    pageNum,
-					Chapter: currentChapter,
-					Text:    nt,
-				}
-				pageNotes = append(pageNotes, note)
-				state.Notes = append(state.Notes, note)
-				state.NotesSinceCompress = append(state.NotesSinceCompress, note)
+		var record PageCheckpointRecord
+		if strings.TrimSpace(step.pageText) == "" {
+			// Skip empty/blank pages with 0 LLM calls while still advancing checkpoint progress.
+			record = PageCheckpointRecord{
+				PageNumber:     pageNum,
+				HasContent:     false,
+				ChapterTitle:   currentChapter,
+				Gist:           "",
+				MemorySnapshot: window,
 			}
+			state.LastPageTail = ""
+		} else {
+			pagePrompt := BuildPagePrompt(bookTitle, pageNum, totalPages, step.pageText, window)
+			extraction, err := d.backend.ExtractPage(ctx, pageNum, totalPages, step.pageText, window, pagePrompt)
+			if err != nil {
+				return nil, fmt.Errorf("bookdistill: failed on page %d: %w", pageNum, err)
+			}
+			if !heuristic {
+				runPageLLMCalls++
+				state.PageLLMCalls++
+			}
+
+			if ch := strings.TrimSpace(extraction.ChapterTitle); ch != "" {
+				currentChapter = ch
+			}
+
+			pageNotes := make([]AgronomicNote, 0, len(extraction.AgronomicNotes))
+			if extraction.HasContent {
+				for _, rawNote := range extraction.AgronomicNotes {
+					nt := strings.TrimSpace(rawNote)
+					if nt == "" {
+						continue
+					}
+					note := AgronomicNote{
+						Page:    pageNum,
+						Chapter: currentChapter,
+						Text:    nt,
+					}
+					pageNotes = append(pageNotes, note)
+					state.Notes = append(state.Notes, note)
+					state.NotesSinceCompress = append(state.NotesSinceCompress, note)
+				}
+			}
+
+			record = PageCheckpointRecord{
+				PageNumber:     pageNum,
+				HasContent:     extraction.HasContent,
+				ChapterTitle:   currentChapter,
+				Gist:           strings.TrimSpace(extraction.PageGist),
+				Notes:          pageNotes,
+				MemorySnapshot: window,
+			}
+			state.LastPageTail = TrailingRunes600(step.pageText)
 		}
 
-		record := PageCheckpointRecord{
-			PageNumber:     pageNum,
-			HasContent:     extraction.HasContent,
-			ChapterTitle:   currentChapter,
-			Gist:           strings.TrimSpace(extraction.PageGist),
-			Notes:          pageNotes,
-			MemorySnapshot: window,
+		if !statsMerged && req.PageRoutingStats != nil {
+			state.PageRoutingStats = mergePageRoutingStats(state.PageRoutingStats, req.PageRoutingStats)
+			statsMerged = true
 		}
+
 		state.Pages = append(state.Pages, record)
 		state.LastCompletedPage = pageNum
 
@@ -656,8 +918,18 @@ func (d *Distiller) Distill(ctx context.Context, req DistillRequest) (*Distillat
 		}
 	}
 
-	// Final understanding fold if trailing notes remain after the last 20-page boundary
-	if len(state.NotesSinceCompress) > 0 && state.RunningUnderstanding.ThroughPage < totalPages {
+	// Persist metadata updates when 0 new pages ran (without double-counting PageRoutingStats).
+	if len(steps) == 0 && existing != nil {
+		if state.PageRoutingStats == nil && req.PageRoutingStats != nil {
+			state.PageRoutingStats = clonePageRoutingStats(req.PageRoutingStats)
+		}
+		if err := d.saveCheckpointAtomic(cpPath, state); err != nil {
+			return nil, fmt.Errorf("bookdistill: failed saving checkpoint state: %w", err)
+		}
+	}
+
+	// Final understanding fold once the monograph reaches its final page and trailing notes remain.
+	if state.LastCompletedPage >= totalPages && len(state.NotesSinceCompress) > 0 && state.RunningUnderstanding.ThroughPage < totalPages {
 		uPrompt := BuildUnderstandingPrompt(bookTitle, totalPages, totalPages, state.RunningUnderstanding, state.NotesSinceCompress)
 		compressed, cErr := d.backend.CompressUnderstanding(ctx, totalPages, totalPages, state.RunningUnderstanding, state.NotesSinceCompress, uPrompt)
 		if cErr != nil {
@@ -683,10 +955,17 @@ func (d *Distiller) Distill(ctx context.Context, req DistillRequest) (*Distillat
 	chapters := assembleChapterOutlines(state)
 	wikiDrafts := assembleWikiDraftPages(state, chapters)
 
+	resultStats := clonePageRoutingStats(state.PageRoutingStats)
+	if resultStats == nil {
+		resultStats = clonePageRoutingStats(req.PageRoutingStats)
+	}
+
 	return &DistillationResult{
 		BookID:                   bookID,
 		BookTitle:                bookTitle,
 		CropDomain:               state.CropDomain,
+		SourceFormat:             state.SourceFormat,
+		OCRMode:                  state.OCRMode,
 		ContentSHA256:            state.ContentSHA256,
 		TotalPages:               totalPages,
 		ProcessedPages:           state.LastCompletedPage,
@@ -699,8 +978,40 @@ func (d *Distiller) Distill(ctx context.Context, req DistillRequest) (*Distillat
 		RunCompressionLLMCalls:   runCompressionLLMCalls,
 		TotalPageLLMCalls:        state.PageLLMCalls,
 		TotalCompressionLLMCalls: state.CompressionLLMCalls,
+		PageRoutingStats:         resultStats,
 		CheckpointPath:           cpPath,
 	}, nil
+}
+
+// BuildResultFromCheckpoint assembles a DistillationResult directly from an existing checkpoint
+// when all pages have already been distilled (0 new LLM or DocReader calls).
+func (d *Distiller) BuildResultFromCheckpoint(state *CheckpointState) *DistillationResult {
+	if state == nil {
+		return nil
+	}
+	chapters := assembleChapterOutlines(state)
+	wikiDrafts := assembleWikiDraftPages(state, chapters)
+	return &DistillationResult{
+		BookID:                   state.BookID,
+		BookTitle:                state.BookTitle,
+		CropDomain:               state.CropDomain,
+		SourceFormat:             state.SourceFormat,
+		OCRMode:                  state.OCRMode,
+		ContentSHA256:            state.ContentSHA256,
+		TotalPages:               state.TotalPages,
+		ProcessedPages:           state.LastCompletedPage,
+		ResumedFromPage:          state.LastCompletedPage,
+		RunningUnderstanding:     state.RunningUnderstanding,
+		ChapterOutlines:          chapters,
+		WikiDraftPages:           wikiDrafts,
+		Pages:                    state.Pages,
+		RunPageLLMCalls:          0,
+		RunCompressionLLMCalls:   0,
+		TotalPageLLMCalls:        state.PageLLMCalls,
+		TotalCompressionLLMCalls: state.CompressionLLMCalls,
+		PageRoutingStats:         clonePageRoutingStats(state.PageRoutingStats),
+		CheckpointPath:           "",
+	}
 }
 
 func assembleChapterOutlines(state *CheckpointState) []ChapterOutlineSummary {
@@ -755,12 +1066,19 @@ func assembleWikiDraftPages(state *CheckpointState, chapters []ChapterOutlineSum
 	drafts := make([]WikiDraftPage, 0, len(chapters)+1)
 
 	// 1. Monograph overview Wiki draft page
+	overviewStart := 1
+	overviewEnd := state.TotalPages
+	if len(state.Pages) > 0 {
+		overviewStart = state.Pages[0].PageNumber
+		overviewEnd = state.Pages[len(state.Pages)-1].PageNumber
+	}
+
 	allCitations := make([]int, 0, len(state.Pages))
 	var overviewBuilder strings.Builder
 	fmt.Fprintf(&overviewBuilder, "# %s — 专著蒸馏总览\n\n", state.BookTitle)
 	fmt.Fprintf(&overviewBuilder, "- **Crop Domain**: `%s`\n", crop)
 	fmt.Fprintf(&overviewBuilder, "- **Content SHA-256**: `%s`\n", state.ContentSHA256)
-	fmt.Fprintf(&overviewBuilder, "- **Pages Distilled**: `1–%d`\n\n", state.TotalPages)
+	fmt.Fprintf(&overviewBuilder, "- **Pages Distilled**: `%d–%d`\n\n", overviewStart, overviewEnd)
 	if state.RunningUnderstanding.Text != "" {
 		fmt.Fprintf(&overviewBuilder, "## 全书核心理解 (Running Understanding)\n\n%s\n\n", state.RunningUnderstanding.Text)
 	}
@@ -777,8 +1095,8 @@ func assembleWikiDraftPages(state *CheckpointState, chapters []ChapterOutlineSum
 		Title:         fmt.Sprintf("%s — 专著蒸馏总览", state.BookTitle),
 		CategoryPath:  fmt.Sprintf("crops/%s/monographs", crop),
 		CropDomain:    crop,
-		StartPage:     1,
-		EndPage:       state.TotalPages,
+		StartPage:     overviewStart,
+		EndPage:       overviewEnd,
 		Markdown:      overviewBuilder.String(),
 		PageCitations: allCitations,
 		ContentSHA256: state.ContentSHA256,

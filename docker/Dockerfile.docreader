@@ -67,6 +67,8 @@ RUN if [ -z "$TARGETARCH" ]; then \
 COPY docreader/pyproject.toml docreader/uv.lock ./
 RUN pip install uv --break-system-packages && \
     python -m uv sync --locked --no-dev
+# 可选安装 pdf-inspector（Rust 加速 PDF 分类与多栏提取）；离线构建或无 wheel 时不阻断构建
+RUN python -m uv pip install --python /app/.venv/bin/python pdf-inspector || true
 
 # 复制源代码和生成脚本
 COPY docreader docreader

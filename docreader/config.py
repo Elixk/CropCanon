@@ -92,6 +92,11 @@ class DocReaderConfig:
     # Temp image output directory (shared with Go app via volume, local mode fallback)
     image_output_dir: str
 
+    @property
+    def grpc_max_message_bytes(self) -> int:
+        """Effective gRPC send/receive cap (>= 68 MiB to carry 64 MiB e-books)."""
+        return max(self.grpc_max_file_size_mb, 68 * 1024 * 1024)
+
 
 def load_config() -> DocReaderConfig:
     """Load config from environment variables (lightweight version)."""
