@@ -575,7 +575,12 @@ def analyze_pua_spans(
         total_non_ws += st.non_whitespace_chars
         if st.max_consecutive > max_run:
             max_run = st.max_consecutive
-        if st.is_garbled:
+        # A single span escalates the page only when it shows consecutive PUA runs
+        # (broken glyph encoding) or non-trivial PUA volume, not isolated 1-char
+        # publisher icons (e.g. PNAS author ORCID glyphs) inside a clean page.
+        if st.is_garbled and (
+            st.max_consecutive >= pua_min_consecutive or st.pua_count >= 4
+        ):
             any_span_garbled = True
 
     ratio = (total_pua / total_non_ws) if total_non_ws > 0 else 0.0
@@ -634,13 +639,11 @@ def scan_text_quality(
         pua_garbled = pua_stats.is_garbled
 
     risk_reasons: list[str] = []
-    if replacement_count > 0 and (
-        rep_ratio >= cfg.max_replacement_ratio or replacement_count >= 5
-    ):
+    if replacement_count > 0 and rep_ratio >= cfg.max_replacement_ratio:
         risk_reasons.append(
             f"replacement_char_ratio_high:{replacement_count}/{non_ws}({rep_ratio:.3f})"
         )
-    if control_count > 0 and (ctrl_ratio >= cfg.max_control_ratio or control_count >= 5):
+    if control_count > 0 and ctrl_ratio >= cfg.max_control_ratio:
         risk_reasons.append(
             f"control_char_ratio_high:{control_count}/{non_ws}({ctrl_ratio:.3f})"
         )

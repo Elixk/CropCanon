@@ -610,6 +610,39 @@ class TestPdfFiveWayRouterAndVlmHalfSplit(unittest.TestCase):
             stream.document.metadata["risk_reasons"],
         )
 
+    def test_clean_long_scholarly_paper_is_not_falsely_quarantined(self):
+        # 1) Long clean paper (50k chars) with 14 stray PDF control chars (~0.028%) stays clean.
+        long_clean = ("Sugarcane sucrose accumulation and QTL mapping in Guangxi. " * 900) + ("\x0c" * 14)
+        report = scan_text_quality(long_clean)
+        self.assertIs(report.parse_risk, False)
+        self.assertGreater(report.quality_score, 0.99)
+
+        # 2) Isolated single-char ORCID/symbol PUA glyphs in PNAS author bylines stay TEXT.
+        pnas_body = "Maize 6-phosphogluconate dehydrogenase enhances grain yield under heat stress. " * 60
+        pnas_spans = [
+            "Author A\ue840, Author B\ue840",
+            "Author C\ue840, Author D\ue840",
+            pnas_body,
+        ]
+        route, _reasons = classify_page_5way(0.05, len(pnas_body), text=pnas_body, spans=pnas_spans)
+        self.assertEqual(route, PAGE_CLASS_TEXT)
+
+        # 3) Paper page with a half-page figure (ratio 0.54) plus rich body text stays TEXT.
+        fig_route, _ = classify_page_5way(0.54, 1800, text=pnas_body)
+        self.assertEqual(fig_route, PAGE_CLASS_TEXT)
+
+        # 4) 10-page native text paper with 1 unrecovered full-page figure plate (10% < 25%) stays non-quarantined.
+        pages = [
+            {"lines": [f"Page {p}: Sugarcane comparative genomics and SSR marker validation."]}
+            for p in range(1, 10)
+        ]
+        pages.append({"image_box": (20, 20, 575, 820), "lines": []})
+        raw = _build_pdf_without_fitz(pages)
+        doc = PDFParser(file_name="paper_with_one_plate.pdf", file_type="pdf").parse_into_text(raw)
+        self.assertEqual(doc.metadata["page_classes"]["10"], PAGE_CLASS_SCAN)
+        self.assertIs(doc.metadata["parse_risk"], False)
+        self.assertGreaterEqual(doc.metadata["parse_quality_score"], 0.90)
+
 
 if __name__ == "__main__":
     unittest.main()

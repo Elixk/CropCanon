@@ -262,7 +262,7 @@ def _detect_garbled_page_text(
     if non_ws > 0:
         rep_count = text.count("\ufffd")
         rep_ratio = rep_count / non_ws
-        if rep_count >= 5 or (rep_count >= 2 and rep_ratio >= 0.02):
+        if rep_count >= 2 and rep_ratio >= 0.02:
             reasons.append(f"replacement_char_high:{rep_count}/{non_ws}")
 
         ctrl_count = sum(
@@ -271,7 +271,7 @@ def _detect_garbled_page_text(
             if ch not in ("\n", "\r", "\t") and unicodedata.category(ch) == "Cc"
         )
         ctrl_ratio = ctrl_count / non_ws
-        if ctrl_count >= 5 or (ctrl_count >= 2 and ctrl_ratio >= 0.01):
+        if ctrl_count >= 2 and ctrl_ratio >= 0.01:
             reasons.append(f"control_char_high:{ctrl_count}/{non_ws}")
 
         cid_hits = len(_CID_LEAK_RE.findall(text))
@@ -333,7 +333,9 @@ def classify_page_5way(
     if garbled:
         return PAGE_CLASS_GARBLED, garbled_reasons
 
-    if image_area_ratio >= SCAN_IMAGE_AREA_RATIO:
+    if image_area_ratio >= 0.85 or (
+        image_area_ratio >= SCAN_IMAGE_AREA_RATIO and text_len < 150
+    ):
         return PAGE_CLASS_SCAN, [f"image_area_ratio={image_area_ratio:.2f}"]
 
     if text_len < GRAPHIC_MIN_TEXT_CHARS:
@@ -3053,7 +3055,15 @@ class PDFParser(BaseParser):
             0.0,
             min(1.0, text_quality.quality_score * (1.0 - 0.65 * unrecovered_ratio)),
         )
-        parse_risk = bool(scanned_indices or text_quality.parse_risk)
+        unrecovered_garbled = any(
+            page_routes[idx] == PAGE_CLASS_GARBLED for idx in scanned_indices
+        )
+        parse_risk = bool(
+            text_quality.parse_risk
+            or unrecovered_garbled
+            or unrecovered_ratio >= 0.25
+            or quality_score < 0.80
+        )
 
         route_counts = dict(Counter(page_routes))
         metadata: dict[str, Any] = {
