@@ -58,6 +58,10 @@ func (p *PluginEvidenceGate) OnEvent(
 	}
 
 	decision := verifier.EvaluateEvidenceGate(query, entries, verifier.GateOptions{})
+	if decision.Abstain && chatManage.AuditMode && hasLiveVisionInspectionEvidence(chatManage) {
+		decision.Abstain = false
+		decision.Reason = "audit_mode_live_vision_evidence"
+	}
 	chatManage.PipelineTrace = append(
 		chatManage.PipelineTrace,
 		fmt.Sprintf("evidence_gate:abstain=%t,coverage=%.2f", decision.Abstain, decision.Stats.CoverageRatio),
@@ -114,6 +118,23 @@ func (p *PluginEvidenceGate) OnEvent(
 		"reason":     decision.Reason,
 	})
 	return next()
+}
+
+func hasLiveVisionInspectionEvidence(chatManage *types.ChatManage) bool {
+	if chatManage == nil {
+		return false
+	}
+	for _, list := range [][]*types.SearchResult{chatManage.MergeResult, chatManage.RerankResult, chatManage.SearchResult} {
+		for _, sr := range list {
+			if sr == nil || strings.TrimSpace(sr.Content) == "" || sr.Metadata == nil {
+				continue
+			}
+			if strings.TrimSpace(sr.Metadata["source"]) == "vlm_inspector" {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func emitVerificationEvent(

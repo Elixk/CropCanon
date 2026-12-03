@@ -364,3 +364,152 @@ func resultPageKey(r *types.SearchResult) string {
 	}
 	return ""
 }
+
+// selectCrossCropBalancedResults ensures that in explicit cross-crop comparison
+// mode (RouteModeCrossCropBridge across >=2 selected KBs), no single larger KB
+// monopolizes Top-K and crowds out the compared crop KB. It reserves a small
+// floor of top candidates per represented bridged KB (backfilling from filtered
+// search candidates only if a bridged KB was dropped below rerank threshold) and
+// fills the remaining slots with DPP-diverse global picks.
+func selectCrossCropBalancedResults(
+	ctx context.Context,
+	boostedScored []*types.SearchResult,
+	allSearchResults []*types.SearchResult,
+	decision *router.RouteDecision,
+	topK int,
+	maxSamePage int,
+) []*types.SearchResult {
+	if topK <= 0 || decision == nil || decision.Mode != router.RouteModeCrossCropBridge || len(decision.SelectedKBIDs) < 2 {
+		picks := SelectDPPDiverse(ctx, boostedScored, min(topK, len(boostedScored)), maxSamePage)
+		out := make([]*types.SearchResult, 0, len(picks))
+		for _, idx := range picks {
+			out = append(out, boostedScored[idx])
+		}
+		return out
+	}
+
+	selectedKBSet := make(map[string]struct{}, len(decision.SelectedKBIDs))
+	for _, kbID := range decision.SelectedKBIDs {
+		selectedKBSet[kbID] = struct{}{}
+	}
+
+	// Build candidate pool starting from reranked & recency-boosted results.
+	pool := make([]*types.SearchResult, 0, len(boostedScored)+len(decision.SelectedKBIDs)*3)
+	seenChunk := make(map[string]struct{}, len(boostedScored))
+	kbCountInPool := make(map[string]int, len(decision.SelectedKBIDs))
+	for _, r := range boostedScored {
+		if r == nil {
+			continue
+		}
+		pool = append(pool, r)
+		if r.ID != "" {
+			seenChunk[r.ID] = struct{}{}
+		}
+		if _, ok := selectedKBSet[r.KnowledgeBaseID]; ok {
+			kbCountInPool[r.KnowledgeBaseID]++
+		}
+	}
+
+	// Backfill up to perKBFloor candidates for any bridged KB whose hits scored
+	// below global rerank threshold, strictly honoring audit/quarantine filtering.
+	perKBFloor := max(1, min(3, topK/len(decision.SelectedKBIDs)))
+	for _, kbID := range decision.SelectedKBIDs {
+		if kbCountInPool[kbID] > 0 {
+			continue
+		}
+		var kbFallback []*types.SearchResult
+		for _, sr := range allSearchResults {
+			if sr == nil || sr.KnowledgeBaseID != kbID || isResultSupersededOrQuarantined(sr) {
+				continue
+			}
+			if sr.ID != "" {
+				if _, dup := seenChunk[sr.ID]; dup {
+					continue
+				}
+			}
+			kbFallback = append(kbFallback, sr)
+		}
+		sort.SliceStable(kbFallback, func(i, j int) bool {
+			return kbFallback[i].Score > kbFallback[j].Score
+		})
+		limit := min(perKBFloor, len(kbFallback))
+		for i := 0; i < limit; i++ {
+			r := kbFallback[i]
+			pool = append(pool, r)
+			if r.ID != "" {
+				seenChunk[r.ID] = struct{}{}
+			}
+			kbCountInPool[kbID]++
+		}
+	}
+
+	if len(pool) <= topK {
+		return pool
+	}
+
+	// Reserve up to perKBFloor top-scoring chunks from each represented bridged KB.
+	presentKBs := make([]string, 0, len(decision.SelectedKBIDs))
+	for _, kbID := range decision.SelectedKBIDs {
+		if kbCountInPool[kbID] > 0 {
+			presentKBs = append(presentKBs, kbID)
+		}
+	}
+	if len(presentKBs) < 2 {
+		picks := SelectDPPDiverse(ctx, pool, min(topK, len(pool)), maxSamePage)
+		out := make([]*types.SearchResult, 0, len(picks))
+		for _, idx := range picks {
+			out = append(out, pool[idx])
+		}
+		return out
+	}
+
+	floor := max(1, min(3, topK/len(presentKBs)))
+	pickedIdx := make(map[int]struct{}, topK)
+	out := make([]*types.SearchResult, 0, topK)
+	pageCounts := make(map[string]int, topK)
+
+	for _, kbID := range presentKBs {
+		taken := 0
+		for i, r := range pool {
+			if taken >= floor || len(out) >= topK {
+				break
+			}
+			if r == nil || r.KnowledgeBaseID != kbID {
+				continue
+			}
+			if _, used := pickedIdx[i]; used {
+				continue
+			}
+			pk := resultPageKey(r)
+			if maxSamePage > 0 && pk != "" && pageCounts[pk] >= maxSamePage {
+				continue
+			}
+			pickedIdx[i] = struct{}{}
+			out = append(out, r)
+			if pk != "" {
+				pageCounts[pk]++
+			}
+			taken++
+		}
+	}
+
+	// Fill remaining slots with DPP-diverse selections over unpicked candidates.
+	remainingSlots := topK - len(out)
+	if remainingSlots > 0 {
+		remaining := make([]*types.SearchResult, 0, len(pool)-len(pickedIdx))
+		for i, r := range pool {
+			if _, used := pickedIdx[i]; !used {
+				remaining = append(remaining, r)
+			}
+		}
+		dppPicks := SelectDPPDiverse(ctx, remaining, min(remainingSlots, len(remaining)), maxSamePage)
+		for _, idx := range dppPicks {
+			out = append(out, remaining[idx])
+		}
+	}
+
+	sort.SliceStable(out, func(i, j int) bool {
+		return out[i].Score > out[j].Score
+	})
+	return out
+}

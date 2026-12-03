@@ -112,7 +112,7 @@ func TestReadVisionPageToolWithInspectorAndStoredImages(t *testing.T) {
 			}, nil
 		}),
 	)
-	res2, execErr2 := toolWithVLM.Execute(auditCtx, args)
+	res2, execErr2 := toolWithVLM.Execute(WithEvidenceCollection(auditCtx), args)
 	require.NoError(t, execErr2)
 	require.True(t, res2.Success)
 	require.Equal(t, "vlm_inspector", res2.Data["source"])
@@ -120,6 +120,14 @@ func TestReadVisionPageToolWithInspectorAndStoredImages(t *testing.T) {
 	require.Equal(t, "SCAN", seenReq.PageClass)
 	require.Equal(t, []string{"/files/images/sugarcane_1998_page_3.jpg"}, seenReq.ImageURLs)
 	require.Contains(t, res2.Output, "mean sucrose 14.8%")
+	var foundVisionEv bool
+	for _, ev := range res2.Evidence {
+		if ev != nil && ev.ID == "vision:doc-risk-1:p3" && ev.Metadata["source"] == "vlm_inspector" {
+			foundVisionEv = true
+			require.Contains(t, ev.Content, "mean sucrose 14.8%")
+		}
+	}
+	require.True(t, foundVisionEv, "live vlm_inspector output must attach grounded Evidence for audit synthesis")
 
 	// 3. Unauthorized document outside SearchTargets is rejected
 	outOfScopeTool := NewReadVisionPageTool(ks, cs, types.SearchTargets{

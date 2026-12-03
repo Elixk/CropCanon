@@ -411,3 +411,71 @@ func TestNumericUnitDimensionsAndExplicitConversions(t *testing.T) {
 		})
 	}
 }
+
+func TestCrossScriptChineseSummaryOfEnglishPaperAndGuards(t *testing.T) {
+	ctx := context.Background()
+	entries := []*EvidenceEntry{
+		{
+			Order:       1,
+			CitationID:  "S1",
+			Label:       "[S1]",
+			ChunkID:     "chk-en-qtl",
+			KnowledgeID: "doc-en-qtl",
+			Title:       "QTL mapping for sugarcane leaf blight resistance",
+			Content: "A major QTL qSLB-1 was identified on linkage group 1 with a LOD score of 8.6 explaining 16.4% of the phenotypic variation. " +
+				"All detected QTLs together accounted for 37.9% and 17.6% of total variation in YT93-159 and ROC22, respectively, across 11 markers.",
+		},
+	}
+
+	t.Run("Cross-script Chinese summary citing English multi-percentage paper passes cleanly", func(t *testing.T) {
+		claim := "1. 主效抗病位点 qSLB-1 的 LOD 为 8.6，解释 16.4% 的表型变异，双亲总解释率分别为 37.9% 和 17.6%（涉及 11 markers）[S1]。\n2. 这些甘蔗抗病基因位点可用于分子育种选择 [S1]。"
+		res := VerifyAnswer(ctx, "甘蔗叶枯病抗性 QTL 解释率是多少？", claim, entries, VerifyOptions{})
+		require.Equal(t, StatusSupported, res.Status, "unexpected conflicts: %+v", res.Conflicts)
+		require.Contains(t, res.VerifiedCitations, "S1")
+	})
+
+	t.Run("Cross-script fabricated or 10x magnitude number is still rejected", func(t *testing.T) {
+		claim := "主效位点 qSLB-1 解释 164% 的表型变异 [S1]。"
+		res := VerifyAnswer(ctx, "甘蔗叶枯病抗性 QTL 解释率是多少？", claim, entries, VerifyOptions{})
+		require.Equal(t, StatusUnsupported, res.Status)
+		require.NotEmpty(t, res.Conflicts)
+	})
+
+	t.Run("Cross-script off-topic fabrication without anchors is still rejected", func(t *testing.T) {
+		claim := "月球玄武岩土壤极其适合大规模露天种植香蕉与咖啡 [S1]。"
+		res := VerifyAnswer(ctx, "论文结论是什么？", claim, entries, VerifyOptions{})
+		require.Equal(t, StatusUnsupported, res.Status)
+	})
+
+	t.Run("ASCII word boundary prevents 11 markers from being parsed as 11 meters and parses 11 million properly", func(t *testing.T) {
+		nums := extractNumbers("1. Analyzed 11 markers across 11 million reads.")
+		require.Len(t, nums, 2)
+		require.Equal(t, "", nums[0].Unit)
+		require.InDelta(t, 11, nums[0].ScaledBase, 1e-6)
+		require.Equal(t, "", nums[1].Unit)
+		require.InDelta(t, 11e6, nums[1].ScaledBase, 1e-6)
+	})
+
+	t.Run("Explicit Chinese abstention declarations return StatusAbstained", func(t *testing.T) {
+		res := VerifyAnswer(ctx, "请验证未给出的主张", "## 结论：无法判定，应弃权\n本次请求未给出需要核验的具体主张。", entries, VerifyOptions{})
+		require.Equal(t, StatusAbstained, res.Status)
+		require.True(t, res.Abstained)
+	})
+
+	t.Run("Period before <kb/> keeps citation bound, page ordinal ignored, and resistant x susceptible cross not flipped", func(t *testing.T) {
+		entries2 := []*EvidenceEntry{
+			{
+				Order: 1, CitationID: "S1", Label: "[S1]", ChunkID: "chk-a", KnowledgeID: "doc-a",
+				Content: "The F1 population was derived from YT93-159 (susceptible) x ROC22 (resistant). Major QTL qSLB-1 explained 16.4% of phenotypic variation.",
+			},
+			{
+				Order: 2, CitationID: "S2", Label: "[S2]", ChunkID: "chk-b", KnowledgeID: "doc-a",
+				Content: "Although qSLB-1 is major, its PVE was still below 20%, while total variation explained was 37.9% in YT93-159 and 17.6% in ROC22.",
+			},
+		}
+		claim := `根据第 1 页文献，杂交群体来自感病亲本 YT93-159 × 抗病亲本 ROC22，主效 QTL qSLB-1 解释 16.4% 表型变异（低于 20%），双亲总解释率分别为 37.9% 与 17.6%。<kb doc="QTL.pdf" chunk_id="chk-a" kb_id="kb1" /><kb doc="QTL.pdf" chunk_id="chk-b" kb_id="kb1" />`
+		res := VerifyAnswer(ctx, "qSLB-1 的表型变异解释率是多少？", claim, entries2, VerifyOptions{})
+		require.Equal(t, StatusSupported, res.Status, "unexpected conflicts: %+v", res.Conflicts)
+		require.ElementsMatch(t, []string{"S1", "S2"}, res.VerifiedCitations)
+	})
+}

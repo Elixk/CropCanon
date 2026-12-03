@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/Tencent/WeKnora/internal/config"
@@ -453,4 +454,55 @@ func TestEvaluationExistingKBStatsPipelineAndPassageListResilience(t *testing.T)
 	emptyDefaultDS.defaultDataDir = filepath.Join(t.TempDir(), "missing-samples")
 	_, err = emptyDefaultDS.GetDatasetByID(ctx, "default")
 	require.Error(t, err)
+}
+
+func TestSugarcaneLitSchemaParsingAndGoldDocTitleRetrievalMetrics(t *testing.T) {
+	jsonl := []byte(strings.Join([]string{
+		`{"item_id":"SL-001","question":"qSLB-1 对甘蔗叶枯病的表型变异解释率是多少？","gold_answer":"qSLB-1 解释 16.4% 的表型变异。","answerability":"answerable","gold_doc_ids":["DOC0012"],"gold_doc_titles":["ddfaf9b55696__QTL mapping for leaf blight resistance in sugarcane.pdf"]}`,
+		`{"item_id":"SL-UNANS","question":"请核验未提供的产量主张","gold_answer":"","answerability":"unanswerable","gold_doc_ids":[]}`,
+	}, "\n"))
+
+	pairs, err := ParseAgronomyBenchDataset("sugarcanelit-test", types.DatasetFormatSugarcaneLit, jsonl)
+	require.NoError(t, err)
+	require.Len(t, pairs, 2)
+
+	require.Equal(t, "SL-001", pairs[0].CaseID)
+	require.Equal(t, "qSLB-1 解释 16.4% 的表型变异。", pairs[0].Answer)
+	require.False(t, pairs[0].Unanswerable)
+	require.Equal(t, []string{"DOC0012"}, pairs[0].GoldDocIDs)
+	require.Equal(t, []string{"ddfaf9b55696__QTL mapping for leaf blight resistance in sugarcane.pdf"}, pairs[0].GoldDocTitles)
+
+	require.Equal(t, "SL-UNANS", pairs[1].CaseID)
+	require.True(t, pairs[1].Unanswerable)
+
+	// HookMetric must compute non-zero Precision/Recall/MRR/NDCG via normalized title matching
+	// when inline passages are absent (evaluating against a real pre-populated KB).
+	hook := NewHookMetric(1)
+	hook.recordInit(0)
+	hook.recordQaPair(0, pairs[0])
+	hook.recordRerankResult(0, []*types.SearchResult{
+		{
+			ID:                "chunk-other-1",
+			KnowledgeID:       "uuid-other",
+			KnowledgeTitle:    "Unrelated Sugarcane Paper.pdf",
+			KnowledgeFilename: "Unrelated Sugarcane Paper.pdf",
+			Content:           "Other content",
+		},
+		{
+			ID:                "chunk-gold-1",
+			KnowledgeID:       "uuid-gold",
+			KnowledgeTitle:    "QTL mapping for leaf blight resistance in sugarcane.pdf",
+			KnowledgeFilename: "QTL mapping for leaf blight resistance in sugarcane.pdf",
+			Content:           "qSLB-1 explained 16.4% of phenotypic variation.",
+		},
+	})
+	hook.recordChatResponse(0, &types.ChatResponse{Content: "qSLB-1 解释 16.4% 的表型变异 [S1]。"})
+	hook.recordFinish(0)
+
+	avg := hook.MetricResult()
+	require.InDelta(t, 1.0, avg.RetrievalMetrics.Recall, 1e-6)
+	require.InDelta(t, 0.5, avg.RetrievalMetrics.Precision, 1e-6)
+	require.InDelta(t, 0.5, avg.RetrievalMetrics.MRR, 1e-6)
+	require.Greater(t, avg.RetrievalMetrics.NDCG10, 0.5)
+	require.Greater(t, avg.GenerationMetrics.BLEU1, 0.0)
 }

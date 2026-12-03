@@ -762,3 +762,105 @@ func TestEvidenceGateAndAnswerVerifyEndToEndPipelineAndSSE(t *testing.T) {
 		require.Equal(t, "2023 年广西甘蔗产量为 7200 万吨。", cmStreamAgri.ChatResponse.Content)
 	})
 }
+
+func TestEvidenceGateAuditModeAllowsLiveVisionEvidenceAndBlocksNonAudit(t *testing.T) {
+	ctx := context.Background()
+	em := NewEventManager()
+	NewPluginEvidenceGate(em)
+
+	visionEvidence := []*types.SearchResult{
+		{
+			ID:             "vision:doc-scan-1:p1",
+			KnowledgeID:    "doc-scan-1",
+			KnowledgeTitle: "湿法制备甘蔗渣生物炭吸附亚甲基蓝性能研究_马千慧.pdf",
+			Content:        "题目：湿法制备甘蔗渣生物炭吸附亚甲基蓝性能研究；作者：马千慧、徐嘉、王向辉。",
+			Metadata: map[string]string{
+				"source":     "vlm_inspector",
+				"parse_risk": "true",
+			},
+		},
+	}
+
+	// 1. AuditMode=true with live vlm_inspector vision evidence MUST bypass lexical gate
+	//    even when the user's audit instruction contains meta-words/UUIDs not printed on the scanned page.
+	cmAudit := &types.ChatManage{
+		PipelineRequest: types.PipelineRequest{
+			Query:     "请调用 read_vision_page 检查文档 c8641ce2-7134-4e7d-a08f-1d176a9ae9e3 第1页的标题与全部作者",
+			AuditMode: true,
+		},
+		PipelineState: types.PipelineState{
+			MergeResult: visionEvidence,
+		},
+	}
+	require.Nil(t, em.Trigger(ctx, types.EVIDENCE_GATE, cmAudit))
+	require.False(t, cmAudit.VerificationAbstained, "AuditMode with live vlm_inspector evidence must not abstain")
+	require.NotNil(t, cmAudit.EvidenceRegistry)
+
+	// 2. Non-audit mode (AuditMode=false) MUST STILL abstain on out-of-scope meta/UUID query.
+	cmNormal := &types.ChatManage{
+		PipelineRequest: types.PipelineRequest{
+			Query:     "请调用 read_vision_page 检查文档 c8641ce2-7134-4e7d-a08f-1d176a9ae9e3 第1页的咖啡与蓝莓数据",
+			AuditMode: false,
+		},
+		PipelineState: types.PipelineState{
+			MergeResult: visionEvidence,
+		},
+	}
+	require.Nil(t, em.Trigger(ctx, types.EVIDENCE_GATE, cmNormal))
+	require.True(t, cmNormal.VerificationAbstained, "Non-audit mode must remain strictly gated")
+}
+
+func TestCrossCropBalancedRerankPreservesBothBridgedKBs(t *testing.T) {
+	ctx := context.Background()
+	decision := &router.RouteDecision{
+		Mode:          router.RouteModeCrossCropBridge,
+		SelectedKBIDs: []string{"kb-sugarcane", "kb-maize"},
+	}
+
+	// Simulate a larger sugarcane KB whose 10 chunks all outscore maize chunks in rerank,
+	// plus 2 maize chunks that even fell below the rerank score cutoff and only exist in SearchResult.
+	boosted := make([]*types.SearchResult, 0, 10)
+	for i := 0; i < 10; i++ {
+		boosted = append(boosted, &types.SearchResult{
+			ID:              "sc-chunk-" + string(rune('a'+i)),
+			KnowledgeID:     "doc-sc-" + string(rune('a'+i)),
+			KnowledgeBaseID: "kb-sugarcane",
+			Content:         "Sugarcane leaf blight QTL qSLB-1 explains 16.4% phenotypic variation.",
+			Score:           0.95 - float64(i)*0.02,
+		})
+	}
+	allSearch := append([]*types.SearchResult{}, boosted...)
+	allSearch = append(allSearch,
+		&types.SearchResult{
+			ID:              "mz-chunk-1",
+			KnowledgeID:     "doc-mz-1",
+			KnowledgeBaseID: "kb-maize",
+			Content:         "Maize grain carotenoid biosynthesis involves 11 genes explaining 70.3%-90.9% variance.",
+			Score:           0.55,
+		},
+		&types.SearchResult{
+			ID:              "mz-chunk-quarantined",
+			KnowledgeID:     "doc-mz-bad",
+			KnowledgeBaseID: "kb-maize",
+			Content:         "Corrupted scan page",
+			Score:           0.99,
+			Metadata:        map[string]string{"parse_risk": "true"},
+		},
+	)
+
+	selected := selectCrossCropBalancedResults(ctx, boosted, allSearch, decision, 6, DefaultMaxSamePageInTopK)
+	require.Len(t, selected, 6)
+
+	var scCount, mzCount int
+	for _, r := range selected {
+		require.NotEqual(t, "mz-chunk-quarantined", r.ID, "backfill must never re-introduce ParseRisk chunks")
+		if r.KnowledgeBaseID == "kb-sugarcane" {
+			scCount++
+		}
+		if r.KnowledgeBaseID == "kb-maize" {
+			mzCount++
+		}
+	}
+	require.GreaterOrEqual(t, scCount, 1)
+	require.GreaterOrEqual(t, mzCount, 1, "bridged maize KB must retain guaranteed Top-K representation")
+}

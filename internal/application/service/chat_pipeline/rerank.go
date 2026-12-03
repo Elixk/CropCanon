@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 
+	"github.com/Tencent/WeKnora/internal/cropcanon/router"
 	"github.com/Tencent/WeKnora/internal/reranking"
 	"github.com/Tencent/WeKnora/internal/tracing/langfuse"
 	"github.com/Tencent/WeKnora/internal/types"
@@ -166,13 +167,21 @@ func (p *PluginRerank) OnEvent(ctx context.Context,
 
 	// Apply lightweight recency boost + clean-room DPP diversity selection over
 	// res.Scored so same-PDF-page adjacent chunks cannot monopolize Top-K.
+	// In explicit cross-crop comparison mode, reserve balanced per-KB slots across
+	// bridged KBs so a larger KB cannot crowd out the compared crop KB.
 	topK := max(1, chatManage.RerankTopK)
 	if len(res.Scored) > 0 {
 		boostedScored := applyRecencyBoost(res.Scored)
-		picks := SelectDPPDiverse(ctx, boostedScored, min(topK, len(boostedScored)), DefaultMaxSamePageInTopK)
-		dppResults := make([]*types.SearchResult, 0, len(picks)+res.Diagnostics.ImagesKept)
-		for _, idx := range picks {
-			dppResults = append(dppResults, boostedScored[idx])
+		var dppResults []*types.SearchResult
+		if decision, ok := chatManage.DomainRouteDecision.(*router.RouteDecision); ok &&
+			decision != nil && decision.Mode == router.RouteModeCrossCropBridge && len(decision.SelectedKBIDs) >= 2 {
+			dppResults = selectCrossCropBalancedResults(ctx, boostedScored, chatManage.SearchResult, decision, topK, DefaultMaxSamePageInTopK)
+		} else {
+			picks := SelectDPPDiverse(ctx, boostedScored, min(topK, len(boostedScored)), DefaultMaxSamePageInTopK)
+			dppResults = make([]*types.SearchResult, 0, len(picks)+res.Diagnostics.ImagesKept)
+			for _, idx := range picks {
+				dppResults = append(dppResults, boostedScored[idx])
+			}
 		}
 		for _, r := range res.Results {
 			if r != nil && r.Metadata[types.MetadataKeptBy] == types.KeptByImageVector {

@@ -2,8 +2,11 @@ package service
 
 import (
 	"context"
+	"path/filepath"
+	"regexp"
 	"strings"
 	"sync"
+	"unicode"
 
 	"github.com/Tencent/WeKnora/internal/application/service/metric"
 	"github.com/Tencent/WeKnora/internal/logger"
@@ -139,31 +142,38 @@ func (h *HookMetric) recordFinish(index int) {
 		retrievalSource = h.qaPairMetricList[index].searchResult
 	}
 
-	// Map retrieved chunks back to original passage IDs via content matching.
-	// ChunkIndex is the chunk's ordinal position in the knowledge base, which
-	// does NOT correspond to the dataset's passage IDs. Instead, we match each
-	// retrieved chunk's content against the ground truth passages to determine
-	// which passage it came from.
+	// Map retrieved chunks back to ground-truth IDs.
+	// 1. When inline passages exist, match retrieved chunk content against Passages -> PIDs.
+	// 2. When evaluating an existing KB via SugarcaneLit/external benchmarks (no inline passages,
+	//    but GoldDocIDs or GoldDocTitles are provided), match unique retrieved documents in ranked
+	//    order against gold IDs or normalized document titles/filenames so Recall, Precision, MRR,
+	//    NDCG, and MAP reflect actual document-level retrieval performance.
 	qaPair := h.qaPairMetricList[index].qaPair
+	retrievalGT := [][]int{qaPair.PIDs}
 	retrievalIDs := make([]int, 0, len(retrievalSource))
-	seen := make(map[int]struct{})
-	for _, r := range retrievalSource {
-		if r.Content == "" {
-			continue
-		}
-		for i, passage := range qaPair.Passages {
-			if passage == "" {
+
+	if len(qaPair.Passages) > 0 {
+		seen := make(map[int]struct{})
+		for _, r := range retrievalSource {
+			if r == nil || r.Content == "" {
 				continue
 			}
-			if strings.Contains(passage, r.Content) || strings.Contains(r.Content, passage) {
-				pid := qaPair.PIDs[i]
-				if _, ok := seen[pid]; !ok {
-					seen[pid] = struct{}{}
-					retrievalIDs = append(retrievalIDs, pid)
+			for i, passage := range qaPair.Passages {
+				if passage == "" {
+					continue
 				}
-				break
+				if strings.Contains(passage, r.Content) || strings.Contains(r.Content, passage) {
+					pid := qaPair.PIDs[i]
+					if _, ok := seen[pid]; !ok {
+						seen[pid] = struct{}{}
+						retrievalIDs = append(retrievalIDs, pid)
+					}
+					break
+				}
 			}
 		}
+	} else if len(qaPair.GoldDocIDs) > 0 || len(qaPair.GoldDocTitles) > 0 {
+		retrievalGT, retrievalIDs = matchGoldDocRetrieval(qaPair, retrievalSource)
 	}
 
 	// Get generated text if available
@@ -174,7 +184,7 @@ func (h *HookMetric) recordFinish(index int) {
 
 	// Prepare metric input data
 	metricInput := &types.MetricInput{
-		RetrievalGT:    [][]int{qaPair.PIDs},
+		RetrievalGT:    retrievalGT,
 		RetrievalIDs:   retrievalIDs,
 		GeneratedTexts: generatedTexts,
 		GeneratedGT:    qaPair.Answer,
@@ -184,6 +194,139 @@ func (h *HookMetric) recordFinish(index int) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	h.metricResults.Append(metricInput)
+}
+
+var evalDocHashPrefixRe = regexp.MustCompile(`^[0-9a-f]{8,32}__+`)
+
+func normalizeEvalDocTitle(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	base := filepath.Base(strings.ReplaceAll(s, "\\", "/"))
+	ext := strings.ToLower(filepath.Ext(base))
+	if ext == ".pdf" || ext == ".md" || ext == ".txt" || ext == ".docx" || ext == ".epub" {
+		base = strings.TrimSuffix(base, filepath.Ext(base))
+	}
+	base = strings.ToLower(strings.TrimSpace(base))
+	base = evalDocHashPrefixRe.ReplaceAllString(base, "")
+	var b strings.Builder
+	b.Grow(len(base))
+	for _, r := range base {
+		if unicode.IsLetter(r) || unicode.IsDigit(r) {
+			b.WriteRune(r)
+		}
+	}
+	return b.String()
+}
+
+func matchGoldDocRetrieval(qaPair *types.QAPair, retrievalSource []*types.SearchResult) ([][]int, []int) {
+	type goldTarget struct {
+		pid       int
+		docID     string
+		normTitle string
+	}
+	targetCount := max(len(qaPair.GoldDocIDs), len(qaPair.GoldDocTitles))
+	if targetCount == 0 {
+		return nil, nil
+	}
+	targets := make([]goldTarget, 0, targetCount)
+	gtIDs := make([]int, 0, targetCount)
+	for i := 0; i < targetCount; i++ {
+		var gid, gtitle string
+		if i < len(qaPair.GoldDocIDs) {
+			gid = strings.ToLower(strings.TrimSpace(qaPair.GoldDocIDs[i]))
+		}
+		if i < len(qaPair.GoldDocTitles) {
+			gtitle = normalizeEvalDocTitle(qaPair.GoldDocTitles[i])
+		}
+		if gid == "" && gtitle == "" {
+			continue
+		}
+		pid := len(targets) + 1
+		targets = append(targets, goldTarget{pid: pid, docID: gid, normTitle: gtitle})
+		gtIDs = append(gtIDs, pid)
+	}
+	if len(gtIDs) == 0 {
+		return nil, nil
+	}
+
+	seenDocKey := make(map[string]struct{}, len(retrievalSource))
+	seenPID := make(map[int]struct{}, len(gtIDs))
+	retrievalIDs := make([]int, 0, len(retrievalSource))
+	missID := -1
+
+	for _, r := range retrievalSource {
+		if r == nil {
+			continue
+		}
+		docKey := strings.TrimSpace(r.KnowledgeID)
+		if docKey == "" {
+			docKey = normalizeEvalDocTitle(r.KnowledgeTitle)
+		}
+		if docKey == "" {
+			docKey = r.ID
+		}
+		if docKey != "" {
+			if _, dup := seenDocKey[docKey]; dup {
+				continue
+			}
+			seenDocKey[docKey] = struct{}{}
+		}
+
+		candIDs := []string{strings.ToLower(strings.TrimSpace(r.KnowledgeID))}
+		if r.Metadata != nil {
+			for _, k := range []string{"external_doc_id", "doc_id", "source_doc_id", "benchmark_doc_id"} {
+				if v := strings.ToLower(strings.TrimSpace(r.Metadata[k])); v != "" {
+					candIDs = append(candIDs, v)
+				}
+			}
+		}
+		candTitles := []string{
+			normalizeEvalDocTitle(r.KnowledgeTitle),
+			normalizeEvalDocTitle(r.KnowledgeFilename),
+		}
+
+		matchedPID := 0
+		for _, tgt := range targets {
+			if tgt.docID != "" {
+				for _, cid := range candIDs {
+					if cid != "" && cid == tgt.docID {
+						matchedPID = tgt.pid
+						break
+					}
+				}
+			}
+			if matchedPID == 0 && tgt.normTitle != "" {
+				for _, ct := range candTitles {
+					if ct == "" {
+						continue
+					}
+					if ct == tgt.normTitle ||
+						(len(ct) >= 16 && len(tgt.normTitle) >= 16 &&
+							(strings.Contains(ct, tgt.normTitle) || strings.Contains(tgt.normTitle, ct))) {
+						matchedPID = tgt.pid
+						break
+					}
+				}
+			}
+			if matchedPID != 0 {
+				break
+			}
+		}
+
+		if matchedPID != 0 {
+			if _, ok := seenPID[matchedPID]; !ok {
+				seenPID[matchedPID] = struct{}{}
+				retrievalIDs = append(retrievalIDs, matchedPID)
+			}
+		} else {
+			retrievalIDs = append(retrievalIDs, missID)
+			missID--
+		}
+	}
+
+	return [][]int{gtIDs}, retrievalIDs
 }
 
 // MetricResult returns the averaged metric results

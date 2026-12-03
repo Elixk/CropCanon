@@ -254,6 +254,19 @@ func (s *sessionService) routeAgentCropCanon(ctx context.Context, req *types.QAR
 							}
 							continue
 						}
+						if source != nil && source.Metadata["source"] == "vlm_inspector" && strings.HasPrefix(source.ID, "vision:") {
+							hasValidatedProof := false
+							for _, proof := range call.Result.DocumentProofs {
+								if proof.KnowledgeID == source.KnowledgeID {
+									hasValidatedProof = true
+									break
+								}
+							}
+							if !hasValidatedProof {
+								return fmt.Errorf("resume vision source lacks validated document proof; start a new turn")
+							}
+							continue
+						}
 						evidenceCtx := tools.WithExcludedDocuments(ctx, cm.ExcludeKnowledgeIDs)
 						if err := tools.ValidateKnowledgeEvidence(evidenceCtx, cm.SearchTargets, source, s.chunkService, s.knowledgeService); err != nil {
 							return fmt.Errorf("resume source is no longer valid; start a new turn: %w", err)

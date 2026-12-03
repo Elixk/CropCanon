@@ -7,6 +7,7 @@ import (
 	"sync"
 
 	"github.com/Tencent/WeKnora/internal/config"
+	"github.com/Tencent/WeKnora/internal/cropcanon/router"
 	"github.com/Tencent/WeKnora/internal/logger"
 	"github.com/Tencent/WeKnora/internal/searchutil"
 	"github.com/Tencent/WeKnora/internal/tracing/langfuse"
@@ -492,10 +493,18 @@ func (p *PluginSearch) searchByTargets(
 
 			// Separate full-KB targets (can be combined into one retrieval)
 			// from specific-knowledge targets (need per-target direct loading).
+			// In explicit cross-crop comparison mode, search each bridged KB
+			// independently in parallel so a larger KB cannot fill all Top-K
+			// slots before rerank quota balancing runs.
+			crossCropBridge := false
+			if decision, ok := chatManage.DomainRouteDecision.(*router.RouteDecision); ok &&
+				decision != nil && decision.Mode == router.RouteModeCrossCropBridge && len(searchableTargets) >= 2 {
+				crossCropBridge = true
+			}
 			var fullKBIDs []string
 			var knowledgeTargets []*types.SearchTarget
 			for _, t := range searchableTargets {
-				if t.Type == types.SearchTargetTypeKnowledgeBase && len(t.TagIDs) == 0 {
+				if !crossCropBridge && t.Type == types.SearchTargetTypeKnowledgeBase && len(t.TagIDs) == 0 {
 					fullKBIDs = append(fullKBIDs, t.KnowledgeBaseID)
 				} else {
 					knowledgeTargets = append(knowledgeTargets, t)

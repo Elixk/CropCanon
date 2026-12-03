@@ -86,10 +86,12 @@ var (
 	nonKBModelTagRe    = regexp.MustCompile(`(?i)<(?:ref|web)\b[^>]*/?>`)
 	modelHandleStripRe = regexp.MustCompile(`(?i)(<(?:ref|kb|web)\b[^>]*/?>|\[S\d+\]|chunk://\d+|doc://\d+|kb://\d+)`)
 	verbatimQuoteRe    = regexp.MustCompile(`[“"「『]([^”"」』]{12,})[”"」』]`)
-	numberTokenRe      = regexp.MustCompile(`(?:^|[^A-Za-z0-9_-])(-?\d[\d,]*(?:\.\d+)?)\s*(%|‰|t/ha|kg/ha|kg/mu|kg/亩|吨/公顷|公斤/亩|万亩|万吨|亿元|mg/L|mg/kg|g/kg|cm|mm|m|kt|Mt|Gt|thousand|million|billion|千|万|百万|亿|十亿)?`)
+	listItemPrefixRe   = regexp.MustCompile(`(?m)^\s*(?:[-*•]\s*)?(?:\d{1,2}[.、)）]|[(（]\d{1,2}[)）])\s+`)
+	pageOrdinalRe      = regexp.MustCompile(`(?i)(?:第\s*\d+\s*页|\bpages?\s*\d+\b)`)
+	numberTokenRe      = regexp.MustCompile(`(?:^|[^A-Za-z0-9_-])(-?\d[\d,]*(?:\.\d+)?)\s*(%|‰|t/ha|kg/ha|kg/mu|kg/亩|吨/公顷|公斤/亩|万亩|万吨|亿元|mg/L|mg/kg|g/kg|thousand|million|billion|cm|mm|kt|Mt|Gt|m|千|万|百万|亿|十亿)?`)
 	codeAnchorRe       = regexp.MustCompile(`\b(?:[A-Z]{2,}[0-9]{1,4}(?:-[0-9]+)?|(?:NY|GB|DB)[/T\s-]*[0-9]{3,6}(?:-[0-9]{4})?|CO_[0-9]{3}(?::[0-9]+)?|TO:[0-9]{4,7})\b`)
 	undisclosedMarker  = regexp.MustCompile(`(?i)(未披露|未测定|未见报道|未检出数据|暂缺|不详|\bn/?a\b|\bnot\s+reported\b|\bundisclosed\b|\bnot\s+available\b)`)
-	abstentionPhraseRe = regexp.MustCompile(`(?i)(无法回答|不予作答|未披露目标|证据不足以回答|资料不足|超出知识库收录范围|未找到相关证据|\bunable\s+to\s+answer\b|\binsufficient\s+evidence\b|\bcannot\s+be\s+determined\s+from\s+the\s+provided\b)`)
+	abstentionPhraseRe = regexp.MustCompile(`(?i)(无法回答|不予作答|未披露目标|证据不足以回答|资料不足|超出知识库收录范围|未找到相关证据|无法判定|应当弃权|应弃权|暂不作出支持性结论|无法支持该主张|无法评估的原因|\bunable\s+to\s+answer\b|\binsufficient\s+evidence\b|\bcannot\s+be\s+determined\s+from\s+the\s+provided\b|\babstain(?:ed|ing)?\b)`)
 )
 
 type parsedNumber struct {
@@ -448,24 +450,114 @@ func verifySingleSentence(
 	}
 
 	// 5. Minimum lexical grounding check when sentence carries neither numbers nor quotes.
+	// When translating across CJK/Latin scripts, raw token overlap over CJK bigrams
+	// against English prose is naturally near zero; verify via passed numeric assertions,
+	// shared Latin/code anchors, or bilingual agronomy anchor concepts instead.
 	if len(sv.Conflicts) == 0 && !sv.QuoteVerified && bestOverlap < 0.20 {
-		sv.Conflicts = append(sv.Conflicts, ConflictItem{
-			SentenceIndex: idx,
-			Type:          ConflictQuoteMismatch,
-			ClaimValue:    truncateRunes(cleanSent, 70),
-			CitationIDs:   citedIDs,
-			Detail:        fmt.Sprintf("insufficient lexical/span grounding in cited evidence (overlap=%.2f)", bestOverlap),
-		})
+		crossScriptGrounded := bestEntry != nil &&
+			isCrossScriptPair(cleanSent, bestEntry.Content) &&
+			hasCrossScriptGrounding(cleanSent, bestEntry, claimNumbers)
+		if !crossScriptGrounded {
+			sv.Conflicts = append(sv.Conflicts, ConflictItem{
+				SentenceIndex: idx,
+				Type:          ConflictQuoteMismatch,
+				ClaimValue:    truncateRunes(cleanSent, 70),
+				CitationIDs:   citedIDs,
+				Detail:        fmt.Sprintf("insufficient lexical/span grounding in cited evidence (overlap=%.2f)", bestOverlap),
+			})
+		}
 	}
 
 	sv.Supported = len(sv.Conflicts) == 0
 	return sv
 }
 
+var crossScriptAgronomyPairs = [][2]string{
+	{"甘蔗", "sugarcane"}, {"甘蔗", "saccharum"}, {"蔗糖", "sucrose"}, {"蔗糖", "sugar"},
+	{"玉米", "maize"}, {"玉米", "corn"}, {"玉米", "zea"}, {"水稻", "rice"}, {"水稻", "oryza"},
+	{"小麦", "wheat"}, {"大豆", "soybean"}, {"产量", "yield"}, {"单产", "yield"},
+	{"抗性", "resistance"}, {"抗病", "resistant"}, {"感病", "susceptible"}, {"病害", "disease"},
+	{"叶枯", "leaf blight"}, {"黑穗", "smut"}, {"花叶", "mosaic"}, {"基因", "gene"},
+	{"基因组", "genome"}, {"转录组", "transcriptome"}, {"表型", "phenotyp"}, {"变异", "variation"},
+	{"遗传", "genetic"}, {"育种", "breeding"}, {"品种", "cultivar"}, {"品种", "variety"},
+	{"杂交", "cross"}, {"亲本", "parent"}, {"群体", "population"}, {"标记", "marker"},
+	{"类胡萝卜素", "carotenoid"}, {"生物合成", "biosynthe"}, {"蛋白", "protein"}, {"胁迫", "stress"},
+	{"乙醇", "ethanol"}, {"技术经济", "techno-economic"}, {"过程", "process"}, {"演化", "evolution"},
+	{"进化", "evolution"}, {"分化", "divergence"}, {"功能", "functional"}, {"表达", "expression"},
+	{"材料", "material"}, {"试验", "experiment"}, {"试验", "trial"}, {"定位", "mapping"},
+	{"文献", "study"}, {"文献", "paper"}, {"研究", "study"}, {"研究", "research"},
+	{"结论", "conclusion"}, {"结果", "result"},
+}
+
+func hasCrossScriptGrounding(cleanSent string, bestEntry *EvidenceEntry, claimNumbers []parsedNumber) bool {
+	if bestEntry == nil {
+		return false
+	}
+	// If the sentence carried numeric measurements and all passed check #3 with 0 conflicts,
+	// those measurements already ground the cross-script translation.
+	for _, n := range claimNumbers {
+		if !n.IsYear {
+			return true
+		}
+	}
+	normEv := bestEntry.NormalizedContent
+	if normEv == "" {
+		normEv = NormalizeVerificationText(bestEntry.Content)
+	}
+	// Check for any shared Latin/alphanumeric technical token (len >= 2).
+	for _, u := range lexicalUnits(NormalizeVerificationText(cleanSent)) {
+		if len(u) >= 2 && containsLatin(u) && strings.Contains(normEv, u) {
+			return true
+		}
+	}
+	// Check bilingual agronomy concept bridge so genuine qualitative translations pass
+	// while unrelated off-topic fabrications still fail closed.
+	lowClaim := strings.ToLower(cleanSent)
+	lowEv := strings.ToLower(bestEntry.Title + " " + bestEntry.Content)
+	for _, pair := range crossScriptAgronomyPairs {
+		if (strings.Contains(lowClaim, pair[0]) && strings.Contains(lowEv, pair[1])) ||
+			(strings.Contains(lowClaim, pair[1]) && strings.Contains(lowEv, pair[0])) {
+			return true
+		}
+	}
+	return false
+}
+
+func containsHan(s string) bool {
+	for _, r := range s {
+		if unicode.Is(unicode.Han, r) {
+			return true
+		}
+	}
+	return false
+}
+
+func containsLatin(s string) bool {
+	for _, r := range s {
+		if unicode.Is(unicode.Latin, r) {
+			return true
+		}
+	}
+	return false
+}
+
+func isCrossScriptPair(claim, evidence string) bool {
+	cHan, eHan := containsHan(claim), containsHan(evidence)
+	if cHan == eHan {
+		return false
+	}
+	if cHan {
+		return containsLatin(evidence)
+	}
+	return containsLatin(claim)
+}
+
 // A row containing multiple measurements in the same dimension is not a bag
 // of interchangeable values. Narrow an ambiguous dimension to the unique
 // number with the same local wording, independent of its value and unit scale.
-// If names are paraphrased and cannot be aligned, leave the claim unverified.
+// When the claim translates evidence across CJK/Latin scripts, exact literal
+// wording cannot match, so fall back to anchor-scoped same-dimension values
+// while keeping strict 1% numeric and magnitude verification downstream.
 func bindComparableNumbers(claim, evidence string, target parsedNumber, claimNumbers, evNumbers []parsedNumber) ([]parsedNumber, bool) {
 	family, _ := unitFamilyAndFactor(target.Unit)
 	inFamily := func(n parsedNumber) bool {
@@ -489,6 +581,9 @@ func bindComparableNumbers(claim, evidence string, target parsedNumber, claimNum
 	}
 	left, right := numberLocalLabel(claim, target, claimNumbers)
 	if strings.IndexFunc(left+right, unicode.IsLetter) < 0 {
+		if len(eligible) > 0 && isCrossScriptPair(claim, evidence) {
+			return eligible, true
+		}
 		return nil, false
 	}
 	var bound []parsedNumber
@@ -497,6 +592,33 @@ func bindComparableNumbers(claim, evidence string, target parsedNumber, claimNum
 		if strings.HasSuffix(evLeft, left) && strings.HasPrefix(evRight, right) {
 			bound = append(bound, n)
 		}
+	}
+	if len(bound) == 1 {
+		return bound, true
+	}
+	if len(bound) == 0 && len(eligible) > 0 && isCrossScriptPair(claim, evidence) {
+		localCodes := codeAnchorRe.FindAllString(left+" "+right, -1)
+		if len(localCodes) > 0 {
+			var anchored []parsedNumber
+			for _, n := range eligible {
+				evLeft, evRight := numberLocalLabel(evidence, n, evNumbers)
+				evLocalUpper := strings.ToUpper(evLeft + " " + evRight)
+				matchedCode := false
+				for _, code := range localCodes {
+					if strings.Contains(evLocalUpper, strings.ToUpper(code)) {
+						matchedCode = true
+						break
+					}
+				}
+				if matchedCode {
+					anchored = append(anchored, n)
+				}
+			}
+			if len(anchored) > 0 {
+				return anchored, true
+			}
+		}
+		return eligible, true
 	}
 	return bound, len(bound) == 1
 }
@@ -534,14 +656,32 @@ func numberLocalLabel(text string, n parsedNumber, all []parsedNumber) (string, 
 }
 
 func boundNumericEvidence(claim string, candidates []*EvidenceEntry) string {
+	claimNums := extractNumbers(claim)
 	var years []string
-	for _, number := range extractNumbers(claim) {
+	var nonYearClaimNums []parsedNumber
+	for _, number := range claimNums {
 		if number.IsYear {
 			years = append(years, number.Raw)
+		} else {
+			nonYearClaimNums = append(nonYearClaimNums, number)
 		}
 	}
 	codes := codeAnchorRe.FindAllString(claim, -1)
 	probe := NormalizeVerificationText(numberTokenRe.ReplaceAllString(claim, " "))
+	countMatchedNums := func(text string) int {
+		if len(nonYearClaimNums) == 0 {
+			return 0
+		}
+		evNums := extractNumbers(text)
+		hits := 0
+		for _, cn := range nonYearClaimNums {
+			if ok, _, _ := matchNumberAgainstEvidence(cn, evNums, 0.01); ok {
+				hits++
+			}
+		}
+		return hits
+	}
+
 	bestScore := -1.0
 	best := ""
 	for _, candidate := range candidates {
@@ -561,10 +701,98 @@ func boundNumericEvidence(claim string, candidates []*EvidenceEntry) string {
 				continue
 			}
 			score := tokenCoverage(lexicalUnits(probe), NormalizeVerificationText(numberTokenRe.ReplaceAllString(row, " ")))
+			if isCrossScriptPair(claim, row) && len(nonYearClaimNums) > 0 {
+				score += float64(countMatchedNums(row))
+			}
 			if score > bestScore {
 				bestScore, best = score, row
 			}
 		}
+	}
+	if best != "" {
+		// Same-script claims and any claim with calendar years remain strictly sentence-bound.
+		if len(years) > 0 || !isCrossScriptPair(claim, best) {
+			return best
+		}
+		if len(nonYearClaimNums) == 0 || countMatchedNums(best) >= len(nonYearClaimNums) {
+			return best
+		}
+	}
+	// Fallback: when a claim summarizes multiple adjacent sentences within the
+	// same chunk (e.g. combining several cultivar/QTL codes), match at single-chunk
+	// granularity only if that single chunk satisfies all year and code anchors.
+	bestChunkScore := -1.0
+	bestChunkHits := 0
+	bestChunk := ""
+	for _, candidate := range candidates {
+		content := candidate.Content
+		bound := true
+		for _, year := range years {
+			if !strings.Contains(content, year) {
+				bound = false
+				break
+			}
+		}
+		if !bound {
+			continue
+		}
+		upperContent := strings.ToUpper(content)
+		for _, code := range codes {
+			if !strings.Contains(upperContent, strings.ToUpper(code)) {
+				bound = false
+				break
+			}
+		}
+		if !bound {
+			continue
+		}
+		hits := 0
+		score := tokenCoverage(lexicalUnits(probe), NormalizeVerificationText(numberTokenRe.ReplaceAllString(content, " ")))
+		if isCrossScriptPair(claim, content) && len(nonYearClaimNums) > 0 {
+			hits = countMatchedNums(content)
+			score += float64(hits)
+		}
+		if score > bestChunkScore {
+			bestChunkScore, bestChunkHits, bestChunk = score, hits, content
+		}
+	}
+	if bestChunk != "" && (len(years) > 0 || !isCrossScriptPair(claim, bestChunk) || bestChunkHits >= len(nonYearClaimNums)) {
+		return bestChunk
+	}
+	// Cross-script multi-chunk synthesis fallback (only when no calendar years are
+	// present and the claim explicitly or narrowly scopes <= 4 cross-script chunks
+	// that together cover all code anchors).
+	if len(years) == 0 && len(candidates) > 1 && len(candidates) <= 4 && len(nonYearClaimNums) > 0 {
+		allCross := true
+		var combined strings.Builder
+		for _, candidate := range candidates {
+			if candidate == nil || strings.TrimSpace(candidate.Content) == "" {
+				continue
+			}
+			if !isCrossScriptPair(claim, candidate.Content) {
+				allCross = false
+				break
+			}
+			combined.WriteString(candidate.Content)
+			combined.WriteByte('\n')
+		}
+		if allCross && combined.Len() > 0 {
+			joined := combined.String()
+			upperJoined := strings.ToUpper(joined)
+			codesOK := true
+			for _, code := range codes {
+				if !strings.Contains(upperJoined, strings.ToUpper(code)) {
+					codesOK = false
+					break
+				}
+			}
+			if codesOK && countMatchedNums(joined) > bestChunkHits {
+				return joined
+			}
+		}
+	}
+	if bestChunk != "" {
+		return bestChunk
 	}
 	return best
 }
@@ -688,6 +916,11 @@ func unitFamilyAndFactor(u string) (string, float64) {
 
 func extractNumbers(text string) []parsedNumber {
 	cleaned := modelHandleStripRe.ReplaceAllStringFunc(text, func(m string) string { return strings.Repeat(" ", len(m)) })
+	// Strip leading Markdown/Chinese list-item ordinals (e.g. "1. ", "2）", "(3) ")
+	// and page references (e.g. "第 1 页", "Page 1") so document navigation
+	// ordinals are not misread as scientific measurements.
+	cleaned = listItemPrefixRe.ReplaceAllStringFunc(cleaned, func(m string) string { return strings.Repeat(" ", len(m)) })
+	cleaned = pageOrdinalRe.ReplaceAllStringFunc(cleaned, func(m string) string { return strings.Repeat(" ", len(m)) })
 	// Strip code anchors like ROC22, GT42, NY/T 1234-2020 cultivar/standard IDs first
 	// so "ROC22" does not emit "22" as a standalone measurement!
 	cleaned = codeAnchorRe.ReplaceAllStringFunc(cleaned, func(m string) string {
@@ -706,8 +939,25 @@ func extractNumbers(text string) []parsedNumber {
 		unit := ""
 		end := m[3]
 		if m[4] >= 0 {
-			unit = cleaned[m[4]:m[5]]
-			end = m[5]
+			candUnit := cleaned[m[4]:m[5]]
+			// Prevent ASCII units like "m" from latching onto the leading letter
+			// of an English word (e.g. "11 markers" != "11 m").
+			isWordPrefix := false
+			if len(candUnit) > 0 {
+				lastByte := candUnit[len(candUnit)-1]
+				if (lastByte >= 'a' && lastByte <= 'z') || (lastByte >= 'A' && lastByte <= 'Z') {
+					if m[5] < len(cleaned) {
+						nextByte := cleaned[m[5]]
+						if (nextByte >= 'a' && nextByte <= 'z') || (nextByte >= 'A' && nextByte <= 'Z') {
+							isWordPrefix = true
+						}
+					}
+				}
+			}
+			if !isWordPrefix {
+				unit = candUnit
+				end = m[5]
+			}
 		}
 		isPct := unit == "%" || unit == "‰"
 		isYear := unit == "" && !strings.Contains(rawNum, ".") && val >= 1900 && val <= 2100 && len(rawNum) == 4
@@ -842,6 +1092,12 @@ func hasAgronomicAntonymFlip(claim, evidence string) (bool, string) {
 	}
 	for _, p := range pairs {
 		a, b := p[0], p[1]
+		// When both poles appear together on either side (e.g. "susceptible x resistant"
+		// parental cross description), it is a comparative contrast rather than a polarity flip.
+		if (strings.Contains(lc, a) && strings.Contains(lc, b)) ||
+			(strings.Contains(le, a) && strings.Contains(le, b)) {
+			continue
+		}
 		// Ensure neither side already negated a (handled by negation marker check).
 		if (strings.Contains(lc, a) && !strings.Contains(lc, "不"+a) && !strings.Contains(lc, "not "+a) && strings.Contains(le, b)) ||
 			(strings.Contains(lc, b) && strings.Contains(le, a) && !strings.Contains(le, "不"+a) && !strings.Contains(le, "not "+a)) {
@@ -1026,11 +1282,32 @@ func splitClaimSentences(text string) []string {
 			}
 		}
 		if isBreak {
-			seg := strings.TrimSpace(string(runes[start : i+1]))
+			endIdx := i + 1
+			if r != '\n' {
+				for endIdx < len(runes) {
+					j := endIdx
+					for j < len(runes) && (runes[j] == ' ' || runes[j] == '\t') {
+						j++
+					}
+					if j+3 < len(runes) && runes[j] == '[' && (runes[j+1] == 'S' || runes[j+1] == 's') && unicode.IsDigit(runes[j+2]) {
+						k := j + 2
+						for k < len(runes) && unicode.IsDigit(runes[k]) {
+							k++
+						}
+						if k < len(runes) && runes[k] == ']' {
+							endIdx = k + 1
+							continue
+						}
+					}
+					break
+				}
+				i = endIdx - 1
+			}
+			seg := strings.TrimSpace(string(runes[start:endIdx]))
 			if isSubstantiveSentence(seg) {
 				out = append(out, seg)
 			}
-			start = i + 1
+			start = endIdx
 		}
 	}
 	if start < len(runes) {

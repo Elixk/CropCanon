@@ -353,12 +353,35 @@ func (t *ReadVisionPageTool) Execute(ctx context.Context, args json.RawMessage) 
 		fmt.Fprintf(&out, "\nExtracted Page Text:\n%s\n", obs.TextExcerpt)
 	}
 
+	evidence := readDocumentEvidence(ctx, knowledge, visionTextEvidenceRows(pageChunks, input.Page))
+	if collectEvidence(ctx) && obs.Source == "vlm_inspector" && strings.TrimSpace(obs.VisionSummary) != "" {
+		visionContent := strings.TrimSpace(obs.VisionSummary)
+		if ocr := strings.TrimSpace(obs.OCRText); ocr != "" && !strings.Contains(visionContent, ocr) {
+			visionContent = visionContent + "\n\n" + ocr
+		}
+		evidence = append(evidence, &types.SearchResult{
+			ID:                fmt.Sprintf("vision:%s:p%d", knowledge.ID, input.Page),
+			Content:           visionContent,
+			KnowledgeID:       knowledge.ID,
+			KnowledgeBaseID:   knowledge.KnowledgeBaseID,
+			KnowledgeTitle:    firstNonEmptyString(knowledge.Title, knowledge.FileName, knowledge.ID),
+			KnowledgeFilename: knowledge.FileName,
+			Score:             1.0,
+			MatchType:         types.MatchTypeDirectLoad,
+			Metadata: map[string]string{
+				"page":       strconv.Itoa(input.Page),
+				"source":     obs.Source,
+				"parse_risk": strconv.FormatBool(obs.ParseRisk),
+			},
+		})
+	}
+
 	return &types.ToolResult{
 		Success:        true,
 		Output:         out.String(),
 		DocumentProofs: documentProofs(ctx, []*types.Knowledge{knowledge}),
 		ReplayEvidence: replayChunkEvidence(ctx, knowledge, pageChunks),
-		Evidence:       readDocumentEvidence(ctx, knowledge, visionTextEvidenceRows(pageChunks, input.Page)),
+		Evidence:       evidence,
 		Data: map[string]interface{}{
 			"knowledge_id":   obs.KnowledgeID,
 			"title":          obs.Title,

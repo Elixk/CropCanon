@@ -27,4 +27,6 @@ type QAPair struct {
 	ExpectedNumbers []string `json:"expected_numbers,omitempty"`
 	ExpectedQuotes  []string `json:"expected_quotes,omitempty"`
 	PassageCrops    []string `json:"passage_crops,omitempty"`
+	GoldDocIDs      []string `json:"gold_doc_ids,omitempty"`
+	GoldDocTitles   []string `json:"gold_doc_titles,omitempty"`
 }

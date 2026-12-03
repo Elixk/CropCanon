@@ -87,15 +87,20 @@ type rawAgronomyCase struct {
 	QID             int      `json:"qid"`
 	ID              any      `json:"id"`
 	CaseID          string   `json:"case_id"`
+	ItemID          string   `json:"item_id"`
 	Question        string   `json:"question"`
 	Query           string   `json:"query"`
 	Answer          string   `json:"answer"`
+	GoldAnswer      string   `json:"gold_answer"`
 	ExpectedAnswer  string   `json:"expected_answer"`
 	GroundTruth     string   `json:"ground_truth"`
 	PIDs            []int    `json:"pids"`
 	Passages        []string `json:"passages"`
 	Contexts        []string `json:"contexts"`
 	Evidence        []string `json:"evidence"`
+	GoldDocIDs      []string `json:"gold_doc_ids"`
+	GoldDocTitles   []string `json:"gold_doc_titles"`
+	GoldFilenames   []string `json:"gold_filenames"`
 	AID             int      `json:"aid"`
 	DatasetFormat   string   `json:"dataset_format"`
 	Format          string   `json:"format"`
@@ -105,6 +110,8 @@ type rawAgronomyCase struct {
 	ForbiddenCrops  []string `json:"forbidden_crops"`
 	Unanswerable    *bool    `json:"unanswerable"`
 	IsUnanswerable  *bool    `json:"is_unanswerable"`
+	Answerable      *bool    `json:"answerable"`
+	Answerability   string   `json:"answerability"`
 	ExpectedNumbers []string `json:"expected_numbers"`
 	Numbers         []string `json:"numbers"`
 	ExpectedQuotes  []string `json:"expected_quotes"`
@@ -192,6 +199,9 @@ func ParseAgronomyBenchDataset(datasetID string, format string, payload []byte) 
 			answer = strings.TrimSpace(rc.ExpectedAnswer)
 		}
 		if answer == "" {
+			answer = strings.TrimSpace(rc.GoldAnswer)
+		}
+		if answer == "" {
 			answer = strings.TrimSpace(rc.GroundTruth)
 		}
 
@@ -217,6 +227,9 @@ func ParseAgronomyBenchDataset(datasetID string, format string, payload []byte) 
 			qid = idx + 1
 		}
 		caseID := strings.TrimSpace(rc.CaseID)
+		if caseID == "" {
+			caseID = strings.TrimSpace(rc.ItemID)
+		}
 		if caseID == "" && rc.ID != nil {
 			caseID = fmt.Sprintf("%v", rc.ID)
 		}
@@ -244,7 +257,15 @@ func ParseAgronomyBenchDataset(datasetID string, format string, payload []byte) 
 			unanswerable = *rc.Unanswerable
 		} else if rc.IsUnanswerable != nil {
 			unanswerable = *rc.IsUnanswerable
+		} else if rc.Answerable != nil {
+			unanswerable = !*rc.Answerable
+		} else if strings.EqualFold(strings.TrimSpace(rc.Answerability), "unanswerable") {
+			unanswerable = true
 		}
+
+		goldDocTitles := make([]string, 0, len(rc.GoldDocTitles)+len(rc.GoldFilenames))
+		goldDocTitles = append(goldDocTitles, rc.GoldDocTitles...)
+		goldDocTitles = append(goldDocTitles, rc.GoldFilenames...)
 
 		expectedNumbers := rc.ExpectedNumbers
 		if len(expectedNumbers) == 0 {
@@ -271,6 +292,8 @@ func ParseAgronomyBenchDataset(datasetID string, format string, payload []byte) 
 			ExpectedNumbers: expectedNumbers,
 			ExpectedQuotes:  expectedQuotes,
 			PassageCrops:    rc.PassageCrops,
+			GoldDocIDs:      rc.GoldDocIDs,
+			GoldDocTitles:   goldDocTitles,
 		})
 	}
 	return pairs, nil
