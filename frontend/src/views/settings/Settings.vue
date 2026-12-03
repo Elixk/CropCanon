@@ -497,6 +497,16 @@ const visible = computed(() => {
   return route.path === '/platform/settings' || uiStore.showSettingsModal
 })
 
+watch(
+  visible,
+  (isVisible) => {
+    if (isVisible && authStore.token) {
+      void deploymentCapabilities.ensureLoaded()
+    }
+  },
+  { immediate: true },
+)
+
 useAssistantPageContext(() => {
   if (!visible.value) return null
   const panel = typeof route.query.panel === 'string' ? route.query.panel : ''
