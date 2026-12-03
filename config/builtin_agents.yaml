@@ -444,6 +444,7 @@ builtin_agents:
       allowed_tools:
         - "list_documents"
         - "read_document"
+        - "read_vision_page"
         - "search_knowledge"
         - "wiki_flag_issue"
         - "wiki_read_issue"
