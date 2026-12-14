@@ -104,6 +104,7 @@ type agentService struct {
 	graphRepo             interfaces.RetrieveGraphRepository
 	cfg                   *config.Config
 	modelService          interfaces.ModelService
+	visionPages           visionPageCache
 	mcpServiceService     interfaces.MCPServiceService
 	mcpManager            *mcp.MCPManager
 	eventBus              *event.EventBus

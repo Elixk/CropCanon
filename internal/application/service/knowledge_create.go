@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"mime/multipart"
 	"net/url"
 	"path"
@@ -40,6 +41,14 @@ func (s *knowledgeService) createKnowledgeFromFile(ctx context.Context,
 	replacement *knowledgeReplacement,
 ) (*types.Knowledge, error) {
 	logger.Info(ctx, "Start creating knowledge from file")
+	_, paperPipe := metadata["paperpipe_canonical_id"]
+	paperPipe = paperPipe && replacement == nil
+	logValue := func(value any) any {
+		if paperPipe {
+			return "[PaperPipe]"
+		}
+		return value
+	}
 
 	// Use custom filename if provided, otherwise use original filename. Folder
 	// uploads pass a path-qualified name ("docs/spec/design.md"): the directory
@@ -53,10 +62,10 @@ func (s *knowledgeService) createKnowledgeFromFile(ctx context.Context,
 			fileName = file.Filename
 		}
 		logger.Infof(ctx, "Using custom filename: %s (original: %s, folder: %s)",
-			fileName, file.Filename, folderPath)
+			logValue(fileName), logValue(file.Filename), logValue(folderPath))
 	}
 
-	logger.Infof(ctx, "Knowledge base ID: %s, file: %s", kbID, fileName)
+	logger.Infof(ctx, "Knowledge base ID: %s, file: %s", kbID, logValue(fileName))
 
 	if IsVideoType(getFileType(fileName)) {
 		logger.Error(ctx, "Video file upload is not supported")
@@ -83,7 +92,7 @@ func (s *knowledgeService) createKnowledgeFromFile(ctx context.Context,
 	// Early reject before the whole-file hash below. resolveFileImportProcessConfig
 	// gates the same extension set, but this path must keep returning
 	// ErrInvalidFileType rather than the shared gate's localized message.
-	logger.Infof(ctx, "Checking file type: %s", fileName)
+	logger.Infof(ctx, "Checking file type: %s", logValue(fileName))
 	if !isValidFileType(fileName) {
 		logger.Error(ctx, "Invalid file type")
 		return nil, ErrInvalidFileType
@@ -95,42 +104,63 @@ func (s *knowledgeService) createKnowledgeFromFile(ctx context.Context,
 
 	// Calculate file hash for deduplication
 	logger.Info(ctx, "Calculating file hash")
-	hash, err := calculateFileHash(file)
-	if err != nil {
-		logger.Errorf(ctx, "Failed to calculate file hash: %v", err)
-		return nil, err
-	}
-
-	// Check if file already exists
 	tenantID := ctx.Value(types.TenantIDContextKey).(uint64)
-	logger.Infof(ctx, "Checking if file exists, tenant ID: %d", tenantID)
-	checkParams := &types.KnowledgeCheckParams{
-		Type:     "file",
-		FileName: fileName,
-		FileType: getFileType(fileName),
-		FileSize: file.Size,
-		FileHash: hash,
-	}
-	// Same-bytes files from different source identities are still distinct
-	// documents (GitLab README templates, copied Confluence pages). Scope the
-	// hash check to datasource_id + external_id so retries stay idempotent.
-	if usesSourceIdentityDuplicateCheck(channel) {
-		checkParams.DataSourceID = metadata["datasource_id"]
-		checkParams.ExternalID = metadata["external_id"]
-	}
-	exists, existingKnowledge, err := s.checkKnowledgeForCreation(ctx, tenantID, kbID, replacement, checkParams)
-	if err != nil {
-		logger.Errorf(ctx, "Failed to check knowledge existence: %v", err)
-		return nil, err
-	}
-	if exists {
-		logger.Infof(ctx, "File already exists: %s", fileName)
-		// Update creation time for existing knowledge
-		if err := s.repo.UpdateKnowledgeColumn(ctx, existingKnowledge.ID, "created_at", time.Now()); err != nil {
-			logger.Errorf(ctx, "Failed to update existing knowledge: %v", err)
+	var hash string
+	if paperPipe {
+		var digest string
+		hash, digest, err = verifyPaperPipePDF(file, fileName, metadata)
+		if err != nil {
 			return nil, err
 		}
-		return existingKnowledge, types.NewDuplicateFileError(existingKnowledge)
+		metadata = maps.Clone(metadata)
+		metadata["paperpipe_sha256"] = digest
+		// Serialize the candidate read and creation, including enqueue failure.
+		unlock, err := paperPipeLocks.lock(ctx, fmt.Sprintf("%d:%s", tenantID, kbID))
+		if err != nil {
+			return nil, err
+		}
+		defer unlock()
+		existing, err := s.checkPaperPipeReplay(ctx, tenantID, kbID, hash, digest, file.Size, metadata["doi"])
+		if err != nil {
+			return existing, err
+		}
+	} else {
+		hash, err = calculateFileHash(file)
+		if err != nil {
+			logger.Errorf(ctx, "Failed to calculate file hash: %v", err)
+			return nil, err
+		}
+
+		// Check if file already exists
+		logger.Infof(ctx, "Checking if file exists, tenant ID: %d", tenantID)
+		checkParams := &types.KnowledgeCheckParams{
+			Type:     "file",
+			FileName: fileName,
+			FileType: getFileType(fileName),
+			FileSize: file.Size,
+			FileHash: hash,
+		}
+		// Same-bytes files from different source identities are still distinct
+		// documents (GitLab README templates, copied Confluence pages). Scope the
+		// hash check to datasource_id + external_id so retries stay idempotent.
+		if usesSourceIdentityDuplicateCheck(channel) {
+			checkParams.DataSourceID = metadata["datasource_id"]
+			checkParams.ExternalID = metadata["external_id"]
+		}
+		exists, existingKnowledge, err := s.checkKnowledgeForCreation(ctx, tenantID, kbID, replacement, checkParams)
+		if err != nil {
+			logger.Errorf(ctx, "Failed to check knowledge existence: %v", err)
+			return nil, err
+		}
+		if exists {
+			logger.Infof(ctx, "File already exists: %s", fileName)
+			// Update creation time for existing knowledge
+			if err := s.repo.UpdateKnowledgeColumn(ctx, existingKnowledge.ID, "created_at", time.Now()); err != nil {
+				logger.Errorf(ctx, "Failed to update existing knowledge: %v", err)
+				return nil, err
+			}
+			return existingKnowledge, types.NewDuplicateFileError(existingKnowledge)
+		}
 	}
 
 	// Check storage quota
@@ -154,7 +184,7 @@ func (s *knowledgeService) createKnowledgeFromFile(ctx context.Context,
 	// 验证文件名安全性
 	safeFilename, isValid := secutils.ValidateInput(fileName)
 	if !isValid {
-		logger.Errorf(ctx, "Invalid filename: %s", fileName)
+		logger.Errorf(ctx, "Invalid filename: %s", logValue(fileName))
 		return nil, werrors.NewValidationError("文件名包含非法字符")
 	}
 
@@ -163,7 +193,7 @@ func (s *knowledgeService) createKnowledgeFromFile(ctx context.Context,
 	if folderPath != "" {
 		safeFolderPath, folderValid := secutils.ValidateInput(folderPath)
 		if !folderValid {
-			logger.Errorf(ctx, "Invalid folder path: %s", folderPath)
+			logger.Errorf(ctx, "Invalid folder path: %s", logValue(folderPath))
 			return nil, werrors.NewValidationError("文件夹路径包含非法字符")
 		}
 		folderPath = types.NormalizeKnowledgeFolderPath(safeFolderPath)
@@ -206,9 +236,18 @@ func (s *knowledgeService) createKnowledgeFromFile(ctx context.Context,
 	// Save the file to storage (use KB-level storage engine if configured)
 	logger.Infof(ctx, "Saving file, knowledge ID: %s", knowledge.ID)
 	fileSvc := s.resolveFileService(ctx, kb)
+	// Storage providers and parser traces record the input filename. Keep the
+	// original display name on Knowledge only, not in those operational logs.
+	processName := safeFilename
+	if paperPipe {
+		processName = knowledge.ID + ".pdf"
+		storageFile := *file
+		storageFile.Filename = processName
+		file = &storageFile
+	}
 	filePath, err := fileSvc.SaveFile(ctx, file, knowledge.TenantID, knowledge.ID)
 	if err != nil {
-		logger.Errorf(ctx, "Failed to save file, knowledge ID: %s, error: %v", knowledge.ID, err)
+		logger.Errorf(ctx, "Failed to save file, knowledge ID: %s, error: %v", knowledge.ID, logValue(err))
 		return nil, err
 	}
 	knowledge.FilePath = filePath
@@ -216,18 +255,18 @@ func (s *knowledgeService) createKnowledgeFromFile(ctx context.Context,
 	// Save knowledge record to database after the file is safely stored.
 	logger.Info(ctx, "Saving knowledge record to database")
 	if err := s.persistKnowledgeForCreation(ctx, knowledge, replacement); err != nil {
-		logger.Errorf(ctx, "Failed to create knowledge record, ID: %s, error: %v", knowledge.ID, err)
+		logger.Errorf(ctx, "Failed to create knowledge record, ID: %s, error: %v", knowledge.ID, logValue(err))
 		if replacement == nil || !replacement.keepFile {
 			if deleteErr := fileSvc.DeleteFile(context.WithoutCancel(ctx), filePath); deleteErr != nil {
 				logger.Errorf(ctx, "Failed to delete saved file after knowledge creation failed, path: %s, error: %v",
-					filePath, deleteErr)
+					logValue(filePath), logValue(deleteErr))
 			}
 		}
 		return nil, err
 	}
 	// Set tag relations
 	if err := s.attachCreationTags(ctx, knowledge, tagIDs, replacement); err != nil {
-		logger.Errorf(ctx, "Failed to set knowledge tags, knowledge ID: %s, error: %v", knowledge.ID, err)
+		logger.Errorf(ctx, "Failed to set knowledge tags, knowledge ID: %s, error: %v", knowledge.ID, logValue(err))
 		return nil, err
 	}
 
@@ -247,7 +286,7 @@ func (s *knowledgeService) createKnowledgeFromFile(ctx context.Context,
 		KnowledgeID:              knowledge.ID,
 		KnowledgeBaseID:          kbID,
 		FilePath:                 filePath,
-		FileName:                 safeFilename,
+		FileName:                 processName,
 		FileType:                 getFileType(safeFilename),
 		EnableMultimodel:         enableMultimodelValue,
 		EnableQuestionGeneration: enableQuestionGeneration,
@@ -262,7 +301,7 @@ func (s *knowledgeService) createKnowledgeFromFile(ctx context.Context,
 		s.markKnowledgeEnqueueFailed(ctx, knowledge)
 		recordKBActivity(ctx, s.audit, knowledge.TenantID, kbID, types.AuditActionKnowledgeCreated,
 			"knowledge", knowledge.ID, types.AuditOutcomeFailed, map[string]any{
-				"title": knowledge.Title, "source_type": "file", "file_type": knowledge.FileType,
+				"title": logValue(knowledge.Title), "source_type": "file", "file_type": knowledge.FileType,
 				"processing_status": "failed", "failure_stage": "enqueue",
 			})
 		// 即使入队失败，也返回knowledge，因为文件已保存
@@ -280,7 +319,7 @@ func (s *knowledgeService) createKnowledgeFromFile(ctx context.Context,
 		s.markKnowledgeEnqueueFailed(ctx, knowledge)
 		recordKBActivity(ctx, s.audit, knowledge.TenantID, kbID, types.AuditActionKnowledgeCreated,
 			"knowledge", knowledge.ID, types.AuditOutcomeFailed, map[string]any{
-				"title": knowledge.Title, "source_type": "file", "file_type": knowledge.FileType,
+				"title": logValue(knowledge.Title), "source_type": "file", "file_type": knowledge.FileType,
 				"processing_status": "failed", "failure_stage": "enqueue",
 			})
 		// 即使入队失败，也返回knowledge，因为文件已保存
@@ -288,7 +327,7 @@ func (s *knowledgeService) createKnowledgeFromFile(ctx context.Context,
 	}
 	recordKBActivity(ctx, s.audit, knowledge.TenantID, kbID, types.AuditActionKnowledgeCreated,
 		"knowledge", knowledge.ID, types.AuditOutcomeAccepted, map[string]any{
-			"title": knowledge.Title, "source_type": "file", "file_type": knowledge.FileType,
+			"title": logValue(knowledge.Title), "source_type": "file", "file_type": knowledge.FileType,
 			"processing_status": "pending", "task_id": info.ID, "trigger": kbActivityTrigger(ctx),
 		})
 	logger.Infof(

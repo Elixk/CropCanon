@@ -13,6 +13,7 @@ import (
 	"github.com/golang-jwt/jwt/v5"
 
 	"github.com/Tencent/WeKnora/internal/config"
+	cropops "github.com/Tencent/WeKnora/internal/cropcanon/operations"
 	"github.com/Tencent/WeKnora/internal/errors"
 	"github.com/Tencent/WeKnora/internal/handler/dto"
 	"github.com/Tencent/WeKnora/internal/logger"
@@ -25,12 +26,13 @@ import (
 // Provides functionality for creating, retrieving, updating, and deleting tenants
 // through the REST API endpoints
 type TenantHandler struct {
-	service       interfaces.TenantService
-	apiKeyService interfaces.TenantAPIKeyService
-	userService   interfaces.UserService
-	memberService interfaces.TenantMemberService
-	kbService     interfaces.KnowledgeBaseService
-	config        *config.Config
+	cropOperations *cropops.Service
+	service        interfaces.TenantService
+	apiKeyService  interfaces.TenantAPIKeyService
+	userService    interfaces.UserService
+	memberService  interfaces.TenantMemberService
+	kbService      interfaces.KnowledgeBaseService
+	config         *config.Config
 	// systemSettingSvc resolves runtime tenant policies and limits.
 	// Reading goes DB > ENV >
 	// in-code default, so a SystemAdmin's UI override applies on the
@@ -58,6 +60,7 @@ type TenantHandler struct {
 // RequirePathTenantMatch) and are wired in `router.go` so the handler
 // stays focused on business logic.
 func NewTenantHandler(
+	cropOperations *cropops.Service,
 	service interfaces.TenantService,
 	apiKeyService interfaces.TenantAPIKeyService,
 	userService interfaces.UserService,
@@ -68,6 +71,7 @@ func NewTenantHandler(
 	modelService interfaces.ModelService,
 ) *TenantHandler {
 	return &TenantHandler{
+		cropOperations:   cropOperations,
 		service:          service,
 		apiKeyService:    apiKeyService,
 		userService:      userService,
@@ -77,6 +81,23 @@ func NewTenantHandler(
 		systemSettingSvc: systemSettingSvc,
 		modelService:     modelService,
 	}
+}
+
+// CropCanonOperations is read-only and restricted to the active workspace owner.
+func (h *TenantHandler) CropCanonOperations(c *gin.Context) {
+	ctx := c.Request.Context()
+	id, err := strconv.ParseUint(c.Param("id"), 10, 64)
+	if err != nil || !cropops.Allowed(ctx, id) {
+		c.Error(errors.NewForbiddenError("Workspace owner session required"))
+		return
+	}
+	result, err := h.cropOperations.Read(ctx, id, time.Now())
+	if err != nil {
+		c.Error(errors.NewInternalServerError("Failed to read workspace operations"))
+		return
+	}
+	c.Header("Cache-Control", "no-store")
+	c.JSON(http.StatusOK, gin.H{"success": true, "data": result})
 }
 
 // createTenantRequest is the JSON body for POST /tenants. Only fields a

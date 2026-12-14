@@ -228,7 +228,7 @@ func (h *KnowledgeHandler) handleDuplicateKnowledgeError(c *gin.Context,
 ) bool {
 	if dupErr, ok := err.(*types.DuplicateKnowledgeError); ok {
 		ctx := c.Request.Context()
-		logger.Warnf(ctx, "Detected duplicate %s: %s", duplicateType, secutils.SanitizeForLog(dupErr.Error()))
+		logger.Warnf(ctx, "Detected duplicate %s", duplicateType)
 		c.JSON(http.StatusConflict, gin.H{
 			"success": false,
 			"message": dupErr.Error(),
@@ -348,8 +348,8 @@ func (h *KnowledgeHandler) CreateKnowledgeFromFile(c *gin.Context) {
 			c.Error(errors.NewBadRequestError(fmt.Sprintf("文件大小不能超过%dMB", maxSizeMB)))
 			return
 		}
-		logger.Error(ctx, "File upload failed", err)
-		c.Error(errors.NewBadRequestError("File upload failed").WithDetails(err.Error()))
+		logger.Error(ctx, "File upload failed")
+		c.Error(errors.NewBadRequestError("File upload failed"))
 		return
 	}
 	if file.Size > maxSize {
@@ -358,31 +358,26 @@ func (h *KnowledgeHandler) CreateKnowledgeFromFile(c *gin.Context) {
 		return
 	}
 
-	// Get custom filename if provided (for folder uploads with path)
-	customFileName := c.PostForm("fileName")
-	customFileName = secutils.SanitizeForLog(customFileName)
-	displayFileName := file.Filename
-	displayFileName = secutils.SanitizeForLog(displayFileName)
-	if customFileName != "" {
-		displayFileName = customFileName
-		logger.Infof(ctx, "Using custom filename: %s (original: %s)", customFileName, displayFileName)
-	}
-
-	logger.Infof(ctx, "File upload successful, filename: %s, size: %.2f KB", displayFileName, float64(file.Size)/1024)
-	logger.Infof(ctx, "Creating knowledge, knowledge base ID: %s, filename: %s", kbID, displayFileName)
-
-	// Parse metadata if provided
 	var metadata map[string]string
 	metadataStr := c.PostForm("metadata")
 	if metadataStr != "" {
 		if err := json.Unmarshal([]byte(metadataStr), &metadata); err != nil {
-			logger.Error(ctx, "Failed to parse metadata", err)
-			c.Error(errors.NewBadRequestError("Invalid metadata format").WithDetails(err.Error()))
+			c.Error(errors.NewBadRequestError("Invalid metadata format"))
 			return
 		}
-		logger.Infof(ctx, "Received file metadata: %s", secutils.SanitizeForLog(fmt.Sprintf("%v", metadata)))
 	}
 
+	processOverrides, err := paperPipeUploadPolicy(c.Request.MultipartForm, file, metadata)
+	if err != nil {
+		c.Error(err)
+		return
+	}
+	// PaperPipe already set a validated PDF basename. Only ordinary folder
+	// uploads may pass a path-qualified override to the service.
+	var customFileName string
+	if processOverrides == nil {
+		customFileName = secutils.SanitizeForLog(c.PostForm("fileName"))
+	}
 	enableMultimodelForm := c.PostForm("enable_multimodel")
 	var enableMultimodel *bool
 	if enableMultimodelForm != "" {
@@ -395,7 +390,6 @@ func (h *KnowledgeHandler) CreateKnowledgeFromFile(c *gin.Context) {
 		enableMultimodel = &parseBool
 	}
 
-	var processOverrides *types.KnowledgeProcessOverrides
 	if raw := c.PostForm("process_config"); raw != "" {
 		processOverrides = &types.KnowledgeProcessOverrides{}
 		if err := json.Unmarshal([]byte(raw), processOverrides); err != nil {
@@ -443,17 +437,17 @@ func (h *KnowledgeHandler) CreateKnowledgeFromFile(c *gin.Context) {
 			c.Error(appErr)
 			return
 		}
+		if _, paperPipe := metadata["paperpipe_canonical_id"]; paperPipe {
+			logger.Error(ctx, "PaperPipe upload failed")
+			c.Error(errors.NewInternalServerError("PaperPipe upload failed"))
+			return
+		}
 		logger.ErrorWithFields(ctx, err, nil)
 		c.Error(errors.NewInternalServerError(err.Error()))
 		return
 	}
 
-	logger.Infof(
-		ctx,
-		"Knowledge created successfully, ID: %s, title: %s",
-		secutils.SanitizeForLog(knowledge.ID),
-		secutils.SanitizeForLog(knowledge.Title),
-	)
+	logger.Infof(ctx, "Knowledge created successfully, ID: %s", secutils.SanitizeForLog(knowledge.ID))
 	c.JSON(http.StatusOK, gin.H{
 		"success": true,
 		"data":    knowledge,

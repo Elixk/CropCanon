@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"strings"
 	"testing"
 	"unicode/utf8"
 
@@ -108,6 +109,7 @@ func TestReadVisionPageToolWithInspectorAndStoredImages(t *testing.T) {
 			return &PageVisionObservation{
 				Page:          req.Page,
 				PageClass:     req.PageClass,
+				OCRText:       "model rewrite",
 				VisionSummary: "Table 2 row ROC22 shows mean sucrose 14.8% (n=12 plots).",
 			}, nil
 		}),
@@ -120,6 +122,8 @@ func TestReadVisionPageToolWithInspectorAndStoredImages(t *testing.T) {
 	require.Equal(t, "SCAN", seenReq.PageClass)
 	require.Equal(t, []string{"/files/images/sugarcane_1998_page_3.jpg"}, seenReq.ImageURLs)
 	require.Contains(t, res2.Output, "mean sucrose 14.8%")
+	require.Equal(t, "ROC22 Brix 14.8%", res2.Data["ocr_text"])
+	require.Contains(t, res2.Output, "Page OCR:\nROC22 Brix 14.8%")
 	var foundVisionEv bool
 	for _, ev := range res2.Evidence {
 		if ev != nil && ev.ID == "vision:doc-risk-1:p3" && ev.Metadata["source"] == "vlm_inspector" {
@@ -136,6 +140,50 @@ func TestReadVisionPageToolWithInspectorAndStoredImages(t *testing.T) {
 	deniedRes, deniedErr := outOfScopeTool.Execute(context.Background(), args)
 	require.Error(t, deniedErr)
 	require.False(t, deniedRes.Success)
+}
+
+func TestVisionPageRouting(t *testing.T) {
+	k := &types.Knowledge{ID: "doc", TenantID: 1, KnowledgeBaseID: "kb"}
+	targets := types.SearchTargets{{KnowledgeBaseID: "kb", TenantID: 1, Type: types.SearchTargetTypeKnowledgeBase}}
+	page := &types.Chunk{ID: "c", KnowledgeID: "doc", KnowledgeBaseID: "kb", TenantID: 1, IsEnabled: true,
+		ChunkType: types.ChunkTypeText, SourceLocators: types.SourceLocators{{Page: 1}}}
+	calls := 0
+	tool := NewReadVisionPageTool(&readDocKnowledgeService{docs: map[string]*types.Knowledge{"doc": k}},
+		&visionTestChunkService{repo: &readDocChunkRepo{ordered: []*types.Chunk{page}}}, targets).
+		WithVisionInspector(PageVisionInspectorFunc(func(_ context.Context, req PageVisionRequest) (*PageVisionObservation, error) {
+			calls++
+			return &PageVisionObservation{Page: req.Page, VisionSummary: "图示补识结果"}, nil
+		}))
+	const zh = "甘蔗田间试验使用随机区组设计，所有品种按统一施肥标准管理，成熟期分别测量产量与蔗糖分。"
+	for _, tc := range []struct{ text, class, question, route string }{
+		{zh, "TEXT", "", "readable_text"},
+		{"A and B were compared using a new model of sugarcane growth in controlled field trials.", "TEXT", "", "readable_text"},
+		{"N P K Ca Mg Mn Fe S Cu B Mo Zn " + zh, "TEXT", "", "readable_text"},
+		{"h i id ti Th t i dd thi d b iti ll " + zh, "TEXT", "", "garbled"},
+		{strings.Repeat(zh, 60) + "h i id ti Th t i dd thi d b iti ll", "TEXT", "", "garbled"},
+		{zh, "TEXT", "核对品种编号", "explicit_question"},
+		{zh, "TABLE", "", "visual_class"},
+		{"第十二章", "", "", "sparse"},
+		{zh + "\ue000\ue001\ue002���", "", "", "garbled"},
+	} {
+		page.Content = tc.text
+		k.Metadata = types.JSON(fmt.Sprintf(`{"page_classes":{"1":%q}}`, tc.class))
+		args, err := json.Marshal(ReadVisionPageInput{ID: "doc", Page: 1, Question: tc.question})
+		require.NoError(t, err)
+		before := calls
+		result, err := tool.Execute(WithEvidenceCollection(t.Context()), args)
+		require.NoError(t, err)
+		require.Equal(t, tc.route, result.Data["vision_route"])
+		require.Equal(t, truncateString(tc.text, 2000), result.Data["text_excerpt"])
+		if tc.route == "readable_text" {
+			require.Equal(t, before, calls)
+		} else {
+			require.Equal(t, before+1, calls)
+			last := result.Evidence[len(result.Evidence)-1]
+			require.Equal(t, "1", last.Metadata["page"])
+			require.Equal(t, "图示补识结果", last.Content)
+		}
+	}
 }
 
 func TestVisionAuditReportsCanonicalLegacyRiskMetadata(t *testing.T) {

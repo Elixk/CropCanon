@@ -16,6 +16,7 @@ import (
 const readVisionPageDescription = "" +
 	"Inspect a specific 1-based page of a PDF or document visually during Q&A, " +
 	"especially when the page is classified as GRAPHIC, SCAN, TABLE, or flagged with parse_risk=true. " +
+	"Ordinary readable pages use stored text; supply a question to explicitly verify the page image. " +
 	"Returns the page's visual inspection summary (via VLM when configured) together with stored rendered " +
 	"page images, OCR/caption text, page classification, and ParseRisk diagnostics."
 
@@ -58,21 +59,6 @@ type PageVisionRequest struct {
 	PageClass   string   `json:"page_class,omitempty"`
 	Question    string   `json:"question,omitempty"`
 	ImageURLs   []string `json:"image_urls,omitempty"`
-}
-
-// PageVisionObservation holds the visual reading result for a single page.
-type PageVisionObservation struct {
-	KnowledgeID   string   `json:"knowledge_id"`
-	Title         string   `json:"title,omitempty"`
-	Page          int      `json:"page"`
-	PageClass     string   `json:"page_class,omitempty"`
-	ImageURLs     []string `json:"image_urls,omitempty"`
-	VisionSummary string   `json:"vision_summary"`
-	OCRText       string   `json:"ocr_text,omitempty"`
-	TextExcerpt   string   `json:"text_excerpt,omitempty"`
-	ParseRisk     bool     `json:"parse_risk"`
-	RiskReasons   []string `json:"risk_reasons,omitempty"`
-	Source        string   `json:"source"` // "vlm_inspector" | "stored_page_images" | "page_chunks_fallback"
 }
 
 // PageVisionInspector allows plugging in a live VLM/page-rendering backend.
@@ -277,13 +263,12 @@ func (t *ReadVisionPageTool) Execute(ctx context.Context, args json.RawMessage) 
 		PageClass:   pageClass,
 		ImageURLs:   imageURLs,
 		OCRText:     strings.Join(dedupNonEmpty(ocrParts), "\n"),
-		TextExcerpt: truncateString(strings.Join(textParts, "\n\n"), 2000),
 		ParseRisk:   parseRisk,
 		RiskReasons: riskReasons,
 	}
 
-	// Prefer live VLM page inspector when configured.
-	if t.inspector != nil {
+	route := obs.preparePageText(strings.Join(textParts, "\n\n"), input.Question)
+	if t.inspector != nil && route != "readable_text" {
 		inspected, inspErr := t.inspector.InspectPage(ctx, PageVisionRequest{
 			KnowledgeID: knowledge.ID,
 			TenantID:    tenantID,
@@ -294,19 +279,20 @@ func (t *ReadVisionPageTool) Execute(ctx context.Context, args json.RawMessage) 
 			Question:    strings.TrimSpace(input.Question),
 			ImageURLs:   imageURLs,
 		})
-		if inspErr == nil && inspected != nil && strings.TrimSpace(inspected.VisionSummary) != "" {
+		if inspErr == nil && inspected != nil && (inspected.Page == 0 || inspected.Page == input.Page) &&
+			(inspected.KnowledgeID == "" || inspected.KnowledgeID == knowledge.ID) && strings.TrimSpace(inspected.VisionSummary) != "" {
 			obs.VisionSummary = strings.TrimSpace(inspected.VisionSummary)
 			if len(inspected.ImageURLs) > 0 {
 				obs.ImageURLs = inspected.ImageURLs
 			}
-			if inspected.OCRText != "" {
+			if obs.OCRText == "" && inspected.OCRText != "" {
 				obs.OCRText = inspected.OCRText
 			}
 			if inspected.PageClass != "" {
 				obs.PageClass = inspected.PageClass
 			}
 			obs.Source = "vlm_inspector"
-		} else if inspErr != nil {
+		} else {
 			obs.RiskReasons = append(obs.RiskReasons, "vision_inspector_unavailable")
 		}
 	}
@@ -349,6 +335,9 @@ func (t *ReadVisionPageTool) Execute(ctx context.Context, args json.RawMessage) 
 		fmt.Fprintf(&out, "PageImages: %s\n", strings.Join(obs.ImageURLs, ", "))
 	}
 	fmt.Fprintf(&out, "\nVision Summary:\n%s\n", obs.VisionSummary)
+	if obs.Source == "vlm_inspector" && obs.OCRText != "" {
+		fmt.Fprintf(&out, "\nPage OCR:\n%s\n", truncateString(obs.OCRText, 1200))
+	}
 	if obs.TextExcerpt != "" {
 		fmt.Fprintf(&out, "\nExtracted Page Text:\n%s\n", obs.TextExcerpt)
 	}
@@ -357,7 +346,7 @@ func (t *ReadVisionPageTool) Execute(ctx context.Context, args json.RawMessage) 
 	if collectEvidence(ctx) && obs.Source == "vlm_inspector" && strings.TrimSpace(obs.VisionSummary) != "" {
 		visionContent := strings.TrimSpace(obs.VisionSummary)
 		if ocr := strings.TrimSpace(obs.OCRText); ocr != "" && !strings.Contains(visionContent, ocr) {
-			visionContent = visionContent + "\n\n" + ocr
+			visionContent = visionContent + "\n\nPage OCR:\n" + ocr
 		}
 		evidence = append(evidence, &types.SearchResult{
 			ID:                fmt.Sprintf("vision:%s:p%d", knowledge.ID, input.Page),
@@ -394,6 +383,7 @@ func (t *ReadVisionPageTool) Execute(ctx context.Context, args json.RawMessage) 
 			"parse_risk":     obs.ParseRisk,
 			"risk_reasons":   obs.RiskReasons,
 			"source":         obs.Source,
+			"vision_route":   route,
 		},
 	}, nil
 }
@@ -517,15 +507,4 @@ func firstNonEmptyString(vals ...string) string {
 		}
 	}
 	return ""
-}
-
-func truncateString(s string, maxLen int) string {
-	if maxLen <= 0 {
-		return ""
-	}
-	runes := []rune(s)
-	if len(runes) <= maxLen {
-		return s
-	}
-	return string(runes[:maxLen]) + "..."
 }
