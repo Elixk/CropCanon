@@ -1,6 +1,9 @@
-# CropCanon 前序部署与运维记录索引
+# CropCanon 部署、运维手册与前序记录索引
 
-本目录归档 `CropCanon` 正式建仓二开之前在 `linux5` / `mac2` 集群完成的阶段 0–4 部署、侧车融合实验与三线对比评测记录：
+- **[生产部署、操作与维护手册 (OPERATIONS_AND_MAINTENANCE_MANUAL.md)](OPERATIONS_AND_MAINTENANCE_MANUAL.md)**：现行 `linux5` / `mac2` 双机与 OpenCode Go 架构拓扑、全部服务与端口清单、零触碰禁区、日常操作/巡检/配额管理、备份与真机灾备恢复 SOP 及排障手册。
+- **[二次开发完整记录文档 (../DEVELOPMENT_RECORD.md)](../DEVELOPMENT_RECORD.md)**：基于 WeKnora 的全量 M1–M7 与阶段 2 二次开发模块、源码索引、实测验收指标及剩余边界。
+
+### 前序阶段归档（建仓前阶段 0–4）
 
 - [实机验收清单 (ACCEPTANCE.md)](ACCEPTANCE.md)：阶段 0–4 备份、隔离底座、`mac2` 嵌入/重排服务、侧车融合与三线同口径评测状态。
 - [施工进度与变更台账 (PROGRESS_LOG.md)](PROGRESS_LOG.md)：阶段基线事实、事件时间线与断点恢复锚点。
