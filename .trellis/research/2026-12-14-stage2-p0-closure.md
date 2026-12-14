@@ -45,3 +45,17 @@
 
 - 本地修改/新增的 70 个 Go 业务与测试文件与线上 `r14` 源码副本 `0` 差异；`docreader/parser/pdf_parser.py` 与运行中 `cropcanon-stage-docreader:qa-1213-r8` 哈希完全一致；27 个前端源文件对应线上 `cropcanon-stage-frontend:qa-1212-r7`（且 9 套前端单测 `59/59`、离线 Python 脚本单测 `14/14` 全过）。
 - 已清理临时 `frontend/dist-qa1212r5/` 与 `dist-qa1212r7/` 至回收站，并通过全量 108 文件隐私扫描（0 命中）后完成 5 笔模块化本地提交（`517ccc0e0`..`1b92c019d`，未 `git push`；未跟踪的 `docs/comet/archive/2026-12-01-cropcanon-platform-v1/comet-state.yaml` 保持不提交）。
+
+---
+
+## 5. 续推成果：正式甘蔗书籍 9/9 全覆页码、`sourceloc` 根因修复与全站智能体对齐（`2026-12-14 21:14 CST VERIFIED`）
+
+1. **旧书正式库页码缺口批量补齐**：对已有正式库书籍运行 `book_page_candidates` 并留存 `0600` 回滚记录（`/data/cropcanon-v2/ingest/book-{055,051,058}-formal-v1/`）：
+   - `#55`：补回 `+624` 条切片定位，页码覆盖率由 `62.5%`（`197/315` 页）跃升至 **`94.92%`**（`299/315` 页，`1,742/1,887` 切片）；
+   - `#51`：补回 `+24` 条（`2,119/2,125` 切片 `99.72%`，`444/449` 页）；`#58`：补回 `+7` 条（`1,620/1,625` 切片 `99.69%`，`276/276` 页 `100%`）。
+2. **`#56` 与 `#48` 质量深查及正式晋升（正式 `甘蔗书籍` 7 → 9 本，0 付费 OCR）**：
+   - `#56`（`792a9bc2-a09a-4e89-a33f-e1e714394226`，*Diseases of Sugarcane: Major Diseases*）：`2,206/2,206` 切片与 2048 维向量（`412/412` 页 `100%` 定位），混合大小写瑕疵率仅 `0.018%`，默认模式 3/3 第 1 名（`score 1.0`）；
+   - `#48`（`022c0150-0bc3-476a-8c19-c0fa6c95690e`，*Sugarcane Pests and Diseases*）：`353/353` 切片与 2048 维向量（`189/189` 页 `100%` 定位），瑕疵率 `0.141%`，默认模式 3/3 第 1 名（`score 1.0`）；
+   - 隔离验收库原件均保持 `parse_risk=true` 不动，审计与回滚记录存于 `/data/cropcanon-v2/ingest/book-{056,048}-formal-v1/promotion-audit.json`。
+3. **长书掉页码架构根因修复（`9b9d14972`）**：定位并修复 `internal/sourceloc/remap.go` 的 `RemapBlocks`：未改写行经 `matchLines` + 逐字符全等校验直接保真映射（保留原 `bbox`/`page`），仅对触及图片 URL/表格改写的行在相邻锚点局部窗口内运行 `Align`，彻底杜绝单调 `cursor` 跨页跳越丢定位且零比例插值；在断网 Linux 容器通过 `internal/sourceloc` 29/29、 `internal/cropcanon/agristats` 全套及 `internal/application/service` 跨包 `-race` 回归（待下次发版 `app:qa-1214-r15` 生效）。
+4. **全站默认模型与智能体配置对齐**：备份原配置至 `/data/cropcanon-v2/ingest/agent-settings-backup-20261214.json`（`0600`），将租户 `default-settings`（含原指向断连 `:18190` 的 `utility_model_id`）、默认 `KnowledgeQA` 模型标记以及 `Agronomy Research QA` / `Smart Reasoning` / `ParseRisk Audit Reviewer` 全部统一绑定至当前可用的 `ds-v4.1-flash`（`eb8321f4-...`）与 `mac2` `Qwen3-Reranker-4B`，并开启 `Agronomy Research QA` 的 `data_analysis_enabled=true` 与 `max_completion_tokens=2048`。`VLLM`（`d50e5652-...`）仍指向断连 `:18190`，留待用户选定本地 `mac2:18080` 或外部视觉模型。

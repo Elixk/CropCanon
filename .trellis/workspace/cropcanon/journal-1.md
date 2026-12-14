@@ -59,3 +59,30 @@ Topics: [.trellis/research/2026-12-14-stage2-p0-closure.md](../../research/2026-
 ### Next Steps
 
 - 1) 经用户确认后 git push 本地提交；2) 抽检 #56/#48 关键表格与图版页推进零付费 OCR 正式晋升；3) 推进长书页码定位自动集成至解析管线、科研问答综合评测（需用户确认新模型额度）与 #39/#41 小样本 OCR。
+
+
+## Session 3: 阶段 2 续推：9/9 正式书籍全覆页码、sourceloc 根因修复与全站智能体对齐
+<!-- trellis-session: v=2 fp=8c1cf52d07c66a3f -->
+
+**Date**: 2026-12-14
+**Task**: 阶段 2 续推：9/9 正式书籍全覆页码、sourceloc 根因修复与全站智能体对齐
+**Branch**: `main`
+
+### Summary
+
+补齐 #55(+624)/#51(+24)/#58(+7) 正式库页码，零付费 OCR 正式晋升 #56(412/412页) 与 #48(189/189页) 使正式甘蔗书籍库达 9/9 完成 0 风险；根因修复 internal/sourceloc/remap.go 长书掉页码（29/29 -race 绿灯）；统一对齐租户 default-settings.utility_model_id 与全部 5 个在线智能体至可用 ds-v4.1-flash + mac2 Reranker。
+Topics: [.trellis/research/2026-12-14-stage2-p0-closure.md](../../research/2026-12-14-stage2-p0-closure.md)
+
+### Git Commits
+
+| Hash | Message |
+|------|---------|
+| `9b9d14972` | fix(sourceloc): preserve long-book page locators via exact line pairing and bounded alignment |
+
+### Status
+
+[OK] **Completed**
+
+### Next Steps
+
+- 1) 确认后 git push 本地 8 笔提交并构建上线 app:qa-1214-r15（含 sourceloc 修复）；2) 确认是否补配 VLLM（如 mac2:18080 qwen3.8-27b）及付费模型复测额度；3) 推进 #39/#41 纯扫描件 OCR 试点、历史统计数据替换源及正式端口切流。
