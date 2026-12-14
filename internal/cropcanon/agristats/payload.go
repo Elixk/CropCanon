@@ -86,6 +86,7 @@ type AgriStatsResult struct {
 	Query           string                 `json:"query"`
 	Matched         bool                   `json:"matched"`
 	OutOfRange      bool                   `json:"out_of_range,omitempty"`
+	SourceConflict  bool                   `json:"source_conflict,omitempty"`
 	Scope           TableScope             `json:"scope,omitempty"`
 	Operation       QueryOperation         `json:"operation,omitempty"`
 	Crop            string                 `json:"crop,omitempty"`
@@ -253,6 +254,9 @@ func FormatSummaryMarkdown(res *AgriStatsResult) string {
 	}
 	var b strings.Builder
 
+	if res.SourceConflict {
+		return "本次查询涉及 2021–2022 年全球甘蔗统计表中待复核的总产量或收获面积。原表跨年重复，部分数值与单产不符，暂不提供相关数值、排名或推算结果。可改查 2023 年或使用独立来源。"
+	}
 	if res.OutOfRange {
 		b.WriteString("### 农业统计查询结果（年份超出数据覆盖范围）\n\n")
 		if res.Source.CoverageNote != "" {
@@ -362,6 +366,10 @@ func cropDisplayZH(canonical string) string {
 	switch canonical {
 	case "sugarcane":
 		return "甘蔗"
+	case "sugarbeet":
+		return "甜菜"
+	case "sugar_crops":
+		return "糖料"
 	case "rice":
 		return "水稻"
 	case "wheat":

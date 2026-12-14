@@ -234,19 +234,20 @@ func (e *Engine) Query(ctx context.Context, queryText string) (*AgriStatsResult,
 		return &AgriStatsResult{Query: intent.RawQuery, Matched: false}, nil
 	}
 
-	// Out-of-range year window returns an explicit, honest coverage notice with 0 rows.
-	if plan.OutOfRange {
+	// Never execute a partial ranking or fall through to generation on conflicted data.
+	if plan.OutOfRange || plan.SourceConflict {
 		res := &AgriStatsResult{
-			Query:      intent.RawQuery,
-			Matched:    true,
-			OutOfRange: true,
-			Scope:      intent.Scope,
-			Operation:  intent.Operation,
-			Crop:       intent.Crop,
-			TablesUsed: plan.Source.Tables,
-			JoinPath:   plan.JoinPath,
-			Source:     plan.Source,
-			RowCount:   0,
+			Query:          intent.RawQuery,
+			Matched:        true,
+			OutOfRange:     plan.OutOfRange,
+			SourceConflict: plan.SourceConflict,
+			Scope:          intent.Scope,
+			Operation:      intent.Operation,
+			Crop:           intent.Crop,
+			TablesUsed:     plan.Source.Tables,
+			JoinPath:       plan.JoinPath,
+			Source:         plan.Source,
+			RowCount:       0,
 		}
 		res.SummaryMarkdown = FormatSummaryMarkdown(res)
 		return res, nil

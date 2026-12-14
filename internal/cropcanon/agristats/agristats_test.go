@@ -1060,3 +1060,79 @@ func TestRoutingPrecisionMultiYearCrossScopeAndCSVResilience(t *testing.T) {
 		t.Fatalf("expected nil for N/A and '-' cells, got %+v", dirtyRes.Rows[2])
 	}
 }
+
+func TestSugarbeetAndSugarCropsRoutingAndPriority(t *testing.T) {
+	ctx := context.Background()
+	reg := NewRegistry()
+
+	if err := reg.RegisterTable(TableSpec{
+		Name:         "china_provincial_sugarbeet",
+		DisplayName:  "中国分省甜菜播种面积",
+		Scope:        ScopeChinaProvince,
+		SourceName:   "《中国农村统计年鉴》7-10",
+		SourceFormat: SourceFormatInlineCSV,
+		InlineCSV: strings.Join([]string{
+			"crop,province,year,area_kha",
+			"sugarbeet,内蒙古,2023,65.9",
+			"sugarbeet,新疆,2023,61.6",
+			"sugarbeet,河北,2023,11.9",
+		}, "\n") + "\n",
+		YearMin:      2022,
+		YearMax:      2023,
+		DefaultCrops: []string{"sugarbeet"},
+		Dimensions:   DimensionColumns{Crop: "crop", Province: "province", Year: "year"},
+		Metrics:      map[MetricKind]MetricColumn{MetricArea: {Column: "area_kha", Unit: UnitKHa, Label: "播种面积", Decimals: 2}},
+		Priority:     10,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := reg.RegisterTable(TableSpec{
+		Name:         "china_provincial_sugar_crops",
+		DisplayName:  "中国分省糖料总计播种面积",
+		Scope:        ScopeChinaProvince,
+		SourceName:   "《中国农村统计年鉴》7-10",
+		SourceFormat: SourceFormatInlineCSV,
+		InlineCSV: strings.Join([]string{
+			"crop,province,year,area_kha",
+			"sugar_crops,广西,2023,848.1",
+			"sugar_crops,云南,2023,212.3",
+		}, "\n") + "\n",
+		YearMin:      2022,
+		YearMax:      2023,
+		DefaultCrops: []string{"sugar_crops"},
+		Dimensions:   DimensionColumns{Crop: "crop", Province: "province", Year: "year"},
+		Metrics:      map[MetricKind]MetricColumn{MetricArea: {Column: "area_kha", Unit: UnitKHa, Label: "播种面积", Decimals: 2}},
+		Priority:     10,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	eng, err := NewEngine(reg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = eng.Close() }()
+
+	resBeet, err := eng.Query(ctx, "2023年内蒙古和新疆的甜菜播种面积分别是多少？")
+	if err != nil {
+		t.Fatalf("sugarbeet query failed: %v", err)
+	}
+	if !resBeet.Matched || resBeet.Crop != "sugarbeet" || resBeet.RowCount != 2 {
+		t.Fatalf("expected matched sugarbeet 2 rows, got matched=%v crop=%s count=%d", resBeet.Matched, resBeet.Crop, resBeet.RowCount)
+	}
+
+	resSugar, err := eng.Query(ctx, "2023年广西糖料播种面积是多少？")
+	if err != nil {
+		t.Fatalf("sugar_crops query failed: %v", err)
+	}
+	if !resSugar.Matched || resSugar.Crop != "sugar_crops" || resSugar.RowCount != 1 {
+		t.Fatalf("expected matched sugar_crops 1 row, got matched=%v crop=%s count=%d", resSugar.Matched, resSugar.Crop, resSugar.RowCount)
+	}
+
+	// Ensure "糖料蔗" still resolves to sugarcane (longest-first alias priority)
+	intent := RouteQuery(reg, "2023年广西糖料蔗播种面积是多少？")
+	if intent.Crop != "sugarcane" {
+		t.Fatalf("expected 糖料蔗 to route to sugarcane, got %q", intent.Crop)
+	}
+}
+

@@ -44,6 +44,8 @@ type aliasEntry struct {
 
 var cropDictionary = []aliasEntry{
 	{Canonical: "sugarcane", Aliases: []string{"saccharum officinarum", "sugar cane", "sugarcane", "saccharum", "糖料蔗", "甘蔗", "果蔗", "蔗糖原料"}},
+	{Canonical: "sugarbeet", Aliases: []string{"beta vulgaris", "sugar beet", "sugarbeet", "糖用甜菜", "甜菜"}},
+	{Canonical: "sugar_crops", Aliases: []string{"sugar crops", "sugar crop", "糖料作物", "糖料总计", "糖料"}},
 	{Canonical: "rice", Aliases: []string{"oryza sativa", "paddy rice", "水稻", "稻谷", "籼稻", "粳稻", "rice", "paddy"}},
 	{Canonical: "wheat", Aliases: []string{"triticum aestivum", "winter wheat", "spring wheat", "冬小麦", "春小麦", "小麦", "wheat"}},
 	{Canonical: "maize", Aliases: []string{"zea mays", "maize", "corn", "玉米", "苞米"}},

@@ -24,6 +24,7 @@ type MetricSelect struct {
 // QueryPlan is the deterministic, audited SQL execution plan produced by
 // BuildPlan for a ParsedIntent over a Registry.
 type QueryPlan struct {
+	SourceConflict bool
 	Intent          *ParsedIntent
 	AnchorTable     *TableSpec
 	TablesUsed      []*TableSpec
@@ -119,6 +120,10 @@ func BuildPlan(registry *Registry, intent *ParsedIntent) (*QueryPlan, error) {
 	}
 
 	// Build metric projections (including unit conversions & derived multi-table yield).
+	if conflictsWithCaneSource(plan, metricOwners, intent.Regions) {
+		plan.SourceConflict = true
+		return plan, nil
+	}
 	metricSelects, conversions, err := buildMetricSelects(registry, tableAliases, metricOwners, intent)
 	if err != nil {
 		return nil, err
@@ -775,6 +780,10 @@ func buildCrossScopePlan(registry *Registry, intent *ParsedIntent) (*QueryPlan, 
 		}
 	}
 
+	if conflictsWithCaneSource(plan, ctryOwners, intent.CrossScopeCountries) {
+		plan.SourceConflict = true
+		return plan, nil
+	}
 	// Align target units across both legs so UNION ALL columns share identical units.
 	sharedTargets := make(map[MetricKind]Unit, len(intent.Metrics))
 	for _, kind := range intent.Metrics {
