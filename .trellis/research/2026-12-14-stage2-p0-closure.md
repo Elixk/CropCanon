@@ -59,3 +59,22 @@
    - 隔离验收库原件均保持 `parse_risk=true` 不动，审计与回滚记录存于 `/data/cropcanon-v2/ingest/book-{056,048}-formal-v1/promotion-audit.json`。
 3. **长书掉页码架构根因修复（`9b9d14972`）**：定位并修复 `internal/sourceloc/remap.go` 的 `RemapBlocks`：未改写行经 `matchLines` + 逐字符全等校验直接保真映射（保留原 `bbox`/`page`），仅对触及图片 URL/表格改写的行在相邻锚点局部窗口内运行 `Align`，彻底杜绝单调 `cursor` 跨页跳越丢定位且零比例插值；在断网 Linux 容器通过 `internal/sourceloc` 29/29、 `internal/cropcanon/agristats` 全套及 `internal/application/service` 跨包 `-race` 回归（待下次发版 `app:qa-1214-r15` 生效）。
 4. **全站默认模型与智能体配置对齐**：备份原配置至 `/data/cropcanon-v2/ingest/agent-settings-backup-20261214.json`（`0600`），将租户 `default-settings`（含原指向断连 `:18190` 的 `utility_model_id`）、默认 `KnowledgeQA` 模型标记以及 `Agronomy Research QA` / `Smart Reasoning` / `ParseRisk Audit Reviewer` 全部统一绑定至当前可用的 `ds-v4.1-flash`（`eb8321f4-...`）与 `mac2` `Qwen3-Reranker-4B`，并开启 `Agronomy Research QA` 的 `data_analysis_enabled=true` 与 `max_completion_tokens=2048`。`VLLM`（`d50e5652-...`）仍指向断连 `:18190`，留待用户选定本地 `mac2:18080` 或外部视觉模型。
+
+---
+
+## 6. OpenCode Go 模型驱动落地、`app:qa-1214-r15` 发版与全栈端到端验收（`2026-12-14 22:23 CST VERIFIED`）
+
+1. **代码与协议升级**：
+   - 更新 `internal/models/providers/opencode_go.go` 默认端点为官方现行 `https://opencode.ai/inference/go/openai/v1`（保留 `opencode.ai/zen/go` 兼容识别），并在 `internal/models/providers/cropcanon_providers_test.go` 补充 URL 自动识别测试；断网 Linux 容器通过 `internal/models/providers` 与 `internal/sourceloc` 跨包 `-race` 回归。
+   - 新增版本受控回环中继 `scripts/cropcanon/opencode_relay.py` 与 7 项单元测试 `scripts/cropcanon/test_opencode_relay.py`（7/7 通过）：仅监听 `127.0.0.1:29625`、禁止重定向与外部 URL、严格白名单锁定 `deepseek-v4.1-flash` / `hy4-flash` / `mimo-v2.6-flash`、通过 `urllib.request` 原生遵循宿主系统代理并保留实时 SSE 分块透传、按实测结果保留 `deepseek-v4.1-flash` 的 `reasoning_effort: "none"`（0 思考 token）、5 分钟缓存 `/v1/usage` 配额熔断。
+2. **隔离双机通道与 `app:qa-1214-r15` 上线**：
+   - `mac2` 部署 LaunchAgent `local.cropcanon.opencode-relay`（`0600` 权限，复用现存 OpenCode Go `provider.key`，凭据绝不出 `mac2`；原 `ocr_relay.py` `:29624` 与 `:18181`/`:18182` 零触碰）。
+   - `linux5` 生成专用 `ed25519` 密钥并在 `mac2` `authorized_keys` 强制 `restrict,port-forwarding,command="/usr/bin/false",permitopen="127.0.0.1:29625",from=...`（实测远程命令执行 `rc=1, stdout=0`）；备份 `docker-compose.yml` 至 `docker-compose.yml.bak.pre-opencode-r15` 后上线 `cropcanon-stage-opencode-tunnel`（内网 `http://opencode-tunnel:18195/v1`，未暴露宿主机端口）与离线编译的 `cropcanon-stage-app:qa-1214-r15`（同步上线 `9b9d14972` `sourceloc` 长书页码修复），并执行 `nginx -s reload` 刷新前端上游解析；全部 12 容器 `healthy`、`linux5` 双卡显存 `0 MiB`。
+3. **`19522` 模型矩阵、默认槽位与 9 智能体对齐**：
+   - 备份原配置至 `/data/cropcanon-v2/ingest/models-agents-backup-20261214-r15.json`（`0600`）；
+   - 5 个工作区默认槽位全部落位：`KnowledgeQA` → `deepseek-v4.1-flash`（`cropcanon-e5fa5493947993868cdda1a2e5c4bb85`）、`Utility` → `hy4-flash`（`d2586c1d-c68d-43af-b484-9af0992e7e0c`）、`VLLM` → `hy4-flash`（`d50e5652-cc8e-4ea6-be36-d72c04daca1a`）、`Embedding` → `mac2` `Qwen3-Embedding-8B`、`Rerank` → `mac2` `Qwen3-Reranker-4B`；另登记 `mimo-v2.6-flash`（`bf0a1898-d04b-4723-9b62-c1868e9a6179`）为备选视觉/交叉复核 VLLM，原第三方 `eb8321f4` 保留为非默认备选；
+   - 全部 9 个在线智能体同步完成绑定（`builtin-quick-answer` 绑 `hy4-flash`，`甘蔗科研问答` 与其余科研/推理/统计/审计智能体绑 `deepseek-v4.1-flash` + `mac2` Reranker）。
+4. **全栈实机端到端验收（`VERIFIED`）**：
+   - 模型调试器：`deepseek-v4.1-flash` `3.14s`（`reasoning_len=0`，14 tokens）；`hy4-flash` 标题摘要 `2.60s`（`reasoning_len=0`，62 tokens）；
+   - 真实 PDF 视觉 OCR（`#61` 第 430 页 `Table 3` 渲染 JPEG）：`hy4-flash` VLLM `5.28s` 与 `mimo-v2.6-flash` VLLM `21.15s` 双双精确识别标题及 `≤1.0`、`≥2.2`、`100.0%` 等比较符与阈值；
+   - 在线科研问答流式验收：`甘蔗科研问答`（`deepseek-v4.1-flash`）`7.63s` 跨书引用 `#61` 与 `#56`（`50±0.5°C` 持续 2 小时 / `50°C` 2–3 小时）且后置核验器判定 **`status: "supported"`（3/3 句全过）**；`AgriStats` 2022 冲突拦截 `0.12s`、2023 巴西总产量确定性返回 **`78259 万吨`**（`0.13s`，附 DuckDB SQL）；`Quick Answer`（`hy4-flash`）`2.82s` 流畅返回；临时测试会话全部删除归零，验收结束后 OpenCode Go `rolling/weekly/monthly` 配额仍为 `0% / 0% / 0%`。

@@ -86,3 +86,30 @@ Topics: [.trellis/research/2026-12-14-stage2-p0-closure.md](../../research/2026-
 ### Next Steps
 
 - 1) 确认后 git push 本地 8 笔提交并构建上线 app:qa-1214-r15（含 sourceloc 修复）；2) 确认是否补配 VLLM（如 mac2:18080 qwen3.8-27b）及付费模型复测额度；3) 推进 #39/#41 纯扫描件 OCR 试点、历史统计数据替换源及正式端口切流。
+
+
+## Session 4: OpenCode Go 模型驱动落地、app:qa-1214-r15 发版与全栈端到端验收
+<!-- trellis-session: v=2 fp=5b6f379411473225 -->
+
+**Date**: 2026-12-14
+**Task**: OpenCode Go 模型驱动落地、app:qa-1214-r15 发版与全栈端到端验收
+**Branch**: `main`
+
+### Summary
+
+升级 opencode_go 默认端点至 /inference/go/openai/v1 并新增受控回环中继 opencode_relay.py（7/7 单测）；在 mac2 部署 LaunchAgent（127.0.0.1:29625）及 linux5 强制 command=/usr/bin/false 端口转发容器 opencode-tunnel；离线构建上线 app:qa-1214-r15（同步生效 sourceloc 长书页码修复）；配齐 19522 五大默认槽位与 9 智能体绑定，通过 4 模型调试、#61 第 430 页双视觉 OCR、甘蔗科研问答 3/3 supported 引用核验、AgriStats 2022/2023 及 Quick Answer 实测（测后三档配额仍 0%）。
+Topics: [.trellis/research/2026-12-14-stage2-p0-closure.md](../../research/2026-12-14-stage2-p0-closure.md)
+
+### Git Commits
+
+| Hash | Message |
+|------|---------|
+| `52e3acb0a` | feat(providers,scripts): update OpenCode Go endpoint and add allowlisted loopback relay |
+
+### Status
+
+[OK] **Completed**
+
+### Next Steps
+
+- 按需确认是否 git push 本地 10 笔提交至 origin/main，以及是否开启正式端口 19222 切流或对 #39/#41 开展扫描 OCR 试点。
