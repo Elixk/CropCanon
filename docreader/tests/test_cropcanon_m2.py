@@ -515,6 +515,56 @@ class TestPdfFiveWayRouterAndVlmHalfSplit(unittest.TestCase):
         self.assertIn(3, outcome["failed"])
         self.assertIn("unreadable_scan_page", outcome["failed"][3])
 
+    def test_scan_review_layer_preserves_page_risk_and_image(self):
+        lines = [
+            "Sugarcane varieties showed different responses during irrigation.",
+            "Researchers measured sucrose accumulation throughout September.",
+            "Experimental plots included contrasting fertilizer treatments.",
+            "Harvest measurements confirmed substantial cultivar differences.",
+            "Additional observations compared rainfall patterns across growing seasons.",
+        ]
+        scan = {"image_box": (0, 0, 595, 842), "lines": lines}
+        native = {"lines": ["Field observations from the experimental station."]}
+
+        def parse(pages, **options):
+            return PDFParser(file_name="review.pdf", file_type="pdf", **options).parse_into_text(
+                _build_pdf_without_fitz(pages)
+            )
+
+        doc = parse([native, scan, native, native])
+        self.assertTrue(doc.metadata["parse_risk"])
+        self.assertEqual(doc.metadata["page_classes"]["2"], PAGE_CLASS_SCAN)
+        self.assertEqual(doc.metadata["vlm_recovered_pages"], [])
+        self.assertIn("review_page_2.jpg", doc.content)
+        self.assertTrue(any("vlm_unavailable" in r for r in doc.metadata["risk_reasons"]))
+        review = [b for b in doc.source_blocks if b["locator"].get("transcribed_by") == "embedded_review"]
+        self.assertEqual(len(review), 1)
+        block = review[0]
+        self.assertTrue(block["locator"]["parse_risk"])
+        self.assertEqual(block["locator"]["page"], 2)
+        self.assertIn(lines[0], doc.content[block["start"]:block["end"]])
+
+        mixed = parse([native, scan, native, native, native])
+        self.assertFalse(mixed.metadata["parse_risk"])
+        self.assertNotIn(lines[0], mixed.content)
+        recovered = parse([native, scan], vlm_transcribe_fn=lambda batch: {
+            n: "Verified visual transcription of field measurements and harvest records."
+            for n, _, _ in batch
+        })
+        self.assertEqual(recovered.metadata["vlm_recovered_pages"], [2])
+        self.assertNotIn(lines[0], recovered.content)
+
+    def test_scan_review_rejects_sparse_corrupt_and_repetitive_layers(self):
+        for text in ("Short caption", "broken \ue111\ue112 words " * 40, "Repeated caption. " * 30):
+            self.assertFalse(pdf_parser_mod._usable_scan_review_text(text))
+        self.assertTrue(pdf_parser_mod._usable_scan_review_text(
+            "不同品种的甘蔗生长速度存在差异，试验记录了各地块的降雨量和土壤水分。"
+            "研究人员在成熟期测量蔗茎长度、直径、单茎重量及糖分含量，并按种植时间分组比较。"
+            "收获后按照田间调查编号整理试验数据，结合当地气象观测结果分析产量变化。"
+            "对照组保持常规灌溉水平，其余地块设置不同灌水量，记录叶片生长状况与根系分布情况。"
+            "最终统计各个处理的有效茎数与单位面积产量，分别列出各项指标。"
+        ))
+
     def test_hybrid_pdf_preserves_bbox_tags_references_and_marks_parse_risk(self):
         pdf_bytes = _make_pdf_bytes(
             [

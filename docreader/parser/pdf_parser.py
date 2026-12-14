@@ -830,6 +830,20 @@ def _postprocess_pdf_text(text: str) -> str:
     return text
 
 
+def _usable_scan_review_text(text: str) -> bool:
+    """Screen embedded OCR for human review, never for automatic recovery."""
+    if sum(ch.isalnum() for ch in text) < 150:
+        return False
+    if _detect_garbled_page_text(text)[0] or scan_text_quality(text).parse_risk:
+        return False
+    # A repeated watermark can satisfy a length check. Chinese prose typically
+    # has no word separators, so evaluate character diversity separately.
+    han = re.findall(r"[\u3400-\u9fff]", text)
+    if len(han) >= 100:
+        return len(set(han)) >= 30
+    return _plain_is_well_formed(text) and len(set(text.casefold().split())) >= 15
+
+
 def _char_looks_chart_axis_tick(ch: str) -> bool:
     """Axis tick / numeric chart labels only (not words like ``layer`` in diagrams)."""
     t = ch.strip()
@@ -2967,6 +2981,10 @@ class PDFParser(BaseParser):
         blocks = []
         source_blocks = []
         risk_reasons: list[str] = []
+        unrecovered_ratio = len(scanned_indices) / page_count if page_count else 0.0
+        # Only attach unverified text when the document is already quarantined
+        # by scan coverage. Never change routing or count it as a recovery.
+        quarantine_by_coverage = unrecovered_ratio >= 0.25
         offset = 0
 
         def place(part: str) -> int:
@@ -3005,6 +3023,19 @@ class PDFParser(BaseParser):
                     source_blocks.append(
                         {"start": start, "end": start + len(part), "locator": loc}
                     )
+                    if (
+                        quarantine_by_coverage
+                        and route == PAGE_CLASS_SCAN
+                        and vlm_transcriber is None
+                        and _usable_scan_review_text(texts[i])
+                    ):
+                        review = texts[i].strip()
+                        start = place(review)
+                        source_blocks.append({
+                            "start": start,
+                            "end": start + len(review),
+                            "locator": dict(loc, transcribed_by="embedded_review"),
+                        })
                     detail_parts = list(page_route_reasons.get(i, []))
                     if page_num in vlm_failed:
                         detail_parts.append(vlm_failed[page_num])
@@ -3050,7 +3081,6 @@ class PDFParser(BaseParser):
                 risk_reasons.append(reason)
 
         # Compute overall parse quality score in [0.0, 1.0].
-        unrecovered_ratio = (len(scanned_indices) / page_count) if page_count > 0 else 0.0
         quality_score = max(
             0.0,
             min(1.0, text_quality.quality_score * (1.0 - 0.65 * unrecovered_ratio)),
@@ -3061,7 +3091,7 @@ class PDFParser(BaseParser):
         parse_risk = bool(
             text_quality.parse_risk
             or unrecovered_garbled
-            or unrecovered_ratio >= 0.25
+            or quarantine_by_coverage
             or quality_score < 0.80
         )
 
