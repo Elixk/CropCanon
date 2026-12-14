@@ -58,6 +58,64 @@ async function setup(t: TestContext, translate = (key: string, _params?: unknown
   }
 }
 
+test('loaded parse filters track in-flight transitions without losing failed risk items or counting disabled documents as usable', async t => {
+  const f = await setup(t)
+  f.hook.total.value = 1256
+  f.hook.cardList.value = [
+    { id: 'ok', parse_status: 'completed', enable_status: 'enabled' },
+    { id: 'risk', parse_status: 'failed', metadata: { parse_risk: true } },
+    { id: 'cancelled', parse_status: 'cancelled' },
+    { id: 'pending', parse_status: 'pending' },
+    { id: 'parsing', parse_status: 'processing' },
+    { id: 'finishing', parse_status: 'finalizing' },
+    { id: 'disabled', parse_status: 'completed', enable_status: 'disabled' },
+  ] as any
+  const ids = () => f.vm.displayedCardList.map((doc: any) => doc.id)
+  assert.equal(f.vm.failedDocCount, 1)
+  assert.equal(f.vm.processingDocCount, 3)
+  assert.equal(f.vm.cleanDocCount, 1)
+  f.vm.riskFilterMode = 'processing'
+  assert.deepEqual(ids(), ['pending', 'parsing', 'finishing'])
+  f.hook.cardList.value[4].parse_status = 'failed'
+  assert.deepEqual(ids(), ['pending', 'finishing'])
+  assert.equal(f.vm.processingDocCount, 2)
+  f.vm.riskFilterMode = 'failed'
+  assert.deepEqual(ids(), ['risk', 'parsing'])
+  assert.equal(f.vm.failedDocCount, 2)
+  f.vm.riskFilterMode = 'quarantined'
+  assert.deepEqual(ids(), ['risk'])
+  f.vm.riskFilterMode = 'clean'
+  assert.deepEqual(ids(), ['ok'])
+  f.vm.resetAuditFilters()
+  assert.equal(ids().length, 7)
+})
+
+test('an empty audit filter can request a single additional page without discarding the filter', async t => {
+  const f = await setup(t)
+  f.hook.cardList.value = [
+    { id: 'ok', parse_status: 'completed', enable_status: 'enabled' },
+    { id: 'failed', parse_status: 'failed' },
+    { id: 'pending', parse_status: 'processing' },
+    { id: 'disabled', parse_status: 'completed', enable_status: 'disabled' },
+  ] as any
+  f.hook.total.value = 100
+  f.vm.riskFilterMode = 'quarantined'
+  assert.equal(f.vm.cleanDocCount, 1)
+  assert.equal(f.vm.displayedCardList.length, 0)
+  f.hook.getKnowled.mock.mockImplementation(async () => {
+    f.hook.cardList.value.push({ id: 'risk', parse_status: 'completed', metadata: { parse_risk: 'yes' } } as any)
+  })
+  f.vm.loadNextDocumentPage()
+  f.vm.loadNextDocumentPage()
+  await flush()
+  assert.equal(f.hook.getKnowled.mock.callCount(), 1)
+  assert.equal((f.hook.getKnowled.mock.calls[0].arguments as any)[0].page, 2)
+  assert.equal(f.vm.displayedCardList.length, 1)
+  assert.equal(f.vm.displayedCardList[0].id, 'risk')
+  f.vm.resetAuditFilters()
+  assert.equal(f.vm.displayedCardList.length, 5)
+})
+
 test('batch assistant actions include only explicitly selected IDs and disable single-document comparison', async t => {
   const f = await setup(t, (key, params) => JSON.stringify({ key, params }))
   f.hook.cardList.value = ['selected-a', 'selected-b', 'unselected'].map(id => ({ id, parse_status: 'completed' }))

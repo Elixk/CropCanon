@@ -10,6 +10,7 @@ import {
   PREFLIGHT_DIAGNOSTIC_GUIDES,
   buildPageClassDistribution,
   computeBotanicalGraphLayout,
+  documentRiskMetadata,
   extractDocumentCropSlug,
   filterDocumentsByAuditFilters,
   filterDocumentsByRiskTab,
@@ -195,6 +196,8 @@ describe('cropcanonKnowledgeHelpers — quarantine, crop domain, version & 5-way
   const sampleDocs = [
     {
       id: 'doc-1',
+      parse_status: 'completed',
+      enable_status: 'enabled',
       file_name: '甘蔗宿根矮化病防治技术规程.pdf',
       metadata: JSON.stringify({ crop: 'sugarcane', version_status: 'current' }),
       tags: [],
@@ -261,6 +264,37 @@ describe('cropcanonKnowledgeHelpers — quarantine, crop domain, version & 5-way
       }).map((d) => d.id),
       ['doc-3'],
     )
+  })
+
+  it('counts only completed, enabled, current documents as usable and keeps the rest accessible', () => {
+    const ready = { parse_status: 'completed', enable_status: 'enabled' }
+    const docs = [
+      ready,
+      { ...ready, parse_status: 'failed' },
+      { ...ready, parse_status: 'processing' },
+      { ...ready, enable_status: 'disabled' },
+      { ...ready, metadata: { version_status: 'superseded' } },
+      { ...ready, metadata: { parse_risk: true } },
+      { parse_status: 'completed' },
+    ]
+    assert.deepEqual(filterDocumentsByRiskTab(docs, 'all'), docs)
+    assert.deepEqual(filterDocumentsByRiskTab(docs, 'clean'), [ready])
+    assert.deepEqual(filterDocumentsByAuditFilters(docs, { riskTab: 'clean' }), [ready])
+  })
+
+  it('uses the same risk signal for the badge and filter, preserving explicit false', () => {
+    for (const metadata of [
+      { parse_risk: ' YES ' }, { parse_risk: 1 }, { parse_risk: '1' },
+      { quarantine_tag_id: 'parse_risk', parse_risk: false },
+      { risk_reasons: ['scan'] }, { risk_reasons: '["scan"]' }, { risk_reasons: "['scan']" },
+    ]) {
+      const item = { metadata: JSON.stringify(metadata) }
+      assert.equal(isDocumentQuarantined(item), true)
+      assert.equal(documentRiskMetadata(item).parse_risk, true)
+    }
+    for (const metadata of [{ parse_risk: false, risk_reasons: ['scan'] }, { risk_reasons: '[]' }, { risk_reasons: [' '] }]) {
+      assert.equal(isDocumentQuarantined({ metadata }), false)
+    }
   })
 
   it('matches KB crop domains by slug, Chinese label, English label, or scientific binomial', () => {

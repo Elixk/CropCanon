@@ -1,7 +1,10 @@
 <template>
-  <section class="cc-hero-plate cc-enter" :class="{ 'cc-hero-plate--compact': compact }">
+  <section
+    class="cc-hero-plate cc-enter"
+    :class="{ 'cc-hero-plate--compact': compact, 'cc-hero-plate--panorama': artwork !== 'studio' }"
+  >
     <div class="cc-hero-plate__artwork" aria-hidden="true">
-      <img :src="botanicalPlate" alt="" class="cc-hero-plate__img" />
+      <img :src="plates[artwork]" alt="" class="cc-hero-plate__img" />
       <div class="cc-hero-plate__fade" />
     </div>
     <div class="cc-hero-plate__body">
@@ -17,6 +20,14 @@
 
 <script setup lang="ts">
 import botanicalPlate from '@/assets/cropcanon/botanical-studio-plate.jpg'
+import sugarcanePlate from '@/assets/cropcanon/botanical-sugarcane-node.jpg'
+import grainPlate from '@/assets/cropcanon/botanical-rice-maize.jpg'
+
+const plates = {
+  studio: botanicalPlate,
+  sugarcane: sugarcanePlate,
+  grains: grainPlate,
+}
 
 withDefaults(
   defineProps<{
@@ -24,11 +35,13 @@ withDefaults(
     title: string
     subtitle?: string
     compact?: boolean
+    artwork?: keyof typeof plates
   }>(),
   {
     eyebrow: '',
     subtitle: '',
     compact: false,
+    artwork: 'studio',
   },
 )
 </script>
@@ -65,9 +78,31 @@ withDefaults(
   opacity: 0.9;
 }
 
+.cc-hero-plate--panorama {
+  container: botanical-hero / inline-size;
+
+  .cc-hero-plate__img {
+    display: block;
+    width: auto;
+    max-width: 100%;
+    margin-left: auto;
+  }
+
+  .cc-hero-plate__title,
+  .cc-hero-plate__subtitle {
+    text-wrap: balance;
+  }
+}
+
 :root[theme-mode="dark"] .cc-hero-plate__img {
   opacity: 0.24;
   filter: saturate(0.75) contrast(1.08);
+}
+
+:root[theme-mode="dark"] .cc-hero-plate--panorama .cc-hero-plate__img {
+  opacity: 0.42;
+  filter: invert(1) hue-rotate(180deg) saturate(0.65);
+  mix-blend-mode: screen;
 }
 
 .cc-hero-plate__fade {
@@ -131,6 +166,43 @@ withDefaults(
 @media (max-width: 1024px) {
   .cc-hero-plate__body {
     max-width: 82%;
+  }
+}
+
+@container botanical-hero (width > 640px) {
+  .cc-hero-plate__body {
+    max-width: 66%;
+  }
+
+  .cc-hero-plate__title {
+    font-size: clamp(var(--app-text-3xl), 3.25cqi, var(--app-text-4xl));
+  }
+}
+
+@container botanical-hero (max-width: 640px) {
+  .cc-hero-plate__artwork {
+    inset: 0 0 auto auto;
+    width: 37%;
+    height: clamp(100px, 34cqi, 142px);
+    mask-image: linear-gradient(to bottom, black 50%, transparent);
+  }
+
+  .cc-hero-plate__fade {
+    background: linear-gradient(to right, var(--cc-well-bg), transparent 56%);
+  }
+
+  .cc-hero-plate__body {
+    max-width: 100%;
+  }
+
+  .cc-hero-plate__eyebrow,
+  .cc-hero-plate__title {
+    max-width: 70%;
+    box-sizing: border-box;
+  }
+
+  .cc-hero-plate__title {
+    font-size: clamp(var(--app-text-xl), 6cqi, var(--app-text-3xl));
   }
 }
 </style>

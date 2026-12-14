@@ -2,8 +2,8 @@
   <div class="cc-eval-studio">
     <BotanicalHeroBanner
       eyebrow="CropCanon 评测与长专著蒸馏"
-      title="农学科研基准评测与专著滚动记忆工作台"
-      subtitle="持久化记录双阶证据核验评测轨迹，支持跨版本回归对比与长专著 SHA-256 断点无损蒸馏。"
+      title="农学评测与专著蒸馏"
+      subtitle="比较不同版本的回答与引用，或按章节提炼专著内容。"
       compact
     >
       <template #actions>
@@ -55,7 +55,7 @@
             placeholder="按数据集标识筛选历史记录..."
             class="cc-filter-input"
             @enter="loadRuns"
-            @clear="loadRuns"
+            @clear="clearDatasetFilter"
           />
         </div>
       </section>
@@ -66,7 +66,7 @@
       </div>
 
       <!-- 内联可折叠：发起新评测卡片 -->
-      <section v-if="showLaunchCard" class="cc-launch-card cc-enter">
+      <section v-if="showLaunchCard" ref="launchPanel" class="cc-launch-card cc-enter" tabindex="-1" aria-label="配置评测任务">
         <header class="cc-launch-card__head">
           <div>
             <span class="cc-launch-card__eyebrow">新建基准评测任务</span>
@@ -196,9 +196,9 @@
       <section class="cc-runs-panel">
         <header class="cc-runs-panel__header">
           <div>
-            <h2 class="cc-runs-panel__title cc-serif-title">持久化评测记录与版本对比</h2>
-            <p class="cc-runs-panel__sub">
-              选择任意两次运行分别设为「基线版本」与「目标版本」，一键计算农学指标差值与退化样本。
+            <h2 class="cc-runs-panel__title cc-serif-title">评测记录与版本对比</h2>
+            <p v-if="runs.length >= 2" class="cc-runs-panel__sub">
+              选择基线版本和目标版本，查看指标变化与表现下降的样本。
             </p>
           </div>
 
@@ -244,21 +244,28 @@
           </div>
         </header>
 
-        <!-- 0 记录温和植物学引导空态 -->
-        <div v-if="!runsLoading && runs.length === 0" class="cc-empty-garden">
-          <span class="cc-empty-garden__pill">尚无评测记录</span>
-          <h3 class="cc-empty-garden__title cc-serif-title">开始您的首轮农学基准评测</h3>
-          <p class="cc-empty-garden__desc">
-            先点击上方「导入农学数据集」载入甘蔗文献、综合农学、跨作物防串味或农业统计评测样本，随后选择知识库与对话模型发起持久化评测。
-          </p>
-          <div class="cc-empty-garden__actions">
-            <t-button theme="primary" @click="importModalVisible = true">
-              导入农学数据集
-            </t-button>
-            <t-button variant="outline" @click="showLaunchCard = true">
-              配置评测任务
-            </t-button>
-          </div>
+        <div v-if="emptyHistoryState" class="cc-empty-garden" role="status">
+          <p v-if="emptyHistoryState === 'loading'" class="cc-empty-garden__desc">正在读取评测记录…</p>
+          <template v-else-if="emptyHistoryState === 'error'">
+            <h3 class="cc-empty-garden__title cc-serif-title">未能读取评测记录</h3>
+            <t-button variant="outline" @click="loadRuns">重新加载</t-button>
+          </template>
+          <template v-else-if="emptyHistoryState === 'filtered'">
+            <h3 class="cc-empty-garden__title cc-serif-title">没有匹配的评测记录</h3>
+            <p class="cc-empty-garden__desc">数据集「{{ appliedDatasetFilter }}」下暂无记录。请核对数据集标识，或查看全部记录。</p>
+            <t-button variant="outline" @click="clearDatasetFilter">清除筛选</t-button>
+          </template>
+          <template v-else>
+            <span class="cc-empty-garden__pill">尚无评测记录</span>
+            <h3 class="cc-empty-garden__title cc-serif-title">开始第一次农学评测</h3>
+            <p class="cc-empty-garden__desc">
+              导入包含问题和参考答案的数据集，再选择知识库和模型。已有数据集标识？可以直接配置任务。
+            </p>
+            <div class="cc-empty-garden__actions">
+              <t-button theme="primary" @click="importModalVisible = true">导入农学数据集</t-button>
+              <t-button variant="outline" @click="openLaunchPanel">配置评测任务</t-button>
+            </div>
+          </template>
         </div>
 
         <div v-else class="cc-runs-table-wrap">
@@ -649,7 +656,7 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onMounted, reactive, ref, watch } from 'vue'
+import { computed, nextTick, onMounted, reactive, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { MessagePlugin } from 'tdesign-vue-next'
 import BotanicalHeroBanner from '@/components/cropcanon/BotanicalHeroBanner.vue'
@@ -719,8 +726,12 @@ function switchTab(tab: StudioTab) {
 
 const importModalVisible = ref(false)
 const showLaunchCard = ref(false)
+const launchPanel = ref<HTMLElement | null>(null)
 const resourcesLoading = ref(false)
-const runsLoading = ref(false)
+const runsLoading = ref(true)
+const historyFailed = ref(false)
+const appliedDatasetFilter = ref('')
+let historyRequest = 0
 const startingRun = ref(false)
 const detailLoading = ref(false)
 const comparing = ref(false)
@@ -750,6 +761,12 @@ const launchForm = reactive({
 })
 
 const runs = ref<EvaluationTaskSummary[]>([])
+const emptyHistoryState = computed(() => {
+  if (runs.value.length) return null
+  if (runsLoading.value) return 'loading'
+  if (historyFailed.value) return 'error'
+  return appliedDatasetFilter.value ? 'filtered' : 'first'
+})
 const selectedRunId = ref('')
 const selectedDetail = ref<EvaluationDetail | null>(null)
 const expandedCaseIds = ref<Set<string>>(new Set())
@@ -833,11 +850,19 @@ async function loadSelectResources() {
   }
 }
 
-async function toggleLaunchPanel() {
-  showLaunchCard.value = !showLaunchCard.value
-  if (showLaunchCard.value && knowledgeBases.value.length === 0) {
-    await loadSelectResources()
+function toggleLaunchPanel() {
+  if (showLaunchCard.value) showLaunchCard.value = false
+  else void openLaunchPanel()
+}
+
+async function openLaunchPanel() {
+  showLaunchCard.value = true
+  if (!resourcesLoading.value && (!knowledgeBases.value.length || !chatModels.value.length)) {
+    void loadSelectResources()
   }
+  await nextTick()
+  launchPanel.value?.focus({ preventScroll: true })
+  launchPanel.value?.scrollIntoView({ block: 'start' })
 }
 
 async function loadRunDetail(taskId: string) {
@@ -845,6 +870,7 @@ async function loadRunDetail(taskId: string) {
   detailLoading.value = true
   try {
     const resp = await getEvaluationDetail(taskId)
+    if (selectedRunId.value !== taskId) return
     if (resp?.data) {
       selectedDetail.value = resp.data
       const firstCase = resp.data.case_results?.[0]
@@ -853,6 +879,7 @@ async function loadRunDetail(taskId: string) {
       }
     }
   } catch (err: any) {
+    if (selectedRunId.value !== taskId) return
     bannerNotice.value = {
       tone: 'warning',
       text: err?.message || '读取评测详情失败，请稍后重试。',
@@ -868,11 +895,22 @@ async function selectRun(taskId: string) {
   await loadRunDetail(taskId)
 }
 
+function clearDatasetFilter() {
+  datasetFilter.value = ''
+  return loadRuns()
+}
+
 async function loadRuns() {
+  const request = ++historyRequest
+  const filter = datasetFilter.value.trim()
   runsLoading.value = true
+  historyFailed.value = false
   bannerNotice.value = null
   try {
-    const resp = await listEvaluationRuns(datasetFilter.value.trim())
+    const resp = await listEvaluationRuns(filter)
+    if (request !== historyRequest) return
+    if (!resp?.success || !Array.isArray(resp.data)) throw new Error('未收到有效的评测记录')
+    appliedDatasetFilter.value = filter
     const normalized = normalizeEvaluationRunList(resp?.data)
     runs.value = normalized
 
@@ -891,6 +929,8 @@ async function loadRuns() {
       selectedDetail.value = null
     }
   } catch (err: any) {
+    if (request !== historyRequest) return
+    historyFailed.value = true
     const msg = String(err?.message || '')
     const isUnauth =
       err?.status === 401 ||
@@ -905,7 +945,7 @@ async function loadRuns() {
           : '暂无法获取历史评测记录，请确认已登录工作空间且后端服务在线。',
     }
   } finally {
-    runsLoading.value = false
+    if (request === historyRequest) runsLoading.value = false
   }
 }
 
@@ -920,10 +960,7 @@ function handleDatasetImported(payload: {
 }) {
   launchForm.datasetId = payload.datasetId
   launchForm.datasetFormat = payload.format
-  showLaunchCard.value = true
-  if (knowledgeBases.value.length === 0) {
-    loadSelectResources()
-  }
+  void openLaunchPanel()
 }
 
 async function handleStartRun() {
@@ -1001,6 +1038,8 @@ onMounted(() => {
 
 <style lang="less" scoped>
 .cc-eval-studio {
+  min-width: 0;
+  > * { flex-shrink: 0; }
   flex: 1;
   min-height: 0;
   overflow-y: auto;
@@ -1235,6 +1274,7 @@ onMounted(() => {
 }
 
 .cc-empty-garden__desc {
+  overflow-wrap: anywhere;
   margin: 0;
   max-width: 680px;
   font-size: var(--app-text-base);
@@ -1796,6 +1836,18 @@ onMounted(() => {
   .cc-trace-answers {
     grid-template-columns: 1fr;
   }
+}
+
+@media (max-width: 640px) {
+  .cc-eval-studio { padding: var(--app-space-3); gap: var(--app-space-3); }
+  .cc-studio-tabs { max-width: 100%; flex-wrap: wrap; border-radius: var(--app-radius-lg); }
+  .cc-studio-tabs__pill { padding: 6px 10px; }
+  .cc-action-bar__right, .cc-filter-input { width: 100%; min-width: 0; }
+  .cc-launch-card, .cc-runs-panel, .cc-empty-garden { padding: var(--app-space-3); }
+  .cc-launch-grid { grid-template-columns: minmax(0, 1fr); }
+  .cc-launch-card__foot { flex-wrap: wrap; }
+  .cc-empty-garden__actions { width: 100%; }
+  .cc-empty-garden__actions > * { flex: 1 1 9rem; }
 }
 
 @media (prefers-reduced-motion: reduce) {

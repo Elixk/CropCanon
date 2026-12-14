@@ -46,6 +46,18 @@ const route = useRoute();
 const router = useRouter();
 const commandPaletteStore = useCommandPaletteStore();
 const uiStore = useUIStore();
+// Narrow screens start with the compact rail. Do not persist a viewport
+// change as the user's desktop preference.
+const compactViewport = window.matchMedia('(max-width: 720px)');
+let desktopCollapsed = uiStore.sidebarCollapsed;
+function syncViewportRail() {
+    if (compactViewport.matches) {
+        desktopCollapsed = uiStore.sidebarCollapsed;
+        uiStore.sidebarCollapsed = true;
+    } else {
+        uiStore.sidebarCollapsed = desktopCollapsed;
+    }
+}
 let ismask = ref(false)
 const { t } = useI18n();
 
@@ -200,6 +212,8 @@ const handleGlobalDrop = async (event: DragEvent) => {
 
 // 组件挂载时添加全局事件监听器
 onMounted(() => {
+    if (compactViewport.matches) syncViewportRail();
+    compactViewport.addEventListener('change', syncViewportRail);
     document.addEventListener('dragenter', handleGlobalDragEnter, true);
     document.addEventListener('dragover', handleGlobalDragOver, true);
     document.addEventListener('dragleave', handleGlobalDragLeave, true);
@@ -235,6 +249,8 @@ function maybeOpenCmdkFromRoute() {
 
 // 组件卸载时移除全局事件监听器
 onUnmounted(() => {
+    compactViewport.removeEventListener('change', syncViewportRail);
+    if (compactViewport.matches) uiStore.sidebarCollapsed = desktopCollapsed;
     document.removeEventListener('dragenter', handleGlobalDragEnter, true);
     document.removeEventListener('dragover', handleGlobalDragOver, true);
     document.removeEventListener('dragleave', handleGlobalDragLeave, true);
@@ -256,7 +272,7 @@ onUnmounted(() => {
     align-items: stretch;
     width: 100%;
     height: 100%;
-    min-width: 600px;
+    min-width: 0;
     min-height: 0;
     box-sizing: border-box;
     padding: var(--app-space-3);
@@ -282,6 +298,15 @@ onUnmounted(() => {
     .main {
         padding: var(--app-space-2);
         gap: var(--app-space-2);
+    }
+}
+
+@media (max-width: 720px) {
+    .main > .aside_box:not(.aside_box--collapsed) {
+        position: absolute;
+        z-index: 30;
+        max-width: calc(100% - 2 * var(--app-space-2));
+        height: calc(100% - 2 * var(--app-space-2));
     }
 }
 

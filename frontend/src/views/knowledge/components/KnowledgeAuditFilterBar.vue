@@ -1,19 +1,22 @@
 <template>
   <div class="cc-audit-panel cc-enter" role="region" aria-label="文献解析质检与隔离审计筛选栏">
-    <div class="cc-audit-kpis" aria-label="知识库典藏核心统计">
+    <div v-if="canLoadMore" class="cc-audit-scope">
+      <span>统计与筛选仅限已加载的文献</span>
+      <t-button variant="text" size="small" :loading="loadingMore" @click="emit('load-more')">加载下一页</t-button>
+    </div>
+    <div class="cc-audit-kpis" aria-label="已加载文献统计">
       <div class="cc-audit-kpi">
-        <span class="cc-audit-kpi__label">典藏文献总计</span>
+        <span class="cc-audit-kpi__label">已加载文献</span>
         <strong class="cc-audit-kpi__value cc-tabular">{{ totalCount }}</strong>
       </div>
       <div class="cc-audit-kpi cc-audit-kpi--clean">
-        <span class="cc-audit-kpi__label">质检通过可用</span>
+        <span class="cc-audit-kpi__label">可用文献</span>
         <strong class="cc-audit-kpi__value cc-tabular">{{ cleanCount }}</strong>
       </div>
       <div class="cc-audit-kpi" :class="{ 'cc-audit-kpi--risk': quarantinedCount > 0 }">
-        <span class="cc-audit-kpi__label">隔离复核 / 已废止</span>
+        <span class="cc-audit-kpi__label">风险隔离</span>
         <strong class="cc-audit-kpi__value cc-tabular">
           {{ quarantinedCount }}
-          <span v-if="supersededCount > 0" class="cc-audit-kpi__sub">· 旧版 {{ supersededCount }}</span>
         </strong>
       </div>
     </div>
@@ -21,37 +24,17 @@
     <div class="cc-audit-bar">
       <div class="cc-audit-bar__tabs" role="tablist" aria-label="文献质检状态筛选">
         <button
+          v-for="tab in statusTabs"
+          :key="tab.key"
           type="button"
           role="tab"
           class="cc-audit-tab cc-pressable"
-          :class="{ 'is-active': modelValue === 'all' }"
-          :aria-selected="modelValue === 'all'"
-          @click="emit('update:modelValue', 'all')"
+          :class="{ 'is-active': modelValue === tab.key, 'cc-audit-tab--risk': tab.key === 'quarantined' || tab.key === 'failed' }"
+          :aria-selected="modelValue === tab.key"
+          @click="emit('update:modelValue', tab.key)"
         >
-          <span>全部文献</span>
-          <span class="cc-audit-tab__count cc-tabular">{{ totalCount }}</span>
-        </button>
-        <button
-          type="button"
-          role="tab"
-          class="cc-audit-tab cc-pressable"
-          :class="{ 'is-active': modelValue === 'clean' }"
-          :aria-selected="modelValue === 'clean'"
-          @click="emit('update:modelValue', 'clean')"
-        >
-          <span>仅正常文献</span>
-          <span class="cc-audit-tab__count cc-tabular">{{ cleanCount }}</span>
-        </button>
-        <button
-          type="button"
-          role="tab"
-          class="cc-audit-tab cc-audit-tab--risk cc-pressable"
-          :class="{ 'is-active': modelValue === 'quarantined' }"
-          :aria-selected="modelValue === 'quarantined'"
-          @click="emit('update:modelValue', 'quarantined')"
-        >
-          <span>仅风险隔离件</span>
-          <span class="cc-audit-tab__count cc-tabular">{{ quarantinedCount }}</span>
+          <span>{{ tab.label }}</span>
+          <span class="cc-audit-tab__count cc-tabular">{{ tab.count }}</span>
         </button>
       </div>
 
@@ -134,6 +117,7 @@
 </template>
 
 <script setup lang="ts">
+import { computed } from 'vue'
 import { useCropCanonStore } from '@/stores/cropcanon'
 import {
   CROPCANON_DOMAINS,
@@ -141,12 +125,16 @@ import {
   type DocumentVersionFilterTab,
 } from './cropcanonKnowledgeHelpers'
 
-withDefaults(
+const props = withDefaults(
   defineProps<{
     modelValue: DocumentRiskFilterTab
     totalCount: number
+    canLoadMore: boolean
+    loadingMore: boolean
     cleanCount: number
     quarantinedCount: number
+    failedCount: number
+    processingCount: number
     supersededCount?: number
     versionStatus?: DocumentVersionFilterTab
     cropSlug?: string
@@ -160,7 +148,16 @@ withDefaults(
   },
 )
 
+const statusTabs = computed(() => [
+  { key: 'all', label: '全部文献', count: props.totalCount },
+  { key: 'clean', label: '仅可用文献', count: props.cleanCount },
+  { key: 'quarantined', label: '仅风险隔离件', count: props.quarantinedCount },
+  { key: 'failed', label: '解析失败', count: props.failedCount },
+  { key: 'processing', label: '处理中', count: props.processingCount },
+] as const)
+
 const emit = defineEmits<{
+  (e: 'load-more'): void
   (e: 'update:modelValue', value: DocumentRiskFilterTab): void
   (e: 'update:versionStatus', value: DocumentVersionFilterTab): void
   (e: 'update:cropSlug', value: string): void
@@ -179,6 +176,15 @@ function onAuditToggle(val: string | number | boolean) {
   flex-direction: column;
   gap: var(--app-space-2);
   margin-bottom: var(--app-space-3);
+}
+
+.cc-audit-scope {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--app-space-2);
+  font-size: var(--app-text-xs);
+  color: var(--cc-ink-2);
 }
 
 .cc-audit-kpis {
@@ -225,13 +231,6 @@ function onAuditToggle(val: string | number | boolean) {
 
 .cc-audit-kpi--risk .cc-audit-kpi__value {
   color: var(--cc-terracotta-ink);
-}
-
-.cc-audit-kpi__sub {
-  margin-left: var(--app-space-1);
-  font-size: var(--app-text-2xs);
-  font-weight: 500;
-  color: var(--cc-ochre-ink);
 }
 
 .cc-audit-bar {

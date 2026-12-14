@@ -2,6 +2,7 @@
     <div class="dialogue-wrap">
         <div class="dialogue-answers">
             <BotanicalHeroBanner
+                artwork="sugarcane"
                 eyebrow="CropCanon · 农学科研与多作物知识工作台"
                 title="以可核验证据与确定性统计驱动农学研究"
                 subtitle="支持十大作物领域自动路由、SAG2 多跳子图推理、双阶数值引文核验与 DuckDB 统计引擎确定性查询。"
@@ -14,6 +15,7 @@
                         :key="agent.id"
                         type="button"
                         class="cc-agent-chip cc-pressable"
+                        :aria-pressed="settingsStore.selectedAgentId === agent.id"
                         :class="{
                             'is-active': settingsStore.selectedAgentId === agent.id,
                             'is-audit': agent.id === 'builtin-cropcanon-parserisk-audit' && settingsStore.selectedAgentId === agent.id,
@@ -414,13 +416,17 @@ async function openProjectDir() {
     flex: 1;
     display: flex;
     justify-content: center;
-    align-items: center;
+    align-items: flex-start;
+    min-height: 0;
     padding: var(--app-space-6) var(--app-space-5);
     box-sizing: border-box;
     overflow-y: auto;
 }
 
 .dialogue-answers {
+    // Auto margins center short content, but collapse to zero when it overflows.
+    margin-block: auto;
+    min-width: 0;
     display: flex;
     flex-flow: column;
     align-items: stretch;
@@ -440,6 +446,7 @@ async function openProjectDir() {
 }
 
 .cc-agent-chip {
+    --wails-draggable: no-drag;
     display: inline-flex;
     align-items: center;
     gap: 6px;

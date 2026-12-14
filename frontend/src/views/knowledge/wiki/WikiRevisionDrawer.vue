@@ -268,12 +268,17 @@ const diffSections = computed(() => {
   return diffWikiRevision(diffPair.value.from, diffPair.value.to)
 })
 
+// Version numbers are only meaningful within one page in one knowledge base.
+let historyEpoch = 0
+let pageEpoch = 0
 watch(
-  () => [props.visible, props.slug] as const,
-  ([visible]) => {
-    if (visible && props.slug) {
-      resetAndLoad()
+  () => [props.visible, props.kbId, props.slug] as const,
+  ([, kbId, slug], [, oldKbId, oldSlug]) => {
+    if (kbId !== oldKbId || slug !== oldSlug) {
+      pageEpoch++
+      reverting.value = false
     }
+    resetAndLoad()
   },
 )
 
@@ -326,15 +331,16 @@ async function loadVersionSnapshot(version: number): Promise<WikiRevisionSnapsho
   }
   const cached = snapshotCache.get(version)
   if (cached !== undefined) return cached
+  const epoch = historyEpoch
   try {
     const res = await getWikiRevision(props.kbId, props.slug, version)
     const data = (res as any).data || (res as any)
     const snap = snapshotFromRevisionData(data, data.content || '')
-    snapshotCache.set(version, snap)
+    if (epoch === historyEpoch) snapshotCache.set(version, snap)
     return snap
   } catch (e: any) {
     if (e?.status === 404) {
-      snapshotCache.set(version, null)
+      if (epoch === historyEpoch) snapshotCache.set(version, null)
       return null
     }
     throw e
@@ -410,10 +416,12 @@ async function loadDiffPair() {
 }
 
 function resetAndLoad() {
+  historyEpoch++
   detailRequestSeq++
   diffRequestSeq++
   snapshotCache.clear()
   revisions.value = []
+  loadingList.value = false
   total.value = 0
   selectedVersion.value = props.currentPage?.version ?? null
   selectedRevision.value = null
@@ -423,14 +431,17 @@ function resetAndLoad() {
   diffLoading.value = false
   snapshotMissing.value = false
   viewMode.value = 'incremental'
+  if (!props.visible || !props.kbId || !props.slug) return
   loadList(0)
   void loadDiffPair()
 }
 
 async function loadList(offset: number) {
+  const epoch = historyEpoch
   loadingList.value = true
   try {
     const res = await listWikiRevisions(props.kbId, props.slug, { limit: PAGE_SIZE, offset })
+    if (epoch !== historyEpoch) return
     const data = (res as any).data || (res as any)
     const items: WikiPageRevision[] = data.revisions || []
     if (offset === 0) {
@@ -444,9 +455,10 @@ async function loadList(offset: number) {
     }
     total.value = data.total ?? revisions.value.length
   } catch (e: any) {
+    if (epoch !== historyEpoch) return
     MessagePlugin.error(e?.message || t('knowledgeEditor.wikiBrowser.revisionLoadFailed'))
   } finally {
-    loadingList.value = false
+    if (epoch === historyEpoch) loadingList.value = false
   }
 }
 
@@ -496,20 +508,24 @@ async function selectRevision(rev: WikiPageRevision) {
 }
 
 async function doRevert() {
-  if (!selectedRevision.value) return
+  if (!selectedRevision.value || reverting.value) return
+  const epoch = pageEpoch
+  const version = selectedRevision.value.version
   reverting.value = true
   try {
-    const res = await revertWikiPage(props.kbId, props.slug, selectedRevision.value.version)
+    const res = await revertWikiPage(props.kbId, props.slug, version)
+    if (epoch !== pageEpoch) return
     const updated = ((res as any).data || (res as any)) as WikiPage
-    MessagePlugin.success(t('knowledgeEditor.wikiBrowser.revertSuccess', { ver: selectedRevision.value.version }))
+    MessagePlugin.success(t('knowledgeEditor.wikiBrowser.revertSuccess', { ver: version }))
     emit('reverted', updated)
     // Stay open: reload so the just-created snapshot of the pre-revert
     // version shows up and the "current" entry reflects the new version.
     resetAndLoad()
   } catch (e: any) {
+    if (epoch !== pageEpoch) return
     MessagePlugin.error(e?.message || t('knowledgeEditor.wikiBrowser.revertFailed'))
   } finally {
-    reverting.value = false
+    if (epoch === pageEpoch) reverting.value = false
   }
 }
 

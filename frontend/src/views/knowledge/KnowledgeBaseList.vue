@@ -30,6 +30,7 @@
       <div class="cc-kb-studio-head">
         <BotanicalHeroBanner
           compact
+          artwork="grains"
           eyebrow="CROPCANON · 农学文献典藏"
           title="作物典藏与解析质检工作台"
           subtitle="按作物域统筹品种选育专著、农艺技术规程与多点品比报告，对扫描乱码件执行数据库级隔离复核。"
@@ -50,6 +51,11 @@
                   {{ cropCanonAuditMode ? '审计复核开启' : '默认隔离生效' }}
                 </strong>
               </div>
+              <OperationsPanel
+                v-if="authStore.hasRole('owner') && authStore.effectiveTenantId"
+                :key="authStore.effectiveTenantId"
+                :tenant-id="authStore.effectiveTenantId"
+              />
             </div>
           </template>
         </BotanicalHeroBanner>
@@ -83,14 +89,10 @@
       </div>
 
       <div class="kb-list-main">
-        <EmptyState v-if="selectedCropFilter && !(loading || spaceKbsLoading) && visibleResultCount === 0" icon="search"
-          title="当前作物域暂无匹配知识库"
-          description="可在知识库标题或简介中标注对应作物名称，或切换回全部作物浏览完整典藏。">
-          <t-button variant="outline" @click="selectCropFilter('')">查看全部作物</t-button>
-        </EmptyState>
-        <EmptyState v-if="keyword.trim() && !(loading || spaceKbsLoading) && visibleResultCount === 0" icon="search"
-          :title="$t('common.noResult')">
-          <t-button variant="outline" @click="keyword = ''">{{ $t('common.clear') }}</t-button>
+        <EmptyState v-if="(selectedCropFilter || keyword.trim()) && !(loading || spaceKbsLoading) && visibleResultCount === 0"
+          icon="search" :title="selectedCropFilter ? '当前作物暂无匹配知识库' : $t('common.noResult')">
+          <t-button v-if="keyword.trim()" variant="outline" @click="keyword = ''">{{ $t('common.clear') }}</t-button>
+          <t-button v-if="selectedCropFilter" variant="outline" @click="selectCropFilter('')">查看全部作物</t-button>
         </EmptyState>
         <!-- Creator identity is shown by the section header or card badge, so
              a dedicated horizontal switch added more noise than signal.
@@ -809,6 +811,7 @@ import {
   type ResourceSortValue,
 } from '@/utils/resourceSorting'
 import BotanicalHeroBanner from '@/components/cropcanon/BotanicalHeroBanner.vue'
+import OperationsPanel from '@/components/cropcanon/OperationsPanel.vue'
 import {
   CROPCANON_DOMAINS,
   inferKbCropSlugs,
@@ -2170,6 +2173,30 @@ watch(keyword, () => { collapsedKbSections.value = new Set() })
 }
 
 .resource-list-header();
+
+// Keep the cards reachable even when the heading and filters fill the viewport.
+@media (max-width: 1200px), (max-height: 820px) {
+  .kb-list-content {
+    overflow-y: auto;
+
+    > * { flex-shrink: 0; }
+  }
+
+  .kb-list-main {
+    flex: none;
+    overflow: visible;
+  }
+
+  .cc-kb-kpi {
+    flex: 1 0 auto;
+    min-width: 0;
+  }
+
+  .kb-list-main :deep(.wk-empty-state__actions) {
+    flex-wrap: wrap;
+    justify-content: center;
+  }
+}
 
 </style>
 

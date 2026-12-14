@@ -145,13 +145,22 @@
           </template>
         </div>
 
-        <div v-if="!graphReady" class="wiki-reader-empty wiki-graph-empty">
-          <t-loading v-if="graphLoading" />
-          <div v-else class="wiki-empty-icon">
-            <t-icon name="chart-bubble" size="48px" />
-          </div>
-          <p class="wiki-empty-desc">{{ graphLoading ? $t('knowledgeEditor.wikiBrowser.graphEmpty') :
-            $t('knowledgeEditor.wikiBrowser.graphNoData') }}</p>
+        <div v-if="!graphReady" class="wiki-graph-empty" role="status">
+          <t-loading v-if="graphLoading" :text="$t('knowledgeEditor.wikiBrowser.graphEmpty')" />
+          <BotanicalHeroBanner v-else compact artwork="sugarcane" eyebrow="Wiki"
+            :title="graphLoadFailed ? $t('common.operationFailed') : graphFiltered || graphMode === 'ego'
+              ? $t('knowledgeEditor.wikiBrowser.searchNoResults') : $t('common.noData')"
+            :subtitle="!graphLoadFailed && !graphFiltered && graphMode === 'overview'
+              ? $t('knowledgeEditor.wikiBrowser.graphNoData') : ''">
+            <template #actions>
+              <t-button v-if="graphLoadFailed" @click="loadGraph">{{ $t('common.retry') }}</t-button>
+              <t-button v-else-if="graphFiltered" @click="showAllGraphTypes">{{ $t('knowledgeBase.clearFilters') }}</t-button>
+              <t-button v-else-if="graphMode === 'ego'" @click="loadGraph">
+                {{ $t('knowledgeEditor.wikiBrowser.backToOverview') }}
+              </t-button>
+              <t-button v-else variant="outline" @click="loadGraph">{{ $t('common.refresh') }}</t-button>
+            </template>
+          </BotanicalHeroBanner>
         </div>
 
         <!-- Graph page detail drawer -->
@@ -849,6 +858,7 @@ import type { ProtectedFileAccessContext } from '@/utils/protectedFileAccess'
 import picturePreview from '@/components/picture-preview.vue'
 import WikiFolderActions from './WikiFolderActions.vue'
 import WikiRevisionDrawer from './WikiRevisionDrawer.vue'
+import BotanicalHeroBanner from '@/components/cropcanon/BotanicalHeroBanner.vue'
 import WikiLintPanel from '@/components/cropcanon/WikiLintPanel.vue'
 import {
   expandedWikiDirectoryPaths,
@@ -1075,6 +1085,7 @@ const drawerBodyRef = ref<HTMLElement | null>(null)
 const loading = ref(false)
 const graphLoading = ref(false)
 const graphReady = ref(false)
+const graphLoadFailed = ref(false)
 // Search and type filters must survive an empty or failed render, otherwise
 // the user has no way to leave that state.
 const graphControlsVisible = computed(() => graphReady.value || (!graphLoading.value && graphData.value !== null))
@@ -1096,7 +1107,9 @@ function toggleUnlinkedNodes() {
 }
 
 // Graph filtering
-const graphFilterTypes = ref<Set<string>>(new Set(['summary', 'entity', 'concept', 'synthesis', 'comparison', 'index']))
+const allGraphTypes = ['summary', 'entity', 'concept', 'synthesis', 'comparison', 'index']
+const graphFilterTypes = ref(new Set(allGraphTypes))
+const graphFiltered = computed(() => !allGraphTypes.every(type => graphFilterTypes.value.has(type)))
 
 // Graph slicing state. The backend caps an overview fetch at 500 nodes —
 // tens-of-thousands-page wikis would otherwise crash the browser trying to
@@ -3288,11 +3301,12 @@ async function refreshSelectedPage() {
 // there (empty == no filter == return everything, the opposite of what
 // the user meant).
 function graphFilterTypesToArray(): string[] | undefined {
-  const all = ['summary', 'entity', 'concept', 'synthesis', 'comparison', 'index']
-  if (all.every(t => graphFilterTypes.value.has(t))) {
-    return undefined
-  }
-  return Array.from(graphFilterTypes.value)
+  return graphFiltered.value ? Array.from(graphFilterTypes.value) : undefined
+}
+
+function showAllGraphTypes() {
+  graphFilterTypes.value = new Set(allGraphTypes)
+  return graphMode.value === 'ego' && graphCenter.value ? loadEgoGraph(graphCenter.value) : loadGraph()
 }
 
 function graphFilterSelectsNothing(): boolean {
@@ -3300,6 +3314,7 @@ function graphFilterSelectsNothing(): boolean {
 }
 
 async function loadGraph() {
+  graphLoadFailed.value = false
   graphLoading.value = true
   graphReady.value = false
   graphMode.value = 'overview'
@@ -3339,6 +3354,7 @@ async function loadGraph() {
       }, 300)
     }
   } catch (e) {
+    graphLoadFailed.value = true
     console.error('Failed to load graph:', e)
   } finally {
     graphLoading.value = false
@@ -3352,6 +3368,7 @@ async function loadGraph() {
 // loadGraph() again.
 async function loadEgoGraph(slug: string, depth = GRAPH_EGO_DEFAULT_DEPTH) {
   if (!slug) return
+  graphLoadFailed.value = false
   showUnlinkedNodes.value = true
   graphLoading.value = true
   graphReady.value = false
@@ -3390,6 +3407,7 @@ async function loadEgoGraph(slug: string, depth = GRAPH_EGO_DEFAULT_DEPTH) {
     // Keep showing the previous graph; the caller still opens the page.
     await nextTick()
     renderGraph()
+    graphLoadFailed.value = !graphReady.value
   } finally {
     graphLoading.value = false
   }
@@ -6596,12 +6614,23 @@ span.graph-focus-name {
 
 .wiki-graph-empty {
   position: absolute;
-  top: 0;
-  left: 0;
-  width: 100%;
-  height: 100%;
+  inset: 0;
+  display: flex;
+  overflow: auto;
+  padding: clamp(12px, 3vw, 36px);
   z-index: 20;
   background: var(--td-bg-color-container);
+
+  > * {
+    margin: auto;
+  }
+
+  .cc-hero-plate {
+    width: min(100%, 720px);
+    box-sizing: border-box;
+    flex-shrink: 0;
+    overflow-wrap: anywhere;
+  }
 }
 
 .wiki-graph-help-trigger .help-glyph-icon {

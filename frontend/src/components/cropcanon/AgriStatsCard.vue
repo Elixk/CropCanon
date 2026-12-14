@@ -159,18 +159,19 @@
 
             <!-- 柱状模式：成对或单柱 -->
             <template v-if="!isLineMode || chartPoints.length < 2">
-              <rect
-                v-for="(val, sIdx) in pt.values"
-                :key="`bar-${pIdx}-${val.field}`"
-                :x="barX(pIdx, sIdx, pt.values.length)"
-                :y="val.y"
-                :width="barWidth(pt.values.length)"
-                :height="Math.max(3, plotBottom - val.y)"
-                rx="5"
-                class="cc-svg-bar"
-                :class="`is-series-${sIdx}`"
-                :style="{ animationDelay: `${pIdx * 32 + sIdx * 40}ms` }"
-              />
+              <template v-for="(val, sIdx) in pt.values" :key="val.field">
+                <rect
+                  v-if="val.y !== null"
+                  :x="barX(pIdx, sIdx, pt.values.length)"
+                  :y="val.y"
+                  :width="barWidth(pt.values.length)"
+                  :height="Math.max(3, plotBottom - val.y)"
+                  rx="5"
+                  class="cc-svg-bar"
+                  :class="`is-series-${sIdx}`"
+                  :style="{ animationDelay: `${pIdx * 32 + sIdx * 40}ms` }"
+                />
+              </template>
             </template>
 
             <!-- 折线模式圆点 -->
@@ -183,15 +184,16 @@
                 :y2="plotBottom"
                 class="cc-svg-cursor"
               />
-              <circle
-                v-for="(val, sIdx) in pt.values"
-                :key="`dot-${pIdx}-${val.field}`"
-                :cx="groupCenterX(pIdx)"
-                :cy="val.y"
-                :r="activeIndex === pIdx ? 5.5 : 4"
-                class="cc-svg-dot"
-                :class="`is-series-${sIdx}`"
-              />
+              <template v-for="(val, sIdx) in pt.values" :key="val.field">
+                <circle
+                  v-if="val.y !== null"
+                  :cx="groupCenterX(pIdx)"
+                  :cy="val.y"
+                  :r="activeIndex === pIdx ? 5.5 : 4"
+                  class="cc-svg-dot"
+                  :class="`is-series-${sIdx}`"
+                />
+              </template>
             </template>
 
             <!-- X 轴标签 -->
@@ -466,9 +468,15 @@ function toggleAreaUnit() {
   activeAreaUnit.value = activeAreaUnit.value === 'kha' ? 'wan_mu' : 'kha'
 }
 
+// Number(null) and Number(' ') are zero, but neither is an observation.
+function metricNumber(raw: unknown): number {
+  if (typeof raw === 'number') return raw
+  return typeof raw === 'string' && raw.trim() ? Number(raw) : NaN
+}
+
 function convertNumericByUnit(raw: unknown, rawUnit?: string): { value: number | null; unit: string } {
   const baseUnit = String(rawUnit || '').trim()
-  const num = typeof raw === 'number' ? raw : raw !== null && raw !== undefined && raw !== '' ? Number(raw) : NaN
+  const num = metricNumber(raw)
   const yieldKind = detectYieldKind(baseUnit)
   if (yieldKind) {
     const target = activeYieldUnit.value
@@ -629,7 +637,7 @@ const unitConversionNotes = computed<string[]>(() => {
 })
 
 function formatNumeric(val: unknown, isInteger = false): string {
-  const n = typeof val === 'number' ? val : Number(val)
+  const n = metricNumber(val)
   if (!Number.isFinite(n)) return '—'
   if (isInteger || (Math.abs(n) >= 1 && Math.abs(n - Math.round(n)) < 1e-6)) {
     return Math.round(n).toLocaleString('zh-CN')
@@ -704,7 +712,7 @@ const heroKpis = computed<HeroKpiItem[]>(() => {
   if (metrics.length >= 2) {
     return metrics.slice(0, 3).map((col) => {
       const valid = rows
-        .map((r) => ({ row: r, val: Number(r[col.key]) }))
+        .map((r) => ({ row: r, val: metricNumber(r[col.key]) }))
         .filter((item) => Number.isFinite(item.val))
       if (valid.length === 0) {
         return { key: col.key, label: col.label, valueText: '—', unit: col.activeUnit, caption: '' }
@@ -712,7 +720,7 @@ const heroKpis = computed<HeroKpiItem[]>(() => {
       if (props.agristats.operation === 'trend') {
         const latest = valid[valid.length - 1]
         const first = valid[0]
-        const pct = first.val !== 0 ? ((latest.val - first.val) / Math.abs(first.val)) * 100 : null
+        const pct = valid.length > 1 && first.val !== 0 ? ((latest.val - first.val) / Math.abs(first.val)) * 100 : null
         const deltaCaption =
           pct !== null ? `较 ${rowLabel(first.row)} ${pct >= 0 ? '+' : ''}${pct.toFixed(1)}%` : rowLabel(latest.row)
         return {
@@ -729,7 +737,7 @@ const heroKpis = computed<HeroKpiItem[]>(() => {
         label: `${col.label}（最高）`,
         valueText: formatNumeric(best.val, col.type === 'integer'),
         unit: col.activeUnit,
-        caption: `${rowLabel(best.row)} · 共 ${rows.length} 项`,
+        caption: `${rowLabel(best.row)} · 共 ${valid.length} 项`,
       }
     })
   }
@@ -737,7 +745,7 @@ const heroKpis = computed<HeroKpiItem[]>(() => {
   // 单指标多行：输出 最高 / 最低 / 均值（或趋势首尾变化）
   const col = metrics[0]
   const valid = rows
-    .map((r) => ({ row: r, val: Number(r[col.key]) }))
+    .map((r) => ({ row: r, val: metricNumber(r[col.key]) }))
     .filter((item) => Number.isFinite(item.val))
   if (valid.length === 0) return []
 
@@ -748,7 +756,7 @@ const heroKpis = computed<HeroKpiItem[]>(() => {
   if (props.agristats.operation === 'trend' && valid.length >= 2) {
     const first = valid[0]
     const latest = valid[valid.length - 1]
-    const pct = first.val !== 0 ? ((latest.val - first.val) / Math.abs(first.val)) * 100 : 0
+    const pct = first.val !== 0 ? ((latest.val - first.val) / Math.abs(first.val)) * 100 : null
     return [
       {
         key: `${col.key}-latest`,
@@ -760,7 +768,7 @@ const heroKpis = computed<HeroKpiItem[]>(() => {
       {
         key: `${col.key}-delta`,
         label: '区间累计变化',
-        valueText: `${pct >= 0 ? '+' : ''}${pct.toFixed(1)}%`,
+        valueText: pct === null ? '—' : `${pct >= 0 ? '+' : ''}${pct.toFixed(1)}%`,
         unit: '',
         caption: `${rowLabel(first.row)} → ${rowLabel(latest.row)}`,
       },
@@ -866,7 +874,7 @@ const seriesMaxValues = computed<number[]>(() => {
     let globalMax = 0
     for (const row of rows) {
       for (const s of series) {
-        const v = Number(row[s.field])
+        const v = metricNumber(row[s.field])
         if (Number.isFinite(v) && v > globalMax) globalMax = v
       }
     }
@@ -876,7 +884,7 @@ const seriesMaxValues = computed<number[]>(() => {
   return series.map((s) => {
     let localMax = 0
     for (const row of rows) {
-      const v = Number(row[s.field])
+      const v = metricNumber(row[s.field])
       if (Number.isFinite(v) && v > localMax) localMax = v
     }
     return localMax > 0 ? localMax * 1.12 : 1
@@ -929,10 +937,9 @@ function barX(groupIdx: number, seriesIdx: number, seriesCount: number): number 
 interface ChartPointValue {
   field: string
   name: string
-  value: number
   formatted: string
   unit: string
-  y: number
+  y: number | null
 }
 
 interface ChartPoint {
@@ -947,16 +954,13 @@ const chartPoints = computed<ChartPoint[]>(() => {
   return rows.map((row) => ({
     label: rowLabel(row),
     values: series.map((s, sIdx) => {
-      const raw = Number(row[s.field])
-      const safeVal = Number.isFinite(raw) ? raw : 0
-      const ratio = maxList[sIdx] > 0 ? Math.max(0, safeVal) / maxList[sIdx] : 0
+      const raw = metricNumber(row[s.field])
       return {
         field: s.field,
         name: s.name,
-        value: safeVal,
-        formatted: Number.isFinite(raw) ? formatNumeric(raw, s.isInteger) : '—',
-        unit: s.displayUnit,
-        y: ratioToY(ratio),
+        formatted: formatNumeric(raw, s.isInteger),
+        unit: Number.isFinite(raw) ? s.displayUnit : '',
+        y: Number.isFinite(raw) ? ratioToY(raw / maxList[sIdx]) : null,
       }
     }),
   }))
@@ -978,15 +982,21 @@ function buildSmoothLinePath(pts: Array<{ x: number; y: number }>): string {
 const lineSeriesPaths = computed(() => {
   if (!isLineMode.value || chartPoints.value.length < 2) return []
   return activeSeries.value.map((s, sIdx) => {
-    const coords = chartPoints.value.map((pt, pIdx) => ({
-      x: groupCenterX(pIdx),
-      y: pt.values[sIdx]?.y ?? plotBottom,
-    }))
-    const linePath = buildSmoothLinePath(coords)
-    const first = coords[0]
-    const last = coords[coords.length - 1]
-    const areaPath = `${linePath} L ${last.x.toFixed(1)} ${plotBottom} L ${first.x.toFixed(1)} ${plotBottom} Z`
-    return { field: s.field, linePath, areaPath }
+    const segments: Array<Array<{ x: number; y: number }>> = [[]]
+    chartPoints.value.forEach((pt, pIdx) => {
+      const y = pt.values[sIdx].y
+      if (y === null) segments.push([])
+      else segments[segments.length - 1].push({ x: groupCenterX(pIdx), y })
+    })
+    const lines: string[] = []
+    const areas: string[] = []
+    for (const coords of segments) {
+      if (coords.length < 2) continue // Isolated observations are drawn as dots.
+      const line = buildSmoothLinePath(coords)
+      lines.push(line)
+      areas.push(`${line} L ${coords[coords.length - 1].x.toFixed(1)} ${plotBottom} L ${coords[0].x.toFixed(1)} ${plotBottom} Z`)
+    }
+    return { field: s.field, linePath: lines.join(' '), areaPath: areas.join(' ') }
   })
 })
 

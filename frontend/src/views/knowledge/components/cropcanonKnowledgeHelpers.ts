@@ -1,5 +1,6 @@
 // Pure domain helpers for CropCanon Slices U3 & U4 (zero network/store side effects,
 // safe for Node tsx unit tests and vueFixture component evaluation).
+import { isKnowledgeParseInFlight } from '../wikiStatusRefresh'
 
 export type CropDomainItem = {
   slug: string
@@ -249,34 +250,61 @@ export function isDocumentSuperseded(item: Record<string, any> | null | undefine
   return isSupersededVersionStatus(meta.version_status ?? item.version_status)
 }
 
-export function isDocumentQuarantined(item: Record<string, any> | null | undefined): boolean {
-  if (!item) return false
-  const meta = parseRawObject(item.metadata)
-  if (meta.parse_risk === true || meta.parse_risk === 'true') return true
-  if (Array.isArray(item.tags)) {
-    return item.tags.some((tag: any) => {
-      const id = String(tag?.id || '').toLowerCase()
-      const name = String(tag?.name || '').toLowerCase()
-      return id === 'parse_risk' || name === 'parse_risk' || name === '隔离复核'
-    })
-  }
-  return false
+function hasRiskReasons(raw: unknown): boolean {
+  if (Array.isArray(raw)) return raw.some((reason) => typeof reason === 'string' && reason.trim())
+  if (typeof raw !== 'string' || !raw.trim()) return false
+  // Legacy parsers also emit Python-style lists, not just JSON.
+  return raw.replace(/[\s\[\]',"]/g, '').length > 0
 }
 
-export type DocumentRiskFilterTab = 'all' | 'clean' | 'quarantined'
+function quarantined(meta: Record<string, any>, tags: unknown): boolean {
+  const flag = String(meta.parse_risk ?? '').trim().toLowerCase()
+  if (['true', 'yes', '1'].includes(flag)) return true
+  if (!flag && hasRiskReasons(meta.risk_reasons)) return true
+  if (String(meta.quarantine_tag_id ?? '').trim().toLowerCase() === 'parse_risk') return true
+  return Array.isArray(tags) && tags.some((tag) => {
+    const id = String(tag?.id ?? '').trim().toLowerCase()
+    const name = String(tag?.name ?? '').trim().toLowerCase()
+    return id === 'parse_risk' || name === 'parse_risk' || name === '隔离复核'
+  })
+}
+
+export function documentRiskMetadata(item: Record<string, any>): Record<string, any> {
+  const meta = parseRawObject(item.metadata)
+  return { ...meta, parse_risk: quarantined(meta, item.tags) }
+}
+
+export function isDocumentQuarantined(item: Record<string, any> | null | undefined): boolean {
+  return !!item && quarantined(parseRawObject(item.metadata), item.tags)
+}
+
+export function isDocumentUsable(item: Record<string, any>): boolean {
+  if (item.parse_status !== 'completed' || item.enable_status !== 'enabled') {
+    return false
+  }
+  const meta = parseRawObject(item.metadata)
+  return !quarantined(meta, item.tags) && !isSupersededVersionStatus(meta.version_status ?? item.version_status)
+}
+
+export type DocumentRiskFilterTab = 'all' | 'clean' | 'quarantined' | 'failed' | 'processing'
 export type DocumentVersionFilterTab = 'all' | 'current' | 'superseded'
+
+// Parse progress and quarantine are independent: a failed retry can retain risk metadata.
+export function matchesDocumentRiskTab(item: Record<string, any>, tab: DocumentRiskFilterTab): boolean {
+  switch (tab) {
+    case 'clean': return isDocumentUsable(item)
+    case 'quarantined': return isDocumentQuarantined(item)
+    case 'failed': return item.parse_status === 'failed'
+    case 'processing': return isKnowledgeParseInFlight(item.parse_status)
+    case 'all': return true
+  }
+}
 
 export function filterDocumentsByRiskTab<T extends Record<string, any>>(
   items: readonly T[],
   tab: DocumentRiskFilterTab,
 ): T[] {
-  if (tab === 'clean') {
-    return items.filter((item) => !isDocumentQuarantined(item))
-  }
-  if (tab === 'quarantined') {
-    return items.filter((item) => isDocumentQuarantined(item))
-  }
-  return [...items]
+  return items.filter((item) => matchesDocumentRiskTab(item, tab))
 }
 
 export function filterDocumentsByAuditFilters<T extends Record<string, any>>(
@@ -289,8 +317,7 @@ export function filterDocumentsByAuditFilters<T extends Record<string, any>>(
 ): T[] {
   const { riskTab = 'all', versionTab = 'all', cropSlug = '' } = filters
   return items.filter((item) => {
-    if (riskTab === 'clean' && isDocumentQuarantined(item)) return false
-    if (riskTab === 'quarantined' && !isDocumentQuarantined(item)) return false
+    if (!matchesDocumentRiskTab(item, riskTab)) return false
     if (versionTab === 'current' && isDocumentSuperseded(item)) return false
     if (versionTab === 'superseded' && !isDocumentSuperseded(item)) return false
     if (cropSlug && !matchDocumentCropDomain(item, cropSlug)) return false

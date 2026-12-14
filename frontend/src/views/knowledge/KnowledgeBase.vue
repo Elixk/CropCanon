@@ -58,15 +58,18 @@ import { useUploadTasksStore } from '@/stores/uploadTasks';
 import WikiBrowser from './wiki/WikiBrowser.vue';
 import ImageGallery from './gallery/ImageGallery.vue';
 import KnowledgeAuditFilterBar from './components/KnowledgeAuditFilterBar.vue';
+import OcrReviewDrawer from './components/OcrReviewDrawer.vue';
 import ParseRiskBadge from '@/components/cropcanon/ParseRiskBadge.vue';
 import PreflightErrorCard from '@/components/cropcanon/PreflightErrorCard.vue';
 import GraphInsightsPanel from '@/components/cropcanon/GraphInsightsPanel.vue';
 import {
+  documentRiskMetadata,
+  isDocumentQuarantined,
   extractDocumentCropSlug,
   extractItemPreflightMessage,
   filterDocumentsByAuditFilters,
-  isDocumentQuarantined,
   isDocumentSuperseded,
+  matchesDocumentRiskTab,
   type DocumentRiskFilterTab,
   type DocumentVersionFilterTab,
 } from './components/cropcanonKnowledgeHelpers';
@@ -399,6 +402,17 @@ const canDownloadKnowledge = computed(() => {
   return !permission || permission === 'owner' || permission === 'admin' || permission === 'editor';
 });
 
+const reviewTarget = ref<{ id: string; name: string; metadata: unknown } | null>(null);
+const reviewAllowed = computed(() => canEdit.value && authStore.hasRole('contributor') && !isViaShare.value);
+watch([kbId, activeKbTab, reviewAllowed, () => authStore.effectiveTenantId], () => { reviewTarget.value = null; });
+function canReviewScan(item: Record<string, any>) {
+  return reviewAllowed.value && !batchMode.value && item.id && isDocumentQuarantined(item)
+    && (item.file_type ? String(item.file_type).toLowerCase() === 'pdf' : /\.pdf$/i.test(item.file_name || ''));
+}
+function reviewScan(item: Record<string, any>) {
+  if (canReviewScan(item)) reviewTarget.value = { id: item.id, name: item.file_name, metadata: item.metadata };
+}
+
 const knowledgeList = ref<Array<{ id: string; name: string; type?: string }>>([]);
 let { cardList, total, moreIndex, details, getKnowled, onVisibleChange: _onVisibleChange, getCardDetails, getfDetails } = useKnowledgeBase(kbId.value)
 
@@ -482,10 +496,11 @@ let statusPollGeneration = 0;
 let statusPollRequest: object | null = null;
 let statusPollingDisposed = false;
 let knowledgeScroll = ref()
-let page = 1;
+const page = ref(1);
 let pageSize = 35;
-let scrollLoading = false;
-const resetPage = () => { page = 1; scrollLoading = false; };
+const scrollLoading = ref(false);
+let pageGeneration = 0;
+const resetPage = () => { page.value = 1; pageGeneration++; scrollLoading.value = false; };
 
 // Move state — inline in card menu
 const moveMenuMode = ref<'normal' | 'targets' | 'confirm'>('normal');
@@ -1338,7 +1353,7 @@ const handleFileUploaded = (event: CustomEvent) => {
     // in, and are skipped once the user scrolled past the first page because
     // reloading resets the list to it. The batch's final event refreshes fully.
     const midBatch = event.detail.settled === false;
-    if (midBatch && page > 1) return;
+    if (midBatch && page.value > 1) return;
     console.log('匹配当前知识库，开始刷新文件列表');
     // 如果上传的文件属于当前知识库，使用 loadKnowledgeFiles 刷新文件列表
     resetPage(); // Reset page counter when reloading files after upload
@@ -1491,6 +1506,7 @@ type KnowledgeCard = {
   id: string;
   knowledge_base_id?: string;
   parse_status: string;
+  enable_status?: string;
   summary_status?: string;
   description?: string;
   file_name?: string;
@@ -1583,6 +1599,10 @@ const updateStatus = (analyzeList: KnowledgeCard[], delay = STATUS_POLL_INTERVAL
           }
 
           const card = cardList.value[index];
+          if (item.enable_status !== undefined) card.enable_status = item.enable_status;
+          if (item.metadata !== undefined) card.metadata = item.metadata;
+          if (item.tags !== undefined) card.tags = item.tags;
+          if (item.error_message !== undefined) card.error_message = item.error_message;
           card.last_activity_at = item.last_activity_at;
           card.stall_state = item.stall_state;
           card.stalled_minutes = stalledMinutes({ parse_status: parseStatus, last_activity_at: item.last_activity_at });
@@ -2124,26 +2144,30 @@ const submitReparse = async (id: string, processConfig?: KnowledgeProcessOverrid
   }
 };
 
-const handleScroll = () => {
-  if (isFAQ.value) return;
-  if (docListLoading.value) return;
-  if (scrollLoading) return;
+const canLoadMoreDocuments = computed(() =>
+  cardList.value.length < total.value && page.value < Math.ceil(total.value / pageSize),
+);
+const loadNextDocumentPage = async () => {
+  if (isFAQ.value || docListLoading.value || scrollLoading.value || !canLoadMoreDocuments.value) return;
   const currentKbId = kbId.value;
   if (!currentKbId) return;
+  const generation = pageGeneration;
+  const before = cardList.value.length;
+  scrollLoading.value = true;
+  try {
+    await getKnowled({ page: page.value + 1, page_size: pageSize, ...filterParams.value }, currentKbId);
+    // The list hook absorbs request errors. Only advance after a successful append.
+    if (generation === pageGeneration && isCurrentKb(currentKbId) && cardList.value.length > before) page.value++;
+  } finally {
+    if (generation === pageGeneration && isCurrentKb(currentKbId)) scrollLoading.value = false;
+  }
+};
+const handleScroll = () => {
   const element = knowledgeScroll.value;
   if (element) {
-    let pageNum = Math.ceil(total.value / pageSize)
     const { scrollTop, scrollHeight, clientHeight } = element;
     if (scrollTop + clientHeight >= scrollHeight - 10) {
-      if (cardList.value.length < total.value && page < pageNum) {
-        page++;
-        scrollLoading = true;
-        getKnowled({ page, page_size: pageSize, ...filterParams.value }, currentKbId).finally(() => {
-          if (isCurrentKb(currentKbId)) {
-            scrollLoading = false;
-          }
-        });
-      }
+      void loadNextDocumentPage();
     }
   }
 };
@@ -2473,12 +2497,13 @@ const handleKBEditorSuccess = (kbIdValue: string) => {
 const riskFilterMode = ref<DocumentRiskFilterTab>('all');
 const versionFilterMode = ref<DocumentVersionFilterTab>('all');
 const selectedCropFilter = ref<string>('');
-const quarantinedDocCount = computed(() =>
-  (cardList.value || []).filter((item) => isDocumentQuarantined(item)).length,
+const countLoadedByTab = (tab: DocumentRiskFilterTab) => computed(() =>
+  (cardList.value || []).filter((item) => matchesDocumentRiskTab(item, tab)).length,
 );
-const cleanDocCount = computed(() =>
-  Math.max(0, (cardList.value || []).length - quarantinedDocCount.value),
-);
+const quarantinedDocCount = countLoadedByTab('quarantined');
+const cleanDocCount = countLoadedByTab('clean');
+const failedDocCount = countLoadedByTab('failed');
+const processingDocCount = countLoadedByTab('processing');
 const supersededDocCount = computed(() =>
   (cardList.value || []).filter((item) => isDocumentSuperseded(item)).length,
 );
@@ -2515,6 +2540,8 @@ watch(kbId, () => {
 </script>
 
 <template>
+  <OcrReviewDrawer v-if="reviewTarget && reviewAllowed" :key="reviewTarget.id" v-bind="reviewTarget"
+    @close="reviewTarget = null" />
   <template v-if="!isFAQ">
     <div class="knowledge-layout">
       <div class="document-header">
@@ -2799,8 +2826,13 @@ watch(kbId, () => {
                 v-model:version-status="versionFilterMode"
                 v-model:crop-slug="selectedCropFilter"
                 :total-count="cardList.length"
+                :can-load-more="canLoadMoreDocuments"
+                :loading-more="scrollLoading || docListLoading"
+                @load-more="loadNextDocumentPage"
                 :clean-count="cleanDocCount"
                 :quarantined-count="quarantinedDocCount"
+                :failed-count="failedDocCount"
+                :processing-count="processingDocCount"
                 :superseded-count="supersededDocCount"
                 :crop-counts="cropDocCounts"
               />
@@ -2865,7 +2897,9 @@ watch(kbId, () => {
                     @update:move-mode="(mode: any) => moveMode = mode"
                   >
                     <template #risk-badge="{ item }">
-                      <ParseRiskBadge :metadata="item.metadata" :tags="item.tags" compact />
+                      <ParseRiskBadge :metadata="documentRiskMetadata(item)" :tags="item.tags" compact />
+                      <t-button v-if="canReviewScan(item)" size="small" variant="text" theme="primary"
+                        @click.stop="reviewScan(item)">OCR 复核</t-button>
                     </template>
                     <template #preflight-error="{ item }">
                       <PreflightErrorCard
@@ -2902,7 +2936,9 @@ watch(kbId, () => {
                     @update:move-mode="(mode: any) => moveMode = mode"
                     @reset-move-state="moveMenuMode = 'normal'">
                     <template #risk-badge="{ item }">
-                      <ParseRiskBadge :metadata="item.metadata" :tags="item.tags" />
+                      <ParseRiskBadge :metadata="documentRiskMetadata(item)" :tags="item.tags" />
+                      <t-button v-if="canReviewScan(item)" size="small" variant="text" theme="primary"
+                        @click.stop="reviewScan(item)">OCR 复核</t-button>
                     </template>
                     <template #preflight-error="{ item }">
                       <PreflightErrorCard
@@ -2917,7 +2953,7 @@ watch(kbId, () => {
                 <template v-else-if="!docListLoading">
                   <div class="doc-empty-state">
                     <div v-if="hasAuditFilterActive && cardList.length > 0" class="cc-audit-empty">
-                      <p class="doc-empty-folder">当前质检、版本或作物筛选条件下暂无匹配文献</p>
+                      <p class="doc-empty-folder">已加载的文献中没有符合当前筛选条件的记录</p>
                       <t-button size="small" variant="outline" @click="resetAuditFilters">清除筛选条件</t-button>
                     </div>
                     <p v-else-if="folderEmptyState === 'search'" class="doc-empty-folder">
