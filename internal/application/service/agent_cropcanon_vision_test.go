@@ -106,3 +106,58 @@ func TestCropCanonVisionInspectorUsesCallerModelAndSourceOwnerStorage(t *testing
 		tools.PageVisionRequest{KnowledgeID: "doc1", TenantID: 22, Page: 5})
 	require.ErrorContains(t, err, "missing PDF")
 }
+
+type countingVisionPrediction struct {
+	vlm.VLM
+	calls int
+}
+
+func (p *countingVisionPrediction) PredictWithOptions(context.Context, [][]byte, string, *vlm.PredictOptions) (string, error) {
+	p.calls++
+	if p.calls == 1 {
+		return "", fmt.Errorf("unavailable")
+	}
+	return fmt.Sprintf("result %d", p.calls), nil
+}
+
+func TestCropCanonVisionCacheScopeAndRetry(t *testing.T) {
+	model := &countingVisionPrediction{}
+	s := &agentService{modelService: callerScopedVisionModels{t: t, m: model}}
+	image := "pixels"
+	reader := visionPageReaderFunc(func(_ context.Context, _ string, _ int) ([]byte, error) {
+		if image == "" {
+			return nil, fmt.Errorf("access denied")
+		}
+		return []byte(image), nil
+	})
+	ctx := context.WithValue(t.Context(), types.TenantIDContextKey, uint64(11))
+	ctx = context.WithValue(ctx, types.UserIDContextKey, "a")
+	request := tools.PageVisionRequest{KnowledgeID: "d", TenantID: 22, Page: 5, Question: "图中单位"}
+	inspect := func(want int) {
+		result, err := s.cropCanonVisionInspector(reader, &types.AgentConfig{VLMModelID: "tenant-vision"}).InspectPage(ctx, request)
+		if want == 0 {
+			require.Error(t, err)
+			return
+		}
+		require.NoError(t, err)
+		require.Equal(t, request.Page, result.Page)
+		require.Equal(t, fmt.Sprintf("result %d", want), result.VisionSummary)
+	}
+	inspect(0)
+	inspect(2)
+	inspect(2)
+	image = ""
+	inspect(0)
+	image = "new pixels"
+	inspect(3)
+	request.Question = "图中数值"
+	inspect(4)
+	request.Page++
+	inspect(5)
+	request.TenantID++
+	inspect(6)
+	ctx = context.WithValue(ctx, types.UserIDContextKey, "b")
+	inspect(7)
+	inspect(7)
+	require.Equal(t, 7, model.calls)
+}

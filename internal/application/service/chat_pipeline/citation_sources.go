@@ -22,6 +22,7 @@ func bindEvidenceRegistry(chatManage *types.ChatManage) *verifier.EvidenceRegist
 		reg = verifier.NewEvidenceRegistry()
 		chatManage.EvidenceRegistry = reg
 	}
+	filterConflictedStats(chatManage)
 	reg.SeedFromHistory(chatManage.History)
 	sources := chatManage.MergeResult
 	if len(sources) == 0 && len(chatManage.RerankResult) > 0 {

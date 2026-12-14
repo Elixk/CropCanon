@@ -60,6 +60,7 @@ func (p *PluginMerge) OnEvent(ctx context.Context,
 
 	// Step 3: Inject history references
 	searchResult = p.injectHistoryResults(ctx, chatManage, searchResult)
+	searchResult = excludeConflictedStats(searchResult)
 
 	pipelineInfo(ctx, "Merge", "candidate_ready", map[string]interface{}{
 		"chunk_cnt": len(searchResult),

@@ -6,12 +6,86 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/Tencent/WeKnora/internal/types"
 	"github.com/stretchr/testify/require"
 )
+
+func TestEvidenceGatePresentationDoesNotChangeQuestion(t *testing.T) {
+	const question = "仅依据选中的甘蔗统计数据，2023年甘蔗生产统计涉及哪些指标？"
+	const format = "请列出两项并标明出处。只回答材料支持的内容，限100字。"
+	entries := []*EvidenceEntry{{
+		Title:   "2023年甘蔗总产量、收获面积、单产",
+		Content: "总产量（万吨） | 收获面积（千公顷） | 单产（千克/公顷）",
+	}}
+	plain := EvaluateEvidenceGate(question, entries, GateOptions{})
+	require.False(t, plain.Abstain, plain.Reason)
+	formatted := EvaluateEvidenceGate(question+format, entries, GateOptions{})
+	require.False(t, formatted.Abstain, formatted.Reason)
+	require.Equal(t, plain.Stats, formatted.Stats)
+	require.Equal(t, plain.KeptEntries, formatted.KeptEntries)
+}
+
+func TestEvidenceGateFormattingPreservesFactualConstraints(t *testing.T) {
+	entries := []*EvidenceEntry{{Content: "2023年广西甘蔗总产量，单位为万吨。"}}
+	for _, tc := range []struct {
+		name, query string
+		evidence    []*EvidenceEntry
+	}{
+		{"no evidence", "广西甘蔗产量是多少？", nil},
+		{"another crop", "2023年广西水稻产量是多少？", entries},
+		{"unreported year", "2029年广西甘蔗产量是多少？", entries},
+		{"unknown attribute", "甘蔗咖啡因含量是多少？", entries},
+		{"unrelated domain", "甘蔗股票价格是多少？", entries},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := EvaluateEvidenceGate(tc.query+"请用表格回答，注明出处，限 100 字。", tc.evidence, GateOptions{})
+			require.True(t, got.Abstain, "%+v", got.Stats)
+			require.Empty(t, got.KeptEntries)
+		})
+	}
+
+	// Clauses containing a region or metric are not merely formatting.
+	strict := GateOptions{MinCoverageRatio: 1}
+	region := EvaluateEvidenceGate("甘蔗。请列出云南的产量并标明出处。", entries, strict)
+	require.True(t, region.Abstain)
+	require.Contains(t, strings.Join(region.Stats.MissingKeyAnchors, " "), "云南")
+}
+
+func TestRegionalEvidenceAtDefaultThreshold(t *testing.T) {
+	const query = "2023年 云南 甘蔗 产量是多少？请注明出处。"
+	const gx = "2023年广西甘蔗产量为100万吨。"
+	const yn = "2023年云南省甘蔗产量为90万吨。"
+	wrongRow := EvaluateEvidenceGate(query, []*EvidenceEntry{{Title: "广西与云南统计", Content: gx}}, GateOptions{})
+	require.True(t, wrongRow.Abstain)
+	for _, tc := range []struct {
+		name, question string
+		texts          []string
+		reject         bool
+	}{
+		{"wrong province", query, []string{gx}, true},
+		{"wrong year in province", query, []string{gx, "2022年云南甘蔗产量为90万吨。"}, true},
+		{"wrong crop in province", query, []string{gx, "2023年云南水稻产量为90万吨。"}, true},
+		{"wrong metric in province", query, []string{gx, "2023年云南甘蔗面积为90万亩。"}, true},
+		{"matching province", query, []string{yn}, false},
+		{"English source", query, []string{"Yunnan 2023 sugarcane production was 900000 tonnes."}, false},
+		{"multiple provinces", "2023年广西和云南甘蔗产量是多少？", []string{yn, gx}, false},
+		{"partial comparison", "2023年广西和云南甘蔗产量是多少？", []string{gx}, true},
+		{"without province", "2023年甘蔗产量是多少？", []string{gx}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var entries []*EvidenceEntry
+			for _, s := range tc.texts {
+				entries = append(entries, &EvidenceEntry{Content: s})
+			}
+			got := EvaluateEvidenceGate(tc.question, entries, GateOptions{})
+			require.Equal(t, tc.reject, got.Abstain, got.Reason)
+		})
+	}
+}
 
 func TestNumericClaimsKeepYearMetricAndSignTogether(t *testing.T) {
 	entries := []*EvidenceEntry{{CitationID: "S1", Content: "2020 年甘蔗产量为 80 t/ha。\n2021 年甘蔗产量为 90 t/ha。\n2021 年甘蔗糖分变化为 -5%。"}}

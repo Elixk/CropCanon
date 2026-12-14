@@ -405,6 +405,54 @@ func (p *PluginSearch) searchByTargets(
 	}
 
 	queryText := strings.TrimSpace(chatManage.RewriteQuery)
+	hits, err := p.searchTargetsForQuery(ctx, chatManage, queryText)
+	if err != nil || ctx.Err() != nil {
+		return hits, err
+	}
+	if terms := cultureTerms(chatManage); len(terms) > 0 {
+		// A combined search can fill every slot with only one process.
+		// Search each missing process once, retaining the original rerank query.
+		for _, term := range terms {
+			if term == "tissue culture" || ctx.Err() != nil {
+				continue
+			}
+			hits = p.supplementTerm(ctx, chatManage, hits, "sugarcane "+term,
+				func(hit *types.SearchResult) bool { return cultureHit(term, hit) })
+		}
+		return hits, nil
+	}
+	code, alt := cultivarLookup(chatManage)
+	if code == "" || alt == queryText {
+		return hits, nil
+	}
+	return p.supplementTerm(ctx, chatManage, hits, alt,
+		func(hit *types.SearchResult) bool { return cultivarMeasurement(code, hit) }), nil
+}
+
+func (p *PluginSearch) supplementTerm(ctx context.Context, chatManage *types.ChatManage,
+	hits []*types.SearchResult, supplement string, matches func(*types.SearchResult) bool,
+) []*types.SearchResult {
+	for _, hit := range filterSupersededAndQuarantine(hits, false) {
+		if matches(hit) {
+			return hits
+		}
+	}
+	// One bounded retry through the same targets, never web or query rewriting.
+	extra, err := p.searchTargetsForQuery(ctx, chatManage, supplement)
+	if err != nil {
+		pipelineWarn(ctx, "Search", "term_supplement_failed", map[string]interface{}{"retained": len(hits)})
+		return hits
+	}
+	var matched []*types.SearchResult
+	for _, hit := range filterSupersededAndQuarantine(extra, false) {
+		if matches(hit) {
+			matched = append(matched, hit)
+		}
+	}
+	return mergeExpandedResultsPreservingExactTopRank(hits, matched)
+}
+
+func (p *PluginSearch) searchTargetsForQuery(ctx context.Context, chatManage *types.ChatManage, queryText string) ([]*types.SearchResult, error) {
 
 	// Batch-fetch KB records to determine embedding model grouping.
 	// On failure, all targets fall into an empty-key group and HybridSearch

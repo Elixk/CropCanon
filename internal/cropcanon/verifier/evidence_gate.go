@@ -4,6 +4,7 @@ package verifier
 import (
 	"fmt"
 	"regexp"
+	"slices"
 	"strings"
 	"unicode"
 	"unicode/utf8"
@@ -63,6 +64,35 @@ var (
 		"vs": {}, "versus": {}, "compare": {}, "comparison": {}, "between": {}, "with": {},
 	}
 	yearAnchorPattern = regexp.MustCompile(`\b(19\d{2}|20\d{2})\b`)
+	provinceNames     = map[string]string{
+		"北京": "beijing", "天津": "tianjin", "河北": "hebei", "山西": "shanxi", "内蒙古": "inner mongolia",
+		"辽宁": "liaoning", "吉林": "jilin", "黑龙江": "heilongjiang", "上海": "shanghai", "江苏": "jiangsu",
+		"浙江": "zhejiang", "安徽": "anhui", "福建": "fujian", "江西": "jiangxi", "山东": "shandong",
+		"河南": "henan", "湖北": "hubei", "湖南": "hunan", "广东": "guangdong", "广西": "guangxi",
+		"海南": "hainan", "重庆": "chongqing", "四川": "sichuan", "贵州": "guizhou", "云南": "yunnan",
+		"西藏": "tibet", "陕西": "shaanxi", "甘肃": "gansu", "青海": "qinghai", "宁夏": "ningxia",
+		"新疆": "xinjiang", "台湾": "taiwan", "香港": "hong kong", "澳门": "macao",
+	}
+	provinceAnchor = func() *regexp.Regexp {
+		var names []string
+		for cn, en := range provinceNames {
+			names = append(names, cn, `\b`+en+`\b`)
+		}
+		return regexp.MustCompile(strings.Join(names, "|"))
+	}()
+	regionalMetrics = [][]string{
+		{"产量", "production", "output"}, {"面积", "area"}, {"单产", "单位面积产量", "yield"},
+		{"产值", "production value"}, {"糖分", "含糖量", "sucrose content"},
+	}
+	// Only entire, content-free answer instructions qualify. A qualifier such
+	// as "请列出云南的产量" must still contribute its region and metric.
+	presentationClause = regexp.MustCompile(`^请?(?:` +
+		`(?:依据|根据)(?:书籍或论文|论文或书籍|文献|资料)(?:列出|注明|给出)证据(?:和|及)页码|` +
+		`(?:列出|列举)[一二两三四五六七八九十0-9]+[项条点个](?:并(?:标明|注明|标注|给出)(?:出处|来源))?|` +
+		`(?:标明|注明|标注|给出|附上)(?:引用)?(?:出处|来源)|(?:用表格|以表格形式|分点)(?:回答|列出|展示)|` +
+		`用[一二两三四五六七八九十1-9]句话?回答|每句附(?:英文)?原文短引(?:和|及)对应来源|` +
+		`(?:只|仅)回答(?:材料|资料|文献|证据)支持的内容|(?:限|不超过|控制在)\s*[0-9]+\s*字(?:以内|内)?` +
+		`)$`)
 )
 
 // EvaluateEvidenceGate checks whether retrieved chunks cover the query's target
@@ -150,6 +180,13 @@ func EvaluateEvidenceGate(query string, entries []*EvidenceEntry, opts GateOptio
 		}
 	}
 
+	// Identifiers cannot be replaced by broad topical similarity.
+	if missing := missingIdentifiers(trimmedQuery, nonEmpty, cat); len(missing) > 0 {
+		stats.MissingKeyAnchors = missing
+		return GateDecision{Abstain: true, Reason: "missing_identifier: " + strings.Join(missing, ", "),
+			AbstentionAnswer: DefaultAbstentionAnswer, Stats: stats}
+	}
+
 	// 4. Core entity / attribute / year anchor coverage check (synonym-aware).
 	termGroups := buildQueryConceptGroups(trimmedQuery, cat)
 	stats.QueryTermCount = len(termGroups)
@@ -164,12 +201,33 @@ func EvaluateEvidenceGate(query string, entries []*EvidenceEntry, opts GateOptio
 	}
 
 	matchedGroupIdx := make(map[int]bool, len(termGroups))
+	culture := make(map[int]*regexp.Regexp)
+	for i, group := range termGroups {
+		for _, c := range cultureConcepts {
+			if len(group) > 0 && group[0] == c.zh {
+				culture[i] = c.pattern
+				break
+			}
+		}
+	}
 	var kept []*EvidenceEntry
 	for _, e := range nonEmpty {
 		haystack := strings.ToLower(e.Title + " " + e.NormalizedContent)
+		if len(culture) > 0 && len(stats.TargetCrops) == 1 {
+			crops := cat.DetectCrops(haystack).AllCrops
+			if len(crops) > 0 && !slices.Contains(crops, stats.TargetCrops[0]) {
+				continue
+			}
+		}
 		chunkHits := 0
 		for idx, group := range termGroups {
-			if groupMatchesText(group, haystack) {
+			var matches bool
+			if pattern := culture[idx]; pattern != nil {
+				matches = pattern.MatchString(haystack)
+			} else {
+				matches = groupMatchesText(group, haystack)
+			}
+			if matches {
 				matchedGroupIdx[idx] = true
 				chunkHits++
 			}
@@ -215,6 +273,15 @@ func EvaluateEvidenceGate(query string, entries []*EvidenceEntry, opts GateOptio
 		}
 	}
 
+	if stats.UndisclosedZeroRisk {
+		for _, region := range provinceAnchor.FindAllString(strings.ToLower(trimmedQuery), -1) {
+			if !hasRegionalEvidence(region, trimmedQuery, queryYears, stats.TargetCrops, nonEmpty, cat) {
+				return GateDecision{Abstain: true, Reason: "missing_regional_evidence: " + region,
+					AbstentionAnswer: DefaultAbstentionAnswer, Stats: stats}
+			}
+		}
+	}
+
 	// If zero query concepts matched OR a multi-concept query only matched the
 	// crop name itself while missing every requested attribute/entity (e.g.
 	// asking "甘蔗咖啡因含量是多少" where "甘蔗" matches but "咖啡因" is 100% absent),
@@ -232,6 +299,20 @@ func EvaluateEvidenceGate(query string, entries []*EvidenceEntry, opts GateOptio
 		}
 	}
 
+	// A broad tissue-culture heading cannot stand in for either process.
+	// When both processes are named, the umbrella term need not be repeated.
+	if len(culture) > 0 {
+		for i, group := range termGroups {
+			if matchedGroupIdx[i] || isPureCropGroup(group, cropSurfaceSet) {
+				continue
+			}
+			// A topic match cannot stand in for a missing requested measurement.
+			if (culture[i] != nil && (group[0] != "组织培养" || len(culture) == 1)) || stats.UndisclosedZeroRisk {
+				return GateDecision{Abstain: true, Reason: "missing_culture_evidence: " + group[0],
+					AbstentionAnswer: DefaultAbstentionAnswer, Stats: stats}
+			}
+		}
+	}
 	if stats.MatchedTermCount == 0 ||
 		stats.CoverageRatio < minCov ||
 		(nonCropTotal > 0 && nonCropMatched == 0) {
@@ -256,6 +337,83 @@ func EvaluateEvidenceGate(query string, entries []*EvidenceEntry, opts GateOptio
 	}
 }
 
+func mentionsRegion(text, region string) bool {
+	for _, name := range provinceAnchor.FindAllString(text, -1) {
+		if name == region || provinceNames[name] == region || provinceNames[region] == name {
+			return true
+		}
+	}
+	return false
+}
+
+// A regional fact cannot borrow its year, crop or metric from another province.
+// Multi-year and multi-crop comparisons may cite several independent entries.
+func hasRegionalEvidence(region, query string, years, crops []string, entries []*EvidenceEntry, cat *taxonomy.Catalog) bool {
+	var metrics [][]string
+	query = strings.ReplaceAll(query, "单位面积产量", "单产")
+	for _, forms := range regionalMetrics {
+		if groupMatchesText(forms, strings.ToLower(query)) {
+			metrics = append(metrics, forms)
+		}
+	}
+	for _, e := range entries {
+		text := strings.ToLower(e.Title + " " + e.Content)
+		// A multi-province report title must not relabel a row explicitly
+		// identifying another province. Use the title only for unlabelled rows.
+		location := strings.ToLower(e.Content)
+		if !provinceAnchor.MatchString(location) {
+			location = strings.ToLower(e.Title)
+		}
+		if !mentionsRegion(location, region) || (len(years) == 1 && !strings.Contains(text, years[0])) {
+			continue
+		}
+		if len(crops) == 1 && !slices.Contains(cat.DetectCrops(text).AllCrops, crops[0]) {
+			continue
+		}
+		if len(metrics) == 1 && !groupMatchesText(metrics[0], text) {
+			continue
+		}
+		return true
+	}
+	return false
+}
+
+// Match complete bilingual terms before splitting CJK runs into windows.
+// These are retrieval anchors, not assertions about cause or necessity.
+var cultureConcepts = []struct {
+	zh, en  string
+	pattern *regexp.Regexp
+}{
+	{"组织培养", "tissue culture", regexp.MustCompile(`(?i)组织培养|\btissue[\s-]+cultures?\b`)},
+	{"体细胞胚胎发生", "somatic embryogenesis", regexp.MustCompile(`(?i)体细胞胚胎?发生|\bsomatic[\s-]+embryogenesis\b`)},
+	{"愈伤组织诱导", "callus induction", regexp.MustCompile(`(?i)愈伤组织诱导|诱导(?:胚性)?愈伤组织|\b(?:callus\s+induction|induction\s+of\s+(?:embryogenic\s+)?callus)\b`)},
+}
+
+// CultureSearchTerms returns the named concepts once each in stable search order.
+func CultureSearchTerms(query string) []string {
+	var terms []string
+	for _, c := range cultureConcepts {
+		if c.pattern.MatchString(query) {
+			terms = append(terms, c.en)
+		}
+	}
+	return terms
+}
+
+// MatchesCultureTerm checks a single bilingual concept against evidence text.
+func MatchesCultureTerm(term, body string) bool {
+	term = strings.TrimSpace(term)
+	if term == "" {
+		return false
+	}
+	for _, c := range cultureConcepts {
+		if c.pattern.FindString(term) == term {
+			return c.pattern.MatchString(body)
+		}
+	}
+	return false
+}
+
 func buildQueryConceptGroups(query string, cat *taxonomy.Catalog) [][]string {
 	var groups [][]string
 	usedLower := make(map[string]bool)
@@ -275,7 +433,15 @@ func buildQueryConceptGroups(query string, cat *taxonomy.Catalog) [][]string {
 	}
 
 	// 2. Remaining salient lexical tokens (ASCII words >= 2 chars, CJK bigrams/chunks).
-	tokens := extractSalientQueryTerms(query)
+	remaining := withoutPresentationClauses(query)
+	for _, c := range cultureConcepts {
+		if c.pattern.MatchString(remaining) {
+			groups = append(groups, []string{c.zh})
+			usedLower[c.zh] = true
+			remaining = c.pattern.ReplaceAllString(remaining, " ")
+		}
+	}
+	tokens := extractSalientQueryTerms(remaining)
 	for _, tok := range tokens {
 		lt := strings.ToLower(tok)
 		if usedLower[lt] {
@@ -296,6 +462,24 @@ func buildQueryConceptGroups(query string, cat *taxonomy.Catalog) [][]string {
 		groups = append(groups, []string{tok})
 	}
 	return groups
+}
+
+// Keep the original query for ontology, crop, year and safety checks. Filter
+// formatting only before the lexical tokenizer breaks phrases into windows.
+func withoutPresentationClauses(query string) string {
+	clauses := strings.FieldsFunc(query, func(r rune) bool {
+		return strings.ContainsRune("，,。！？!?；;\n", r)
+	})
+	kept := clauses[:0]
+	for _, clause := range clauses {
+		if !presentationClause.MatchString(strings.TrimSpace(clause)) {
+			kept = append(kept, clause)
+		}
+	}
+	if len(kept) == 0 || len(kept) == len(clauses) {
+		return query
+	}
+	return strings.Join(kept, " ")
 }
 
 func extractSalientQueryTerms(query string) []string {
@@ -353,7 +537,7 @@ func extractSalientQueryTerms(query string) []string {
 	return out
 }
 
-var chineseGlueSplitRe = regexp.MustCompile(`(什么是|是什么|是多少|多少|如何|怎么|怎样|为什么|有哪些|哪些|哪个|的|与|和|及|在|中|对|与否|是否|吗|呢|了)`)
+var chineseGlueSplitRe = regexp.MustCompile(`(有什么关系|有何关系|是什么关系|什么是|是什么|是多少|多少|如何|怎么|怎样|为什么|有哪些|哪些|哪个|的|与|和|及|在|中|对|与否|是否|吗|呢|了)`)
 
 func trimChineseQuestionGlue(s string) []string {
 	parts := chineseGlueSplitRe.Split(s, -1)

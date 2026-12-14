@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"html"
+	"regexp"
 	"strings"
 
 	"github.com/Tencent/WeKnora/internal/reranking"
@@ -42,6 +43,7 @@ func (p *PluginIntoChatMessage) OnEvent(ctx context.Context,
 	if chatManage != nil && chatManage.VerificationAbstained {
 		return next()
 	}
+	filterConflictedStats(chatManage)
 	pipelineInfo(ctx, "IntoChatMessage", "input", map[string]interface{}{
 		"session_id":       chatManage.SessionID,
 		"merge_result_cnt": len(chatManage.MergeResult),
@@ -346,20 +348,25 @@ func buildDocumentHeader(results []*types.SearchResult) string {
 	return b.String()
 }
 
-// getEnrichedPassageForChat 合并Content和ImageInfo的文本内容，为聊天消息准备
+// Match complete publisher notices, not arbitrary download statements.
+// Keep the article link, surrounding prose and licence terms intact.
+var (
+	oupNotice   = regexp.MustCompile(`(?i)\bdownloaded\s+from\s+(https?://academic\.oup\.com/[^\s<>?#]+)\s+by\s+(?:guest|[^.。!?;\r\n]{1,120}?\s+user)\s+on\s+\d{1,2}\s+[a-z]{3,9}\s+\d{4}\b`)
+	wileyNotice = regexp.MustCompile(`(?i)\bdownloaded\s+from\s+(https?://(?:[a-z0-9-]+\.)*wiley\.com/[^\s<>?#]+?)(?:\s+by\s+[^.。!?;\r\n]{1,120}?)?,\s+wiley online library on \[\d{1,2}/\d{1,2}/\d{4}\]`)
+)
+
+// Both the rendered prompt and the citation registry's model-facing view
+// use this function. Never edit the stored chunk or its source locators.
 func getEnrichedPassageForChat(ctx context.Context, result *types.SearchResult) string {
-	// 如果没有图片信息，直接返回内容
-	if result.Content == "" && result.ImageInfo == "" {
-		return ""
+	content := result.Content
+	if result.ImageInfo != "" {
+		content = enrichContentWithImageInfo(ctx, content, result.ImageInfo)
 	}
-
-	// 如果只有内容，没有图片信息
-	if result.ImageInfo == "" {
-		return result.Content
+	if strings.Contains(content, "://") {
+		content = oupNotice.ReplaceAllString(content, "$1")
+		content = wileyNotice.ReplaceAllString(content, "$1")
 	}
-
-	// 处理图片信息并与内容合并
-	return enrichContentWithImageInfo(ctx, result.Content, result.ImageInfo)
+	return content
 }
 
 // enrichContentWithImageInfo delegates to the shared searchutil implementation.

@@ -211,15 +211,23 @@ func VerifyAnswer(
 		}
 	}
 
+	var grades gradeTable
 	for idx, sent := range sentences {
 		citedIDs := extractCitedIDs(sent)
 		scopedEntries := resolveSentenceEvidence(citedIDs, byID, nonEmptyEntries)
 		cleanSent := strings.TrimSpace(modelHandleStripRe.ReplaceAllString(sent, " "))
+		if idx+2 < len(sentences) && gradeHeading.MatchString(strings.TrimSpace(sentences[idx+1])) &&
+			gradeDivider.MatchString(strings.TrimSpace(sentences[idx+2])) {
+			cleanSent = gradeListPrefix.ReplaceAllString(cleanSent, "$1")
+		}
 		if cleanSent == "" {
 			continue
 		}
 
-		sv := verifySingleSentence(idx, cleanSent, citedIDs, scopedEntries, tol)
+		sv, row := grades.check(sentences, idx, cleanSent, citedIDs, byID)
+		if !row {
+			sv = verifySingleSentence(idx, cleanSent, citedIDs, scopedEntries, tol)
+		}
 		checks = append(checks, sv)
 		if sv.Supported && sv.MatchedCitation != "" {
 			recordCitation(sv.MatchedCitation)
@@ -349,7 +357,11 @@ func verifySingleSentence(
 	evNumbers := extractNumbers(numericEvidence)
 
 	// 2. Alphanumeric cultivar / standard / ontology code anchor verification.
-	claimCodes := codeAnchorRe.FindAllString(cleanSent, -1)
+	for _, id := range missingIdentifiers(cleanSent, candidates, nil) {
+		sv.Conflicts = append(sv.Conflicts, ConflictItem{SentenceIndex: idx, Type: ConflictAnchorMismatch,
+			ClaimValue: id, CitationIDs: citedIDs, Detail: "identifier absent from cited evidence: " + id})
+	}
+	claimCodes := codeAnchorRe.FindAllString(maskIDs(cleanSent, measurementIDs), -1)
 	upperEv := strings.ToUpper(allEvRaw)
 	for _, code := range claimCodes {
 		normCode := strings.ToUpper(strings.TrimSpace(code))
@@ -369,6 +381,10 @@ func verifySingleSentence(
 
 	// 3. Numeric, Calendar Year, Magnitude (1/1e3/1e6/1e9), and Undisclosed-as-Zero checks.
 	claimNumbers := extractNumbers(cleanSent)
+	if len(claimNumbers) == 2 && matchesThresholdPair(cleanSent, candidates, citedIDs, &sv) {
+		// Both operands were checked together, including units and logical connector.
+		claimNumbers = nil
+	}
 	for _, cn := range claimNumbers {
 		// 3a. 4-digit calendar year must match exactly.
 		if cn.IsYear {
@@ -576,6 +592,10 @@ func bindComparableNumbers(claim, evidence string, target parsedNumber, claimNum
 			claimCount++
 		}
 	}
+	if code := SucroseCultivar(claim); code != "" && target.Unit == "%" && claimCount == 1 {
+		values := cultivarPercentages(evidence, code, eligible)
+		return values, len(values) == 1
+	}
 	if len(eligible) <= 1 && claimCount <= 1 {
 		return eligible, true
 	}
@@ -655,6 +675,17 @@ func numberLocalLabel(text string, n parsedNumber, all []parsedNumber) (string, 
 	return normalize(left), normalize(right)
 }
 
+func singleProvince(text string) string {
+	var region string
+	for _, name := range provinceAnchor.FindAllString(strings.ToLower(text), -1) {
+		if region != "" && !mentionsRegion(name, region) {
+			return ""
+		}
+		region = name
+	}
+	return region
+}
+
 func boundNumericEvidence(claim string, candidates []*EvidenceEntry) string {
 	claimNums := extractNumbers(claim)
 	var years []string
@@ -667,6 +698,18 @@ func boundNumericEvidence(claim string, candidates []*EvidenceEntry) string {
 		}
 	}
 	codes := codeAnchorRe.FindAllString(claim, -1)
+	// A single-province measurement must bind to a row for that province.
+	// Keep multi-province comparisons on the existing local-label path.
+	var region, cultivar string
+	var standard evidenceID
+	if len(nonYearClaimNums) > 0 {
+		region = singleProvince(claim)
+		cultivar = measuredCultivar(claim)
+		if ids := standards(identifierText(claim)); len(ids) == 1 {
+			standard = ids[0]
+			codes = codeAnchorRe.FindAllString(maskIDs(claim, standardID), -1)
+		}
+	}
 	probe := NormalizeVerificationText(numberTokenRe.ReplaceAllString(claim, " "))
 	countMatchedNums := func(text string) int {
 		if len(nonYearClaimNums) == 0 {
@@ -686,6 +729,21 @@ func boundNumericEvidence(claim string, candidates []*EvidenceEntry) string {
 	best := ""
 	for _, candidate := range candidates {
 		for _, row := range splitClaimSentences(candidate.Content) {
+			if standard.key != "" && !standardRowMatches(standard, candidate.Title, row) {
+				continue
+			}
+			if cultivar != "" && !mentionsCultivar(row, cultivar) {
+				continue
+			}
+			if region != "" {
+				location := strings.ToLower(row)
+				if !provinceAnchor.MatchString(location) {
+					location = singleProvince(candidate.Title)
+				}
+				if !mentionsRegion(location, region) {
+					continue
+				}
+			}
 			bound := true
 			for _, year := range years {
 				if !strings.Contains(row, year) {
@@ -708,6 +766,11 @@ func boundNumericEvidence(claim string, candidates []*EvidenceEntry) string {
 				bestScore, best = score, row
 			}
 		}
+	}
+	if region != "" || cultivar != "" || standard.key != "" {
+		// Neither the chunk nor cross-script fallback may borrow a number
+		// from a different province, cultivar or standard.
+		return best
 	}
 	if best != "" {
 		// Same-script claims and any claim with calendar years remain strictly sentence-bound.
@@ -923,8 +986,7 @@ func extractNumbers(text string) []parsedNumber {
 	cleaned = pageOrdinalRe.ReplaceAllStringFunc(cleaned, func(m string) string { return strings.Repeat(" ", len(m)) })
 	// Strip code anchors like ROC22, GT42, NY/T 1234-2020 cultivar/standard IDs first
 	// so "ROC22" does not emit "22" as a standalone measurement!
-	cleaned = codeAnchorRe.ReplaceAllStringFunc(cleaned, func(m string) string {
-		// Preserve trailing 4-digit standard year if hyphenated, otherwise blank out code.
+	cleaned = codeAnchorRe.ReplaceAllStringFunc(maskIDs(cleaned, measurementIDs), func(m string) string {
 		return strings.Repeat(" ", len(m))
 	})
 
@@ -1256,7 +1318,41 @@ func resolveSentenceEvidence(
 	return resolved
 }
 
+var (
+	tableColumnLabel = regexp.MustCompile(`^(?:途径|类型|方法|项目|指标|内容|特征|说明|来源|依据|引用|单位|作物|品种|地区|年份|产量|比较项|是否经过愈伤组织)$`)
+	tableAlignment   = regexp.MustCompile(`^:?-{3,}:?$`)
+)
+
+// Only omit a label row with a matching Markdown alignment row. Data rows,
+// numeric headers and prose styled as a table must still be verified.
+func isLabelHeader(line, rule string) bool {
+	cells := func(s string) []string {
+		return strings.Split(strings.Trim(strings.TrimSpace(s), "|"), "|")
+	}
+	labels, align := cells(line), cells(rule)
+	if len(labels) < 2 || len(labels) != len(align) {
+		return false
+	}
+	for i, label := range labels {
+		if !tableColumnLabel.MatchString(strings.TrimSpace(label)) ||
+			!tableAlignment.MatchString(strings.TrimSpace(align[i])) {
+			return false
+		}
+	}
+	return true
+}
+
 func splitClaimSentences(text string) []string {
+	if strings.Contains(text, "|") {
+		lines := strings.Split(text, "\n")
+		for i := 0; i+2 < len(lines); i++ {
+			if strings.Contains(lines[i+2], "|") && isLabelHeader(lines[i], lines[i+1]) {
+				lines[i], lines[i+1] = "", ""
+				i++
+			}
+		}
+		text = strings.Join(lines, "\n")
+	}
 	runes := []rune(strings.TrimSpace(text))
 	if len(runes) == 0 {
 		return nil

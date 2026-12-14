@@ -52,7 +52,7 @@ func (s *knowledgeBaseService) processSearchResults(ctx context.Context,
 	primaryForEnrichment := make([]*types.Chunk, 0, len(allChunks))
 	for _, chunk := range allChunks {
 		chunkMap[chunk.ID] = chunk
-		if allowParseRisk || !isQuarantinedHit(chunk, knowledgeMap[chunk.KnowledgeID], "") {
+		if visibleSearchHit(chunk, knowledgeMap[chunk.KnowledgeID], index.riskTags[chunk.ID], allowParseRisk) {
 			primaryForEnrichment = append(primaryForEnrichment, chunk)
 		}
 	}
@@ -103,6 +103,7 @@ func (s *knowledgeBaseService) processSearchResults(ctx context.Context,
 
 // chunkIndex holds pre-computed lookup structures for processing search results.
 type chunkIndex struct {
+	riskTags        map[string]string // Preserve raw quarantine tags through context expansion.
 	knowledgeIDs    []string
 	chunkIDs        []string
 	scores          map[string]float64
@@ -116,6 +117,7 @@ type chunkIndex struct {
 // from the raw retrieval results.
 func (s *knowledgeBaseService) buildChunkIndex(chunks []*types.IndexWithScore) *chunkIndex {
 	idx := &chunkIndex{
+		riskTags:        make(map[string]string),
 		scores:          make(map[string]float64, len(chunks)),
 		vectorScores:    make(map[string]float64, len(chunks)),
 		matchTypes:      make(map[string]types.MatchType, len(chunks)),
@@ -125,6 +127,9 @@ func (s *knowledgeBaseService) buildChunkIndex(chunks []*types.IndexWithScore) *
 
 	processedKnowledgeIDs := make(map[string]bool)
 	for _, chunk := range chunks {
+		if isQuarantinedHit(nil, nil, chunk.TagID) {
+			idx.riskTags[chunk.ChunkID] = chunk.TagID
+		}
 		if !processedKnowledgeIDs[chunk.KnowledgeID] {
 			idx.knowledgeIDs = append(idx.knowledgeIDs, chunk.KnowledgeID)
 			processedKnowledgeIDs[chunk.KnowledgeID] = true
@@ -216,6 +221,13 @@ func (s *knowledgeBaseService) hasImageChunks(chunks []*types.Chunk) bool {
 	return false
 }
 
+// Index entries can become searchable before document processing finishes.
+// Audit mode relaxes quarantine only, never document readiness.
+func visibleSearchHit(chunk *types.Chunk, knowledge *types.Knowledge, rawTagID string, audit bool) bool {
+	return knowledge != nil && knowledge.ParseStatus == types.ParseStatusCompleted &&
+		knowledge.EnableStatus == "enabled" && (audit || !isQuarantinedHit(chunk, knowledge, rawTagID))
+}
+
 // isQuarantinedHit reports whether a chunk, knowledge record, or raw index tag
 // belongs to a ParseRisk-quarantined document.
 func isQuarantinedHit(chunk *types.Chunk, knowledge *types.Knowledge, rawTagID string) bool {
@@ -269,7 +281,7 @@ func (s *knowledgeBaseService) assembleSearchResults(
 
 		score := idx.scores[chunk.ID]
 		if knowledge, ok := knowledgeMap[chunk.KnowledgeID]; ok {
-			if !allowParseRisk && isQuarantinedHit(chunk, knowledge, inputChunk.TagID) {
+			if !visibleSearchHit(chunk, knowledge, idx.riskTags[chunk.ID], allowParseRisk) {
 				continue
 			}
 			matchType := idx.matchTypes[chunk.ID]
@@ -306,7 +318,7 @@ func (s *knowledgeBaseService) assembleSearchResults(
 			}
 
 			if knowledge, ok := knowledgeMap[chunk.KnowledgeID]; ok {
-				if !allowParseRisk && isQuarantinedHit(chunk, knowledge, "") {
+				if !visibleSearchHit(chunk, knowledge, idx.riskTags[chunkID], allowParseRisk) {
 					continue
 				}
 				matchType := types.MatchTypeParentChunk

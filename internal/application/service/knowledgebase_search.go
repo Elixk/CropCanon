@@ -318,7 +318,11 @@ func (s *knowledgeBaseService) hybridSearchCandidates(ctx context.Context,
 	if tenantInfo != nil {
 		retrievalCfg = tenantInfo.RetrievalConfig
 	}
-	deduplicatedChunks := fuseOrDeduplicate(ctx, vectorLists, keywordLists, retrievalCfg)
+	deduplicatedChunks := fuseQueryCandidates(ctx, params.QueryText, vectorLists, keywordLists, retrievalCfg)
+	if len(vectorLists) > 0 && len(keywordLists) > 0 && kb.Type != types.KnowledgeBaseTypeFAQ &&
+		(retrievalCfg == nil || (retrievalCfg.RRFVectorWeight <= 0 && retrievalCfg.RRFKeywordWeight <= 0)) {
+		s.preferLocatedPassage(ctx, params.QueryText, deduplicatedChunks)
+	}
 
 	kb.EnsureDefaults()
 

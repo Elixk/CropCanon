@@ -284,15 +284,8 @@ func (g *pgRepository) KeywordsRetrieve(ctx context.Context,
 		SQL:  "(is_enabled IS NULL OR is_enabled = ?)",
 		Vars: []interface{}{true},
 	})
-	if exclusion := generatedQuestionExclusionClause(params.ExcludeGeneratedQuestionKBIDs); exclusion != nil {
-		conds = append(conds, exclusion)
-	}
-	conds = append(conds, clause.OrderBy{Columns: []clause.OrderByColumn{
-		{Column: clause.Column{Name: "score"}, Desc: true},
-	}})
-
 	var embeddingDBList []pgVectorWithScore
-	err = g.db.WithContext(ctx).Clauses(conds...).
+	query := g.db.WithContext(ctx).Model(&pgVector{}).Clauses(conds...).
 		Select([]string{
 			scoreFunction + "(id) as score",
 			"id",
@@ -303,7 +296,14 @@ func (g *pgRepository) KeywordsRetrieve(ctx context.Context,
 			"knowledge_id",
 			"knowledge_base_id",
 			"tag_id",
-		}).
+		})
+	if exclusion := generatedQuestionExclusionClause(params.ExcludeGeneratedQuestionKBIDs); exclusion != nil {
+		// pg_search 0.25 rejects the cross-column substring predicate in its
+		// scoring scan. OFFSET 0 prevents PostgreSQL from flattening the scan.
+		// Exclude generated questions before ranking and limiting candidates.
+		query = g.db.WithContext(ctx).Table("(? OFFSET 0) AS hits", query).Select("*").Clauses(exclusion)
+	}
+	err = query.Order(clause.OrderByColumn{Column: clause.Column{Name: "score"}, Desc: true}).
 		Limit(int(params.TopK)).
 		Find(&embeddingDBList).Error
 

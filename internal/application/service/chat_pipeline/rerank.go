@@ -182,6 +182,11 @@ func (p *PluginRerank) OnEvent(ctx context.Context,
 			for _, idx := range picks {
 				dppResults = append(dppResults, boostedScored[idx])
 			}
+			if terms := cultureTerms(chatManage); len(terms) > 0 {
+				preserveCultureEvidence(terms, dppResults, boostedScored)
+			} else {
+				preserveCultivarMeasurement(chatManage, dppResults, boostedScored)
+			}
 		}
 		for _, r := range res.Results {
 			if r != nil && r.Metadata[types.MetadataKeptBy] == types.KeptByImageVector {

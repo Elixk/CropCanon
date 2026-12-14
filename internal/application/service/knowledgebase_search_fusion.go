@@ -4,6 +4,9 @@ import (
 	"context"
 	"math"
 	"slices"
+	"strings"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/Tencent/WeKnora/internal/logger"
 	"github.com/Tencent/WeKnora/internal/types"
@@ -42,6 +45,226 @@ func flattenLists(lists [][]*types.IndexWithScore) []*types.IndexWithScore {
 		out = append(out, list...)
 	}
 	return out
+}
+
+// fuseQueryCandidates preserves one strong lexical hit before the candidate cut.
+// With default RRF weights the best keyword-only hit scores 0.3, below even
+// the 80th vector-only hit. The reranker cannot recover a discarded passage.
+// Retain its keyword-only normalized score if stronger; never synthesize a
+// vector hit or insert a row not returned by the scoped, filtered retrievers.
+func fuseQueryCandidates(ctx context.Context, query string, vectors, keywords [][]*types.IndexWithScore,
+	cfg *types.RetrievalConfig,
+) []*types.IndexWithScore {
+	// A tenant's custom weighting is an explicit ranking policy.
+	if len(vectors) == 0 || len(keywords) == 0 || (cfg != nil && (cfg.RRFVectorWeight > 0 || cfg.RRFKeywordWeight > 0)) {
+		return fuseOrDeduplicate(ctx, vectors, keywords, cfg)
+	}
+	// Fusion rewrites the raw scores, so read keyword evidence first.
+	bestID, bestScore := literalKeywordLeader(query, keywords)
+	if bestID == "" {
+		bestID, bestScore = fullKeywordLeader(query, keywords)
+	}
+	result := fuseOrDeduplicate(ctx, vectors, keywords, cfg)
+	if bestID != "" {
+		for _, hit := range result {
+			if hit.ChunkID == bestID && hit.Score < bestScore {
+				hit.Score = bestScore
+				slices.SortStableFunc(result, sortByScoreDesc)
+				break
+			}
+		}
+	}
+	return result
+}
+
+// A keyword list copied from a paper need not occur as a contiguous phrase.
+// Limit this fallback to distinct long Latin words; never discard a number,
+// identifier, punctuation mark or non-Latin qualifier to manufacture a match.
+func fullKeywordLeader(query string, lists [][]*types.IndexWithScore) (string, float64) {
+	terms := strings.Fields(strings.ToLower(query))
+	if len(terms) < 5 || len(terms) > 12 {
+		return "", 0
+	}
+	for i, term := range terms {
+		if utf8.RuneCountInString(term) < 5 || slices.Contains(terms[:i], term) ||
+			strings.IndexFunc(term, func(r rune) bool { return !unicode.Is(unicode.Latin, r) }) >= 0 {
+			return "", 0
+		}
+	}
+	var best string
+	for _, list := range lists {
+		var leader *types.IndexWithScore
+		tied := false
+		for _, h := range list {
+			if h == nil || math.IsNaN(h.Score) || h.Score < 1 {
+				continue
+			}
+			if leader == nil || h.Score > leader.Score {
+				leader, tied = h, false
+			} else if h.Score == leader.Score && h.ChunkID != leader.ChunkID {
+				tied = true
+			}
+		}
+		// A unique keyword leader with raw score >= 1 normalizes to 1
+		// in the keyword-only path. Reuse that score, never a vector score.
+		if leader == nil || tied || math.IsInf(leader.Score, 1) || leader.ChunkID == "" ||
+			leader.SourceType != types.ChunkSourceType ||
+			types.IsGeneratedQuestionSource(leader.ChunkID, leader.SourceID, leader.SourceType) {
+			continue
+		}
+		if !slices.ContainsFunc(terms, func(term string) bool { return !containsSearchPhrase(leader.Content, term) }) &&
+			(best == "" || leader.ChunkID < best) {
+			best = leader.ChunkID
+		}
+	}
+	if best == "" {
+		return "", 0
+	}
+	return best, 1
+}
+
+// A literal runner-up can refine the top document, never replace it with
+// another document. Compare only list-normalized scores across indexes.
+func literalKeywordLeader(query string, keywords [][]*types.IndexWithScore) (string, float64) {
+	terms := strings.Fields(strings.ToLower(query))
+	phrase := strings.Join(terms, " ")
+	// Require a phrase, not an isolated crop name or a short acronym.
+	if utf8.RuneCountInString(phrase) < 8 || (len(terms) < 4 && strings.IndexFunc(phrase, func(r rune) bool {
+		return unicode.Is(unicode.Han, r)
+	}) < 0) {
+		return "", 0
+	}
+	var bestID string
+	var bestScore float64
+	for _, list := range keywords {
+		var top, second float64
+		var leader *types.IndexWithScore
+		for _, hit := range list {
+			if hit == nil || math.IsInf(hit.Score, 1) {
+				continue
+			}
+			if hit.Score > top {
+				second, top, leader = top, hit.Score, hit
+			} else if hit.Score > second {
+				second = hit.Score
+			}
+		}
+		if leader == nil || min(top, 1.0) < bestScore {
+			continue
+		}
+		for _, hit := range list {
+			if hit == nil || hit.Score <= 0 || hit.SourceType != types.ChunkSourceType ||
+				types.IsGeneratedQuestionSource(hit.ChunkID, hit.SourceID, hit.SourceType) {
+				continue
+			}
+			if hit.Score != top && (hit.Score != second || hit.KnowledgeID == "" ||
+				hit.KnowledgeID != leader.KnowledgeID || hit.KnowledgeBaseID != leader.KnowledgeBaseID ||
+				leader.SourceType != types.ChunkSourceType ||
+				types.IsGeneratedQuestionSource(leader.ChunkID, leader.SourceID, leader.SourceType)) {
+				continue
+			}
+			score := hit.Score / max(top, 1.0)
+			// List completion order varies when multiple stores fan out.
+			if (score > bestScore || (score == bestScore && hit.ChunkID < bestID)) && containsSearchPhrase(hit.Content, phrase) {
+				bestID, bestScore = hit.ChunkID, score
+			}
+		}
+	}
+	return bestID, bestScore
+}
+
+func containsSearchPhrase(content, phrase string) bool {
+	text := strings.ToLower(strings.Join(strings.Fields(content), " "))
+	if phrase == "" {
+		return false
+	}
+	word := func(r rune) bool {
+		return unicode.Is(unicode.Latin, r) || unicode.IsDigit(r) || r == '_'
+	}
+	first, _ := utf8.DecodeRuneInString(phrase)
+	last, _ := utf8.DecodeLastRuneInString(phrase)
+	for {
+		left, right, found := strings.Cut(text, phrase)
+		if !found {
+			return false
+		}
+		before, _ := utf8.DecodeLastRuneInString(left)
+		after, _ := utf8.DecodeRuneInString(right)
+		// A copied passage may end inside a word. Keep strict boundaries for
+		// short terms, numbers and identifiers; require a long verbatim prefix.
+		if (!word(first) || !word(before)) && (!word(last) || !word(after) ||
+			(unicode.Is(unicode.Latin, after) && longPassagePrefix(phrase))) {
+			return true
+		}
+		text = right
+	}
+}
+
+func longPassagePrefix(phrase string) bool {
+	terms := strings.Fields(phrase)
+	if len(terms) < 10 || utf8.RuneCountInString(phrase) < 64 {
+		return false
+	}
+	tail := terms[len(terms)-1]
+	return utf8.RuneCountInString(tail) >= 3 && strings.IndexFunc(tail, func(r rune) bool {
+		return !unicode.Is(unicode.Latin, r)
+	}) < 0
+}
+
+// A recurring passage cannot identify one particular page. Prefer a verified
+// occurrence over an unlocated copy, without changing the winning document.
+func (s *knowledgeBaseService) preferLocatedPassage(ctx context.Context, query string, hits []*types.IndexWithScore) {
+	phrase := strings.ToLower(strings.Join(strings.Fields(query), " "))
+	if len(hits) < 2 || utf8.RuneCountInString(phrase) < 64 || hits[0].KnowledgeID == "" {
+		return
+	}
+	first := hits[0]
+	var ids []string
+	for i, h := range hits {
+		if h.KnowledgeID != first.KnowledgeID || h.KnowledgeBaseID != first.KnowledgeBaseID ||
+			h.SourceType != types.ChunkSourceType || types.IsGeneratedQuestionSource(h.ChunkID, h.SourceID, h.SourceType) ||
+			!containsSearchPhrase(h.Content, phrase) {
+			if i == 0 {
+				return
+			}
+			continue
+		}
+		ids = append(ids, h.ChunkID)
+		if len(ids) == 32 {
+			break
+		}
+	}
+	if len(ids) < 2 {
+		return
+	}
+	chunks, err := s.listChunksByIDWithShared(ctx, types.MustTenantIDFromContext(ctx), ids)
+	if err != nil {
+		return
+	}
+	preferVerifiedOccurrence(hits, chunks, phrase)
+}
+
+func preferVerifiedOccurrence(hits []*types.IndexWithScore, chunks []*types.Chunk, phrase string) {
+	located := make(map[string]bool)
+	for _, c := range chunks {
+		if c.KnowledgeID != hits[0].KnowledgeID || c.KnowledgeBaseID != hits[0].KnowledgeBaseID ||
+			!c.IsEnabled || c.IndexStatus == "processing" || c.IndexStatus == "failed" {
+			continue
+		}
+		for _, loc := range c.SourceLocators {
+			if loc.Page > 0 && loc.Mapping == "exact" && containsSearchPhrase(loc.Quote, phrase) {
+				located[c.ID] = true
+				break
+			}
+		}
+	}
+	for i, h := range hits {
+		if located[h.ChunkID] {
+			h.Score, hits[0].Score = hits[0].Score, h.Score
+			hits[0], hits[i] = hits[i], hits[0]
+			return
+		}
+	}
 }
 
 // fuseOrDeduplicate either fuses vector+keyword results via RRF or deduplicates

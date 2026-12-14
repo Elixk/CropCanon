@@ -28,6 +28,19 @@ func newKeywordTestRepository(t *testing.T) (*pgRepository, sqlmock.Sqlmock) {
 	return NewPostgresRetrieveEngineRepository(gdb).(*pgRepository), mock
 }
 
+func TestKeywordsRetrieveGeneratedQuestionsOutsideScoringBeforeLimit(t *testing.T) {
+	repo, mock := newKeywordTestRepository(t)
+	repo.keywordScoreFunction = "paradedb.score"
+	mock.ExpectQuery(`SELECT \* FROM \(SELECT paradedb\.score\(id\).*FROM "embeddings" WHERE "knowledge_base_id" = \$1.*tag_id NOT IN \(\$2\).*content \|\|\| \$3.*is_enabled = \$4\)+ OFFSET 0\) AS hits WHERE .*NOT \(knowledge_base_id IN \(\$5\).*substr\(source_id,.*ORDER BY "score" DESC LIMIT \$6`).
+		WithArgs("test", "parse_risk", "甘蔗", true, "test", 3).
+		WillReturnRows(sqlmock.NewRows([]string{"id", "score"}))
+	_, err := repo.KeywordsRetrieve(context.Background(), types.RetrieveParams{
+		Query: "甘蔗", KnowledgeBaseIDs: []string{"test"}, ExcludeTagIDs: []string{"parse_risk"},
+		ExcludeGeneratedQuestionKBIDs: []string{"test"}, TopK: 3,
+	})
+	require.NoError(t, err)
+}
+
 // Exercise the actual query path for both backends, including scope filters,
 // bound query text, score mapping, and reuse of the per-connection detection.
 func TestKeywordsRetrieveScoreFunctionCompatibility(t *testing.T) {
