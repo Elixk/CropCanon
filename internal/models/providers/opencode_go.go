@@ -2,7 +2,8 @@
 //
 // Gateway contract:
 //   - OpenAI Chat Completions wire protocol (/chat/completions) under a base URL
-//     (default https://opencode.ai/zen/go/v1);
+//     (default https://opencode.ai/inference/go/openai/v1; legacy /zen/go/v1
+//     remains recognized for existing model rows);
 //   - requires a non-empty client User-Agent (default "opencode/1.0", configurable
 //     via ExtraConfig["user_agent"] or CustomHeaders["User-Agent"]);
 //   - injects a stable per-session `x-opencode-session` HTTP header resolved from
@@ -30,7 +31,7 @@ const (
 	// OpenCodeGoID is the provider identifier stored on model rows.
 	OpenCodeGoID = "opencode_go"
 	// OpenCodeGoBaseURL is the default OpenCode Go OpenAI-compatible endpoint.
-	OpenCodeGoBaseURL = "https://opencode.ai/zen/go/v1"
+	OpenCodeGoBaseURL = "https://opencode.ai/inference/go/openai/v1"
 	// OpenCodeGoDefaultUserAgent is the default User-Agent required by the gateway.
 	OpenCodeGoDefaultUserAgent = "opencode/1.0"
 	// OpenCodeGoSessionHeader is the sticky per-session header sent to OpenCode Go.
@@ -58,7 +59,7 @@ func newOpenCodeGoProvider() *Definition {
 		Order:        35,
 		RequiresAuth: true,
 		Auth:         AuthBearer,
-		URLPatterns:  []string{"opencode.ai/zen/go"},
+		URLPatterns:  []string{"opencode.ai/inference/go", "opencode.ai/zen/go"},
 		DefaultBaseURLs: map[types.ModelType]string{
 			types.ModelTypeKnowledgeQA: OpenCodeGoBaseURL,
 			types.ModelTypeVLLM:        OpenCodeGoBaseURL,

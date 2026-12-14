@@ -201,6 +201,16 @@ func TestOpenCodeGoDefaultUserAgentAndStreamReasoningSeparation(t *testing.T) {
 	require.Equal(t, "ok", payload["status"])
 }
 
+func TestOpenCodeGoURLDetectionSupportsInferenceAndLegacyZenEndpoints(t *testing.T) {
+	require.Equal(t, "https://opencode.ai/inference/go/openai/v1", providers.OpenCodeGoBaseURL)
+	for _, rawURL := range []string{
+		"https://opencode.ai/inference/go/openai/v1",
+		"https://opencode.ai/zen/go/v1",
+	} {
+		require.Equal(t, providers.OpenCodeGoID, modelruntime.DetectByURL(rawURL), "url=%s", rawURL)
+	}
+}
+
 func TestLocalCropInferenceEmbeddingsAndRerankRoundTrip(t *testing.T) {
 	t.Setenv("SSRF_WHITELIST", "127.0.0.1")
 
