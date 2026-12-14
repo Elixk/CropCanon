@@ -175,3 +175,65 @@ func TestImagePlaceholderDoesNotInvalidateVerifiedTextLocators(t *testing.T) {
 		require.False(t, loc.Partial)
 	}
 }
+
+func TestRemapBlocksPreservesLongBookLocatorsAcrossImageRewritesAndRepeatedHeaders(t *testing.T) {
+	var oldBuf, newBuf strings.Builder
+	var blocks []types.SourceBlock
+
+	appendBlock := func(oldPart, newPart string, loc types.SourceLocator) {
+		start := len([]rune(oldBuf.String()))
+		oldBuf.WriteString(oldPart)
+		end := len([]rune(oldBuf.String()))
+		newBuf.WriteString(newPart)
+		blocks = append(blocks, types.SourceBlock{Start: start, End: end, Locator: loc})
+		oldBuf.WriteString("\n\n")
+		newBuf.WriteString("\n\n")
+	}
+
+	// Simulate a 120-page book with repeated running headers, repeated captions,
+	// embedded image URL rewrites, and an HTML table rewrite in the middle.
+	for page := 1; page <= 120; page++ {
+		header := "2.40 Clovia conifer Walker"
+		appendBlock(header, header, types.SourceLocator{Type: types.SourceLocatorPDF, Page: page, BBox: []float64{0.1, 0.05, 0.5, 0.08}})
+
+		if page%10 == 0 {
+			oldImg := "![book_page.jpg](images/book_page_" + string(rune('a'+page/10)) + ".jpg)"
+			newImg := "![book_page.jpg](resource://hash_" + string(rune('a'+page/10)) + ")"
+			appendBlock(oldImg, newImg, types.SourceLocator{Type: types.SourceLocatorPDF, Page: page})
+		}
+
+		if page == 58 {
+			appendBlock(
+				"<table><tr><td>限值</td><td>&lt;1.5</td></tr></table>",
+				"| 限值 | <1.5 |",
+				types.SourceLocator{Type: types.SourceLocatorPDF, Page: page},
+			)
+		}
+
+		body := "Sugarcane stalk borer management paragraph unique token page_" + strings.Repeat("x", page%7+1) + "_" + string(rune('A'+page%26)) + "_" + string(rune('0'+page%10)) + "_" + string(rune('0'+(page/10)%10)) + "_" + string(rune('0'+(page/100)%10)) + "."
+		appendBlock(body, body, types.SourceLocator{Type: types.SourceLocatorPDF, Page: page, BBox: []float64{0.1, 0.2, 0.9, 0.4}})
+	}
+
+	oldText := oldBuf.String()
+	newText := newBuf.String()
+	remapped := RemapBlocks(blocks, oldText, newText)
+	idx := NewIndex(newText, remapped)
+
+	// Every single page from 1 to 120 must retain its exact page locator and bbox.
+	for page := 1; page <= 120; page++ {
+		marker := "page_" + strings.Repeat("x", page%7+1) + "_" + string(rune('A'+page%26)) + "_" + string(rune('0'+page%10)) + "_" + string(rune('0'+(page/10)%10)) + "_" + string(rune('0'+(page/100)%10))
+		at := runeIndex(newText, marker)
+		require.GreaterOrEqual(t, at, 0, "missing marker for page %d", page)
+		locs := idx.Locators(at, at+len([]rune(marker)))
+		require.Len(t, locs, 1, "page %d lost locator after RemapBlocks", page)
+		require.Equal(t, page, locs[0].Page, "page %d mapped to wrong page", page)
+		require.Equal(t, []float64{0.1, 0.2, 0.9, 0.4}, locs[0].BBox, "page %d lost bbox", page)
+	}
+
+	// Rewritten table on page 58 must also stay anchored on page 58.
+	tblAt := runeIndex(newText, "| 限值 | <1.5 |")
+	require.GreaterOrEqual(t, tblAt, 0)
+	tblLocs := idx.Locators(tblAt, tblAt+len([]rune("| 限值 | <1.5 |")))
+	require.Len(t, tblLocs, 1)
+	require.Equal(t, 58, tblLocs[0].Page)
+}

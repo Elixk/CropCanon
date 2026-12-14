@@ -116,23 +116,172 @@ func (r *Remapper) lineLen(starts []int, total, j int) int {
 }
 
 // RemapBlocks re-aims blocks recorded against oldText at newText. Blocks
-// that collapse to nothing are dropped.
+// whose lines survived unchanged are mapped directly only when the exact text
+// (ignoring carriage-return differences) matches byte-for-byte; blocks that
+// touch rewritten lines (image URL rewrites, HTML-to-Markdown tables) are
+// re-aligned strictly within the bounded window between their nearest paired
+// anchor lines so a local rewrite or repeated header can never hijack the
+// alignment cursor across pages. Proportional interpolation is never used.
 func RemapBlocks(blocks []types.SourceBlock, oldText, newText string) []types.SourceBlock {
 	if len(blocks) == 0 || oldText == newText {
 		return blocks
 	}
-	// Re-align full block text after markup/URL rewrites. Proportional
-	// interpolation can manufacture a location for deleted or changed content.
 	oldRunes := []rune(oldText)
-	units := make([]Unit, 0, len(blocks))
+	newRunes := []rune(newText)
+	oldKeys, oldStarts, oldLen := splitLines(oldText)
+	newKeys, newStarts, newLen := splitLines(newText)
+	pair := matchLines(oldKeys, newKeys)
+
+	// Fast exact-line remapping for blocks on contiguous paired lines, and
+	// bounded-window Align fallback for blocks touching rewritten lines.
+	type windowKey struct{ start, end int }
+	type pendingBlock struct {
+		win  windowKey
+		unit Unit
+	}
+
+	out := make([]types.SourceBlock, 0, len(blocks))
+	var pending []pendingBlock
+
+	flushPending := func() {
+		if len(pending) == 0 {
+			return
+		}
+		win := pending[0].win
+		if win.end > win.start {
+			units := make([]Unit, len(pending))
+			for i, p := range pending {
+				units[i] = p.unit
+			}
+			winText := string(newRunes[win.start:win.end])
+			for _, b := range Align(winText, units) {
+				b.Start += win.start
+				b.End += win.start
+				out = append(out, b)
+			}
+		}
+		pending = pending[:0]
+	}
+
+	lineOf := func(pos int) int {
+		i := sort.SearchInts(oldStarts, pos+1) - 1
+		if i < 0 {
+			return 0
+		}
+		if i >= len(oldStarts) {
+			return len(oldStarts) - 1
+		}
+		return i
+	}
+
+	lineContentLen := func(starts []int, keys []string, idx int) int {
+		return runeCount(keys[idx])
+	}
+
+	// Precompute nearest paired anchor line at-or-before and at-or-after each old line.
+	prevPair := make([]int, len(pair))
+	lastPaired := -1
+	for i, j := range pair {
+		if j >= 0 {
+			lastPaired = j
+		}
+		prevPair[i] = lastPaired
+	}
+	nextPair := make([]int, len(pair))
+	nextPaired := -1
+	for i := len(pair) - 1; i >= 0; i-- {
+		if pair[i] >= 0 {
+			nextPaired = pair[i]
+		}
+		nextPair[i] = nextPaired
+	}
+
 	for _, b := range blocks {
 		if b.Start < 0 || b.End > len(oldRunes) || b.End <= b.Start {
 			continue
 		}
+		lo := lineOf(b.Start)
+		hi := lineOf(b.End - 1)
+
+		// Try exact contiguous paired-line mapping first.
+		contiguous := pair[lo] >= 0
+		if contiguous {
+			for k := lo + 1; k <= hi; k++ {
+				if pair[k] != pair[lo]+(k-lo) {
+					contiguous = false
+					break
+				}
+			}
+		}
+		if contiguous {
+			nLo, nHi := pair[lo], pair[hi]
+			relStart := b.Start - oldStarts[lo]
+			if nLoLen := lineContentLen(newStarts, newKeys, nLo); relStart > nLoLen {
+				relStart = nLoLen
+			}
+			newStart := newStarts[nLo] + relStart
+
+			oldHiContent := lineContentLen(oldStarts, oldKeys, hi)
+			newHiContent := lineContentLen(newStarts, newKeys, nHi)
+			relEnd := b.End - oldStarts[hi]
+			var newEnd int
+			if relEnd <= oldHiContent {
+				newEnd = newStarts[nHi] + min(relEnd, newHiContent)
+			} else {
+				// Block end included line terminator (\r and/or \n).
+				newEnd = newStarts[nHi] + newHiContent
+				if oldRunes[b.End-1] == '\n' && newEnd < newLen && newRunes[newEnd] == '\n' {
+					newEnd++
+				} else if newEnd < newLen && newRunes[newEnd] == '\r' && newEnd+1 < newLen && newRunes[newEnd+1] == '\n' && oldRunes[b.End-1] == '\n' {
+					newEnd += 2
+				}
+			}
+			if newStart >= 0 && newEnd > newStart && newEnd <= len(newRunes) {
+				oldSlice := strings.ReplaceAll(string(oldRunes[b.Start:b.End]), "\r", "")
+				newSlice := strings.ReplaceAll(string(newRunes[newStart:newEnd]), "\r", "")
+				if oldSlice == newSlice {
+					flushPending()
+					out = append(out, types.SourceBlock{Start: newStart, End: newEnd, Locator: b.Locator})
+					continue
+				}
+			}
+		}
+
+		// Bounded local Align fallback for rewritten lines.
+		winStart := 0
+		if lo > 0 && prevPair[lo-1] >= 0 {
+			pj := prevPair[lo-1]
+			winStart = newStarts[pj] + lineContentLen(newStarts, newKeys, pj)
+			if winStart < newLen && newRunes[winStart] == '\r' {
+				winStart++
+			}
+			if winStart < newLen && newRunes[winStart] == '\n' {
+				winStart++
+			}
+		}
+		winEnd := newLen
+		if hi+1 < len(oldStarts) && nextPair[hi+1] >= 0 {
+			winEnd = newStarts[nextPair[hi+1]]
+		}
+		if winEnd < winStart {
+			winStart, winEnd = 0, newLen
+		}
+		win := windowKey{start: winStart, end: winEnd}
+		if len(pending) > 0 && pending[0].win != win {
+			flushPending()
+		}
 		text := normalizeMarkdown(string(oldRunes[b.Start:b.End])).text
-		units = append(units, Unit{Text: text, Locator: b.Locator})
+		pending = append(pending, pendingBlock{
+			win:  win,
+			unit: Unit{Text: text, Locator: b.Locator},
+		})
 	}
-	return Align(newText, units)
+	flushPending()
+	if len(out) > 1 {
+		SortBlocks(out)
+	}
+	_ = oldLen
+	return out
 }
 
 // splitLines returns each line's comparison key (without its line break or a
