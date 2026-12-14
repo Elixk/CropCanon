@@ -1,0 +1,47 @@
+# CropCanon 阶段 2 P0 收口：#61 正式入库、备份真机恢复演练、#48/#56 评估与代码基线对齐
+
+- **核验时间**：`2026-12-14 20:54 CST`（全部指标均为当次实机核验 `VERIFIED`）
+- **在线基线**：`cropcanon-stage-app:qa-1213-r14`、`cropcanon-stage-docreader:qa-1213-r8`、`cropcanon-stage-frontend:qa-1212-r7`（11 容器全 `healthy`，`linux5` 双 RTX 4090 显存占用 `0 MiB`，`mac2` 双服务连续稳跑 9 天 20 小时+）
+
+---
+
+## 1. `#61`（《Modern Sugarcane Diseases》）正式入库闭环（`VERIFIED`）
+
+- **正式库文档**：知识库 `甘蔗书籍`（`64316413-cb94-4ace-8f6d-ecb6e72b20b0`，已绑定 `甘蔗科研问答` 智能体），新文档 ID `b7c688cf-5874-4443-8e51-48e8acb24af8`（文件名 `Modern Sugarcane Diseases.pdf`），耗时 `247.4s` 原生解析与 `mac2` 2048 维向量化完成；原件鉴权下载 SHA-256（`5a582123...392c46b`）与 MD5（`a029ac40...1d4e219b0`）三端 100% 匹配。
+- **离线页码补齐**：对新文档全部 `1,491` 条原生切片运行 `scripts/book_page_candidates.py` 同源算法，无冲突补回 **`100`** 条精确页码定位（`existing=1358, candidate=100, cross_page=20, insufficient=13, order_conflict=0`），`partial=true` 零伪造 BBox。
+- **补充切片重建**：以全新 UUID 在正式文档下重建第 230 页图注（`ccfe9765-9846-4a05-a576-b982ee5fb25b`，`Fig. 2.37`/`2.38`）与第 430 页 `Table 3` 含全部 11 个核验比较符（`b680c915-a916-47f6-9f3b-ea04e874c86e`）及对应 `mac2` 2048 维向量（未照搬隔离库任何 ID）。
+- **最终数据态**：`1,493` 切片 / `1,493` 向量（`min_dim = max_dim = 2048`，0 孤立）、`1,460 / 1,493` 切片具定位（`97.79%`）、覆盖 `416 / 439` 页（`94.76%`）；第 274–295 页全彩图版页 50/50 图注核实完整无缺；全书另记录 71 条切片含符号字体控制字符（`\x01` 63 处为 `°`、`\x04` 37 处为 `·`、`\x05` 4 处为 p.426–437 `50 ± 0.5 °C`），不含其余 `\x06/\x07` 比较符错误。
+- **风险标记解除与双模式验证**：
+  - 解除前默认模式 6 探针 `0/6` 命中、审计模式 `6/6` 第 1 名；
+  - 按 `internal/cropcanon/quarantine/quarantine.go` 的 `ApplyToKnowledge` 契约同步清理 `chunks.tag_id`、`embeddings.tag_id`、`knowledges.metadata.parse_risk=false` 并**删除 `quarantine_tag_id`**（原 3 条 `risk_reasons` 移存至 `resolved_risk_reasons` 保留审计轨迹）；
+  - 解除后正式库 `甘蔗书籍` 默认模式 6 组活体探针（前段 p.30、中段 p.198、新修页码 p.301、后段 p.374、p.230 图注、p.430 Table 3）**`6/6` 以 `1.0` 分命中第 1 名且页码精确匹配**；正式 `甘蔗书籍` 库更新为 **`7/7` 完成、`0` 风险**；隔离库原件（`13f647a6-...`）保持 `parse_risk=true` 与默认 0 命中。
+- **远端审计与回滚资产**：`/data/cropcanon-v2/ingest/book-061-formal-v1/`（`upload.json`、`candidates.jsonl`、`rollback-locators.jsonl`、`supplement.json`、`risk-clearance.json`，权限 `0600`）。
+
+---
+
+## 2. 最新每日备份（`daily-20261213T192001Z`）隔离恢复演练（`VERIFIED`）
+
+- **数据库全量真机恢复**：一次性无网隔离容器 `paradedb/paradedb:v0.25.11-pg17` 实测 `pg_restore --exit-on-error` **`0` 错误通过**，耗时 **`111s`**；还原计数与 `OK.json` 1:1 吻合：`knowledges=1,475`、`chunks=151,617`、`embeddings=151,617`（全 `2048` 维）、`knowledge_bases=11`、`users=2`、`models=5`；成功重建 `embeddings_embedding_idx_2048`（`1,181 MB`）与 `embeddings_search_idx`（`80 MB`）；抽检 `#61` 隔离件 `1,492` 切片、`#54` 正式件 `6,312` 切片、PaperPipe 文档 `21` 篇全部吻合；演练容器已销毁归零。
+- **其他备份件校验**：`config.aesgcm` 内存解密验证通过，`.env`、`docker-compose.yml`、`llm-bridge.conf` 三份配置与线上 SHA-256 3/3 一致；`graph.json`（`322` 节点、`4` 边）、`duckdb`（`6` 表 `524` 行）、`minio`（`5,315` `xl.meta` 对象，抽检 5/5 哈希匹配线上）全部完整。
+- **演练实证沉淀的三条灾备恢复硬要求（Runbook 避坑）**：
+  1. 目标库必须使用 `CREATE DATABASE <db> TEMPLATE template0;` 创建（否则 ParadeDB 镜像预建的 `paradedb` schema 会与 `pg_restore --exit-on-error` 冲突）；
+  2. 恢复目标 Postgres 容器必须配置 `--shm-size=4g` 或更大（PG17 并行重建 15 万条 2048 维 HNSW 索引约需 `2.14 GiB` `/dev/shm`，`1g` 会报 `No space left on device`）；
+  3. Python `hashlib.scrypt` 解密 `config.aesgcm`（`N=32768, r=8, p=1`）须显式传 `maxmem=64*1024*1024`。
+
+---
+
+## 3. `#48` 与 `#56` 嵌入文字质量只读评估（`VERIFIED`）
+
+两本书均已在 `docreader:qa-1213-r8` 上线后经 `_usable_scan_review_text` 提取出高质量可读正文（目前保留在 `甘蔗书籍隔离验收库`、`parse_risk=true`）：
+
+| 编号 | 书名 | 页数 | 切片（正文/总计） | 文本留存（切片/pdftotext） | 控制符 / PUA | 定位页覆盖 | P1 恢复建议 |
+|---|---|---:|---:|---:|---:|---:|---|
+| **#48** | *Sugarcane Pests and Diseases* (T.V. Sathe) | 189 | `344 / 345` | `155K / 191K`（`172` 文本页 0 漏提） | `0 / 0` | `189 / 189`（100%） | 零付费 OCR；抽检数字表格与偶发大小写 OCR 瑕疵（如 `PeSts`）后即可评估正式入库 |
+| **#56** | *Diseases of Sugarcane: Major Diseases* (C. Ricaud et al.) | 412 | `2,179 / 2,183` | `979K / 1,036K`（`94.5%`，`386` 文本页 0 漏提） | `0 / 0` | `412 / 412`（`399` 正文页） | 出版级干净嵌入文字，零付费 OCR；抽检少量关键表格与图版页后优先晋升正式库 |
+
+---
+
+## 4. 本地代码与线上基线对齐（`VERIFIED`）
+
+- 本地修改/新增的 70 个 Go 业务与测试文件与线上 `r14` 源码副本 `0` 差异；`docreader/parser/pdf_parser.py` 与运行中 `cropcanon-stage-docreader:qa-1213-r8` 哈希完全一致；27 个前端源文件对应线上 `cropcanon-stage-frontend:qa-1212-r7`（且 9 套前端单测 `59/59`、离线 Python 脚本单测 `14/14` 全过）。
+- 已清理临时 `frontend/dist-qa1212r5/` 与 `dist-qa1212r7/` 至回收站，并通过全量 108 文件隐私扫描（0 命中）后完成 5 笔模块化本地提交（`517ccc0e0`..`1b92c019d`，未 `git push`；未跟踪的 `docs/comet/archive/2026-12-01-cropcanon-platform-v1/comet-state.yaml` 保持不提交）。
