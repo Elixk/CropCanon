@@ -160,6 +160,7 @@ python3 -m unittest scripts/test_book_page_candidates.py scripts/cropcanon/test_
 
 | 文档 | 内容说明 |
 |---|---|
+| [现网运行情况与成品直接交付说明](./docs/ops/RUNTIME_HANDOVER_STATUS.md) | 面向免迁移直接交付使用方的现网运行态快照：入口、双机服务、11 知识库资产、模型与智能体、共存禁区与到期日历 |
 | [二次开发完整记录文档](./docs/DEVELOPMENT_RECORD.md) | 痛点对照、M1–M7 与阶段 2 全模块改造细节、源码索引、实测验收指标与现存边界 |
 | [生产部署、操作与维护手册](./docs/ops/OPERATIONS_AND_MAINTENANCE_MANUAL.md) | 双机拓扑、每机服务与端口表、零触碰共存红线、日常巡检、模型配额运维、长书入库与灾备恢复 SOP |
 | [CropCanon API v1 契约](./docs/api/cropcanon-v1-contract.md) | 领域扩展接口、SSE 核验载荷、AgriStats、OCR 审核与运维状态接口定义 |
