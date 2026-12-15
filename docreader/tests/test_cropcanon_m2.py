@@ -693,6 +693,74 @@ class TestPdfFiveWayRouterAndVlmHalfSplit(unittest.TestCase):
         self.assertIs(doc.metadata["parse_risk"], False)
         self.assertGreaterEqual(doc.metadata["parse_quality_score"], 0.90)
 
+    def test_partial_unreadable_page_objects_preserve_intact_pages(self):
+        import pypdfium2 as pdfium
+        from docreader.parser.pdf_parser import PAGE_CLASS_UNREADABLE
+
+        # 4-page PDF with 1 broken page kid (25% -> extracts 3 intact pages + flags parse_risk)
+        raw4 = _build_pdf_without_fitz(
+            [
+                {"lines": [f"Page {p}: Peanut defatting treatment structural characteristics."]}
+                for p in range(1, 5)
+            ]
+        )
+        orig_doc_cls = pdfium.PdfDocument
+
+        class _PartialFailDoc:
+            def __init__(self, data, bad_indices):
+                self._inner = orig_doc_cls(data)
+                self._bad = set(bad_indices)
+
+            def __len__(self):
+                return len(self._inner)
+
+            def __getitem__(self, idx):
+                if idx in self._bad:
+                    raise pdfium.PdfiumError("Failed to load page.")
+                return self._inner[idx]
+
+            def close(self):
+                self._inner.close()
+
+        with patch.object(
+            pdfium, "PdfDocument", side_effect=lambda data: _PartialFailDoc(data, {1})
+        ):
+            doc4 = PDFParser(file_name="jia_partial.pdf", file_type="pdf").parse_into_text(raw4)
+
+        self.assertIn("Page 1", doc4.content)
+        self.assertIn("Page 3", doc4.content)
+        self.assertIn("Page 4", doc4.content)
+        self.assertNotIn("Page 2", doc4.content)
+        self.assertEqual(doc4.metadata["page_classes"]["2"], PAGE_CLASS_UNREADABLE)
+        self.assertEqual(doc4.metadata["unreadable_page_count"], 1)
+        self.assertEqual(doc4.metadata["text_page_count"], 3)
+        self.assertIs(doc4.metadata["parse_risk"], True)
+        self.assertTrue(
+            any("page_2:UNREADABLE:page_load_failed" in r for r in doc4.metadata["risk_reasons"])
+        )
+
+        # 10-page PDF with 1 broken page kid (10% < 25% -> extracts 9 intact pages, non-quarantined)
+        raw10 = _build_pdf_without_fitz(
+            [
+                {"lines": [f"Page {p}: White tea flavor volatile organic compound analysis."]}
+                for p in range(1, 11)
+            ]
+        )
+        with patch.object(
+            pdfium, "PdfDocument", side_effect=lambda data: _PartialFailDoc(data, {2})
+        ):
+            doc10 = PDFParser(file_name="tea_partial.pdf", file_type="pdf").parse_into_text(raw10)
+        self.assertEqual(doc10.metadata["unreadable_page_count"], 1)
+        self.assertEqual(doc10.metadata["text_page_count"], 9)
+        self.assertIs(doc10.metadata["parse_risk"], False)
+
+        # When ALL pages fail to load, parser must still raise (never return empty completed doc)
+        with patch.object(
+            pdfium, "PdfDocument", side_effect=lambda data: _PartialFailDoc(data, {0, 1, 2, 3})
+        ), patch("docreader.parser.pdf_parser._render_pages_parallel", return_value=None):
+            with self.assertRaises(pdfium.PdfiumError):
+                PDFParser(file_name="all_bad.pdf", file_type="pdf").parse_into_text(raw4)
+
 
 if __name__ == "__main__":
     unittest.main()

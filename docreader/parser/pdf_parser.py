@@ -211,6 +211,7 @@ PAGE_CLASS_TABLE = "TABLE"
 PAGE_CLASS_GARBLED = "GARBLED"
 PAGE_CLASS_SCAN = "SCAN"
 PAGE_CLASS_GRAPHIC = "GRAPHIC"
+PAGE_CLASS_UNREADABLE = "UNREADABLE"
 BLIND_PAGE_CLASSES = frozenset(
     {PAGE_CLASS_GARBLED, PAGE_CLASS_SCAN, PAGE_CLASS_GRAPHIC}
 )
@@ -2020,19 +2021,34 @@ def _iter_scanned_pages_from_open_pdf(
     max_edge: int,
 ) -> Iterator[StreamedImage]:
     """Render one page at a time from an already-open PdfDocument."""
+    rendered_any = False
+    first_exc: Optional[Exception] = None
     for index in indices:
         with _PDFIUM_LOCK, parser_worker_limit(
             "pdf_render", CONFIG.pdf_render_max_workers
         ):
-            page = pdf[index]
+            try:
+                page = pdf[index]
+            except Exception as exc:
+                logger.warning(
+                    "PDFParser: skipping unreadable page %d during stream render: %s",
+                    index + 1,
+                    exc,
+                )
+                if first_exc is None:
+                    first_exc = exc
+                continue
             try:
                 image_bytes = _render_page_to_jpeg(page, scale, quality, max_edge)
             finally:
                 _close_pdfium_resource(page)
+        rendered_any = True
         yield StreamedImage(
             ref_path=f"images/{base_name}_page_{index + 1}.jpg",
             image_data=image_bytes,
         )
+    if indices and not rendered_any and first_exc is not None:
+        raise first_exc
 
 
 def _iter_scanned_pages_serial_batch(
@@ -2186,12 +2202,25 @@ def _render_scanned_pages(
         return parallel
 
     out: dict = {}
+    first_exc: Optional[Exception] = None
     for i in indices:
-        page = pdf[i]
+        try:
+            page = pdf[i]
+        except Exception as exc:
+            logger.warning(
+                "PDFParser: skipping unreadable page %d during serial render: %s",
+                i + 1,
+                exc,
+            )
+            if first_exc is None:
+                first_exc = exc
+            continue
         try:
             out[i] = _render_page_to_jpeg(page, scale, quality, max_edge)
         finally:
             _close_pdfium_resource(page)
+    if indices and not out and first_exc is not None:
+        raise first_exc
     return out
 
 
@@ -2317,7 +2346,10 @@ def _extract_embedded_images(pdf, classes, raw, base_name: str, quality: int) ->
     candidates: list = []
     meta: list = []
     for i in text_indices:
-        page = pdf[i]
+        try:
+            page = pdf[i]
+        except Exception:
+            continue
         try:
             width, height = page.get_size()
             page_area = float(width) * float(height)
@@ -2366,7 +2398,10 @@ def _extract_embedded_images(pdf, classes, raw, base_name: str, quality: int) ->
     for idx in kept_idx:
         # Reopen only selected figures so rejected candidates do not retain pixels.
         page_i, object_index, y_top = candidates[idx]
-        page = pdf[page_i]
+        try:
+            page = pdf[page_i]
+        except Exception:
+            continue
         pil = None
         try:
             for index, obj in enumerate(page.get_objects()):
@@ -2808,14 +2843,33 @@ class PDFParser(BaseParser):
 
             # Pass 1: text extraction + 5-way quality-aware page classification.
             texts: list = []
-            classes: list = []  # legacy "text"/"scanned" view for embedded-image/header helpers
-            page_routes: list[str] = []  # 5-way TEXT/TABLE/GARBLED/SCAN/GRAPHIC
+            classes: list = []  # legacy "text"/"scanned"/"unreadable" view
+            page_routes: list[str] = []  # 5-way TEXT/TABLE/GARBLED/SCAN/GRAPHIC (+ UNREADABLE)
             page_route_reasons: dict[int, list[str]] = {}
+            unreadable_indices: list[int] = []
+            first_page_load_exc: Optional[Exception] = None
             vector_clips: dict = {}
             line_boxes: dict = {}
             geometries: dict = {}
             for i in range(page_count):
-                page = pdf[i]
+                try:
+                    page = pdf[i]
+                except Exception as page_exc:
+                    logger.warning(
+                        "PDFParser: failed to load page %d/%d of %s: %s",
+                        i + 1,
+                        page_count,
+                        self.file_name,
+                        page_exc,
+                    )
+                    if first_page_load_exc is None:
+                        first_page_load_exc = page_exc
+                    unreadable_indices.append(i)
+                    texts.append("")
+                    classes.append("unreadable")
+                    page_routes.append(PAGE_CLASS_UNREADABLE)
+                    page_route_reasons[i] = [f"page_load_failed:{page_exc}"]
+                    continue
                 try:
                     geometries[i] = _page_geometry(page)
                     plain = _extract_page_text(page)
@@ -2893,6 +2947,9 @@ class PDFParser(BaseParser):
                 page_routes.append(route)
                 if route_reasons:
                     page_route_reasons[i] = route_reasons
+
+            if page_count > 0 and len(unreadable_indices) == page_count:
+                raise first_page_load_exc or RuntimeError("All PDF pages failed to load")
 
             texts = _strip_repeating_lines(texts, classes)
             blind_indices = [
@@ -2981,9 +3038,10 @@ class PDFParser(BaseParser):
         blocks = []
         source_blocks = []
         risk_reasons: list[str] = []
-        unrecovered_ratio = len(scanned_indices) / page_count if page_count else 0.0
+        unrecovered_count = len(scanned_indices) + len(unreadable_indices)
+        unrecovered_ratio = unrecovered_count / page_count if page_count else 0.0
         # Only attach unverified text when the document is already quarantined
-        # by scan coverage. Never change routing or count it as a recovery.
+        # by scan/unreadable coverage. Never change routing or count it as a recovery.
         quarantine_by_coverage = unrecovered_ratio >= 0.25
         offset = 0
 
@@ -2999,6 +3057,12 @@ class PDFParser(BaseParser):
         for i in range(page_count):
             page_num = i + 1
             route = page_routes[i]
+            if route == PAGE_CLASS_UNREADABLE:
+                detail_parts = list(page_route_reasons.get(i, [])) or ["page_load_failed"]
+                risk_reasons.append(
+                    f"page_{page_num}:{route}:{'|'.join(detail_parts)}"
+                )
+                continue
             page_only: dict[str, Any] = {
                 "type": "pdf",
                 "page": page_num,
@@ -3099,7 +3163,8 @@ class PDFParser(BaseParser):
         metadata: dict[str, Any] = {
             "page_count": page_count,
             "scanned_page_count": len(scanned_indices),
-            "text_page_count": page_count - len(scanned_indices),
+            "unreadable_page_count": len(unreadable_indices),
+            "text_page_count": page_count - len(scanned_indices) - len(unreadable_indices),
             "embedded_image_count": embedded_count,
             "vector_figure_count": vector_figure_count,
             "image_source_type": "scanned_pdf" if scanned_indices else "pdf_text_layer",
@@ -3114,11 +3179,12 @@ class PDFParser(BaseParser):
         }
 
         logger.info(
-            "PDFParser: %s -> %d pages (routes=%s, unrecovered=%d, vlm_recovered=%d, parse_risk=%s, score=%.3f)",
+            "PDFParser: %s -> %d pages (routes=%s, unrecovered=%d, unreadable=%d, vlm_recovered=%d, parse_risk=%s, score=%.3f)",
             self.file_name,
             page_count,
             route_counts,
             len(scanned_indices),
+            len(unreadable_indices),
             len(vlm_recovered),
             parse_risk,
             quality_score,
