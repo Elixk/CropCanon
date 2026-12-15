@@ -113,3 +113,24 @@ Topics: [.trellis/research/2026-12-14-stage2-p0-closure.md](../../research/2026-
 ### Next Steps
 
 - 按需确认是否 git push 本地 10 笔提交至 origin/main，以及是否开启正式端口 19222 切流或对 #39/#41 开展扫描 OCR 试点。
+
+
+## Session 5: PaperPipe-V2 cutover verification, off-topic cleanup, and docs sync
+<!-- trellis-session: v=2 fp=993bb5861b8d53d7 -->
+
+**Date**: 2026-12-15
+**Task**: PaperPipe-V2 cutover verification, off-topic cleanup, and docs sync
+**Branch**: `main`
+
+### Summary
+
+Independently verified main PaperPipe-V2 (b0492e8) cutover on 19522, backed up and removed 9 off-topic drifting papers (156,241/156,241 chunks/embeddings parity), confirmed unlimited ingest headroom, and synced CropCanon docs.
+Topics: [.trellis/research/2026-12-14-stage2-p0-closure.md](../../research/2026-12-14-stage2-p0-closure.md)
+
+### Git Commits
+
+(No commits - planning session)
+
+### Status
+
+[OK] **Completed**

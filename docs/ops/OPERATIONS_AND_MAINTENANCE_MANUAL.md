@@ -1,6 +1,6 @@
 # CropCanon 生产部署、操作与维护手册
 
-> **适用版本**：`cropcanon-stage-app:qa-1214-r15` / `docreader:qa-1213-r8` / `frontend:qa-1212-r7`（核验日期 `2026-12-14`）  
+> **适用版本**：`cropcanon-stage-app:qa-1214-r15` / `docreader:qa-1213-r8` / `frontend:qa-1212-r7`（核验日期 `2026-12-15`）  
 > **配套文档**：[二次开发完整记录文档](../DEVELOPMENT_RECORD.md) · [现行 API v1 契约](../api/cropcanon-v1-contract.md) · [前序阶段台账](README.md)  
 > **安全声明**：本手册严禁写入真实主机 IP、系统用户名、口令或 API 明文密钥；执行命令中的 `<linux5-host>`、`<mac2-host>` 请在本地 SSH 配置中映射。
 
@@ -27,8 +27,8 @@ CropCanon 采用**“双机分工 + 云端受控中继”**架构，核心设计
                        │     └── mimo-v2.6-flash（视觉复核备选 VLLM）
                        └── linux5 ocr-tunnel(Unix Sock) ──SSH──▶ mac2 127.0.0.1:29624 ──▶ OpenCode Go (人工OCR对照)
 
-[每日文献自动入库（独立协同学术栈）]
-mac2 PaperPipe-V2 (cane-daily) ──SSH 127.0.0.1:29522──▶ linux5 :19522 原生 PDF 接收端
+[自动文献入库（独立协同学术栈）]
+mac2 PaperPipe-V2 :8766 (local.paperpipe.daemon) ──SSH 127.0.0.1:29522──▶ linux5 :19522 原生 PDF 接收端
 ```
 
 ### 1.1 四类节点职责总览
@@ -48,7 +48,7 @@ mac2 PaperPipe-V2 (cane-daily) ──SSH 127.0.0.1:29522──▶ linux5 :19522 
 |---|---|---|---|
 | `cropcanon-stage-frontend` | `cropcanon-stage-frontend:qa-1212-r7` | **`0.0.0.0:19522 → 80`** | 唯一对外 Web UI 与 API 反向代理入口 |
 | `cropcanon-stage-app` | `cropcanon-stage-app:qa-1214-r15` | `0.0.0.0:19580 → 8080` | Go 核心后端（检索、核验、AgriStats DuckDB、Asynq Worker、PaperPipe 接收端） |
-| `cropcanon-stage-postgres` | `paradedb/paradedb:v0.25.11-pg17` | `127.0.0.1:15532 → 5432` | 主库 + ParadeDB BM25 + pgvector `2048` 维 HNSW（11 库 / 1,478 文档 / 155,669 切片与向量） |
+| `cropcanon-stage-postgres` | `paradedb/paradedb:v0.25.11-pg17` | `127.0.0.1:15532 → 5432` | 主库 + ParadeDB BM25 + pgvector `2048` 维 HNSW（11 库 / 1,483 文档 / 156,241 切片与向量） |
 | `cropcanon-stage-redis` | `redis:7.0-alpine` | `127.0.0.1:16579 → 6379` | Asynq 异步任务队列、缓存与会话锁 |
 | `cropcanon-stage-minio` | `pgsty/minio:RELEASE.2026-08-04T00-00-00Z` | `127.0.0.1:19500` / `19501` | 原始 PDF/DOCX 与渲染图片对象存储（约 `8.4 GiB`） |
 | `cropcanon-stage-neo4j` | `neo4j:2025.10.1` | `127.0.0.1:17574` / `17787` | 农学有向本体图谱 + APOC（约 `517 MiB`） |
@@ -69,7 +69,7 @@ mac2 PaperPipe-V2 (cane-daily) ──SSH 127.0.0.1:29522──▶ linux5 :19522 
 | **CropCanon 重排** | `~/cropcanon-embed/` | `*:18182` | `Qwen/Qwen3-Reranker-4B`（MPS） |
 | **OpenCode Go 中继** | `~/Library/LaunchAgents/local.cropcanon.opencode-relay.plist`（目录 `~/.config/cropcanon-opencode-relay/`） | **`127.0.0.1:29625`**（仅回环） | 白名单转发 `deepseek-v4.1-flash` / `hy4-flash` / `mimo-v2.6-flash`，保管 `provider.key`、自动走系统代理并执行 `/v1/usage` 护栏 |
 | **人工 OCR 对照中继** | `~/Library/LaunchAgents/local.cropcanon.ocr-relay.plist`（目录 `~/.config/cropcanon-ocr-relay/`） | **`127.0.0.1:29624`**（仅回环） | 固定 `hy4-flash` 逐页人工 OCR 对比，每日限 3 槽 |
-| **PaperPipe-V2（独立维护）** | `local.paperpipe.{v2,cropcanon,cane-daily}.plist`（目录 `~/.config/paperpipe-v2/`） | `*:8765`、`127.0.0.1:29522` | 每日自动检索下载公开甘蔗论文并经加密隧道推入 `linux5:19522` |
+| **PaperPipe-V2（独立维护）** | `local.paperpipe.{v2,daemon,cropcanon}.plist`（目录 `~/Documents/rag/PaperPipe-V2/` 与 `~/.config/paperpipe-v2/`） | `*:8766`、`127.0.0.1:29522` | 主实例后台守护（每 5 分钟轮询，OA 24×7 + `CarsiWindowGuard` `07:00–23:00`）经加密隧道推入 `linux5:19522`；旧独立纯 OA 任务 `local.paperpipe.cane-daily` 已停用退役；CropCanon 接收端无日频限流（单文件上限 `100 MiB`，`/data` 余量 `86 TB`，租户逻辑限额 `10 GiB` 可按需调高） |
 
 ### 1.4 严禁触碰的共存禁区（运维红线）
 

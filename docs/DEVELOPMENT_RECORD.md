@@ -94,7 +94,7 @@
 ### 2.7 M7 与阶段 2：前端植物工作台、PaperPipe 集成、OpenCode Go 受控中继与运维闭环
 
 - **前端重构（`frontend/src/`）**：按方向 B（*Modern Botanical Studio*）重写 CSS 设计令牌、主题防闪烁、动效体系与悬浮工作台，彻底替换用户可见的 WeKnora 文案与外链，新增 `OcrReviewDrawer` 审核抽屉与 `cropcanon-operations` 运维看板入口。
-- **PaperPipe 自动论文入库接收端**：在 `19522` 实现原生 PDF 接收、SHA-256/MD5 原件去重（重复上传返回 HTTP `409` 并恢复原文档 ID）、重启回执恢复、按北京时间自然日持久化限额与跨日重置，与 `mac2` 侧独立维护的 `PaperPipe-V2`（`cane-daily` 订阅）通过加密 SSH 隧道完成生产级联调。
+- **PaperPipe 自动论文入库接收端**：在 `19522` 实现原生 PDF 接收（`internal/handler/paperpipe.go` 严格表单/元数据白名单、`builtin` 零付费解析策略）、SHA-256/MD5 原件去重（重复上传返回 HTTP `409 duplicate_file` 并恢复原文档 ID、不改写原 `created_at`）、单库作用域 `X-API-Key` 鉴权与重启回执恢复；已与 `mac2` 主 `PaperPipe-V2`（`:8766` + `local.paperpipe.daemon`，支持 OA 24×7 + `CarsiWindowGuard` `07:00–23:00` 并平滑替代旧独立 `local.paperpipe.cane-daily`）经 `127.0.0.1:29522` 加密隧道完成生产级联调，接收端无日频限流。
 - **OpenCode Go 受控回环中继与隧道（`52e3acb0a`，已随 `r15` 上线）**：
   - 新增 `scripts/cropcanon/opencode_relay.py` 与 `test_opencode_relay.py`（7/7 通过），在 `mac2` 仅绑定 `127.0.0.1:29625`，严格白名单锁定 `deepseek-v4.1-flash` / `hy4-flash` / `mimo-v2.6-flash`、支持原生系统代理感知与实时 SSE 分块透传、保留 `deepseek-v4.1-flash` `reasoning_effort: "none"`（0 思考 token，降低 10 倍消耗）及 5 分钟缓存 `/v1/usage` 配额熔断；
   - 在 `linux5` 部署只读无特权容器 `cropcanon-stage-opencode-tunnel`（内网 `http://opencode-tunnel:18195/v1`，SSH 强制 `restrict,port-forwarding,command="/usr/bin/false",permitopen="127.0.0.1:29625"`），实现 OpenCode Go 凭据绝不离开 `mac2` 且不暴露宿主机端口。
@@ -123,14 +123,14 @@
 
 ---
 
-## 四、实测验证总览（截至 `2026-12-14`）
+## 四、实测验证总览（截至 `2026-12-15`）
 
 | 验证维度 | 实测结果（`VERIFIED`） |
 |---|---|
 | **离线 Go `-race` 回归** | `internal/sourceloc` 29/29、`internal/models/providers` 全过、`internal/cropcanon/agristats` 全过、`internal/application/service` 跨包及 `r14` 225/225 离线回归全绿 |
 | **前端与脚本单元测试** | 前端 CropCanon 9 套单测 `59/59` 通过；离线脚本单测 `14/14` + `test_opencode_relay.py` `7/7` 通过；`threel verify` 退出码 `0` |
-| **正式知识库规模** | 正式甘蔗四库合计 **`1,446`** 份活跃文档（`甘蔗书籍` **`9/9` 本完成、`0` 风险、92%–100% 页码定位**）；全站 `11` 个知识库、`1,478` 文档、`155,669` 切片与 `155,669` 条 `2048` 维向量（0 孤立） |
-| **检索与风险隔离** | PaperPipe 17 篇论文混合检索 `17/17` 第一名；`#61`/`#56`/`#48` 晋升后默认模式探测全部 `1.0` 分第 1 名；隔离库风险文档默认检索 `0` 泄漏、审计模式可定点召回 |
+| **正式知识库规模** | 正式甘蔗四库合计 **`1,451`** 份活跃文档（`甘蔗书籍` **`9/9` 本完成、`0` 风险、92%–100% 页码定位**）；全站 `11` 个知识库、`1,483` 活跃文档、`156,241` 切片与 `156,241` 条 `2048` 维向量（0 孤立） |
+| **检索、PaperPipe 切流与风险隔离** | 主 `PaperPipe-V2`（`local.paperpipe.daemon`）实机通过 `200 → ready → 409 duplicate_file` 幂等重放与多 Topic 隔离，新入库正宗甘蔗论文混合检索均第 1 名、`ParseRisk` 新文档默认检索 `0` 泄漏；`#61`/`#56`/`#48` 晋升后默认模式探测全部 `1.0` 分第 1 名；隔离库风险文档默认检索 `0` 泄漏、审计模式可定点召回 |
 | **OpenCode Go 全栈实测（`r15`）** | `deepseek-v4.1-flash` 调试 `3.14s`（0 思考 token）、`甘蔗科研问答` 跨书引用 `#61` & `#56` 耗时 `7.63s` 且核验器 **`status: "supported"`（3/3 句全过）**；`hy4-flash` 标题摘要 `2.60s`、`快速问答` `2.82s`；`#61` 第 430 页 `Table 3` 真实图像双视觉 OCR：`hy4-flash` `5.28s` 与 `mimo-v2.6-flash` `21.15s` 精准还原比较符与数值；`AgriStats` 2022 拦截 `0.12s` / 2023 返回 `78259 万吨`（`0.13s`）；测后 OpenCode Go 三档额度仍为 `0%` |
 | **灾备真机恢复演练** | `daily-20261213T192001Z` 在独立无网 `paradedb` 容器内 `pg_restore --exit-on-error` `0` 错误耗时 `111s` 全量还原（含 1,181 MB HNSW 索引、`config.aesgcm` 解密、DuckDB、Neo4j 与 MinIO 校验） |
 | **硬件隔离与稳态** | `linux5` 12 个 `cropcanon-stage-*` 容器全 `healthy`、双 RTX 4090 显存占用 **`0 MiB`**；`mac2` 嵌入/重排连续稳跑 9 天 21 小时+ 零泄漏 |
@@ -141,7 +141,7 @@
 
 新版 CropCanon 已完全具备课题组日常科研使用条件；以下 5 项属后续按需推进项，不阻断当前使用：
 
-1. **远端代码推送**：本地 `main` 分支已有 10 笔已验收提交领先 `origin/main`，待确认后执行 `git push` 同步至 GitHub 远端。
+1. **远端代码推送**：本地 `main` 分支已有已完成验收的阶段 2 提交领先 `origin/main`，待确认后执行 `git push` 同步至 GitHub 远端。
 2. **正式入口切流与旧栈退役**：当前新版稳定运行在 `19522` 端口，旧版 `cropcanon-*`（`19222`）与 `ragflow_v1-*` 完整保留作零风险回退；正式切流前需安排停写窗口与冷备。
 3. **纯扫描专著与剩余候选书库**：隔离库中纯扫描专著 `#39`（367 页）与 `#41`（257 页）暂未做全书 OCR，其余 60 份历史候选书（含真菌类 35、综合待审 16、甘蔗相关 6、其他作物 3）待分批甄别。
 4. **历史统计污染源替换**：`2010-2022` 全球甘蔗统计表的 2021–2022 重复数据已被代码安全拦截，须取得经独立核验的权威替代数据源（如官方 FAOSTAT 导出表）后方可解除限制。

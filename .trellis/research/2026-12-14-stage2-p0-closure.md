@@ -78,3 +78,16 @@
    - 模型调试器：`deepseek-v4.1-flash` `3.14s`（`reasoning_len=0`，14 tokens）；`hy4-flash` 标题摘要 `2.60s`（`reasoning_len=0`，62 tokens）；
    - 真实 PDF 视觉 OCR（`#61` 第 430 页 `Table 3` 渲染 JPEG）：`hy4-flash` VLLM `5.28s` 与 `mimo-v2.6-flash` VLLM `21.15s` 双双精确识别标题及 `≤1.0`、`≥2.2`、`100.0%` 等比较符与阈值；
    - 在线科研问答流式验收：`甘蔗科研问答`（`deepseek-v4.1-flash`）`7.63s` 跨书引用 `#61` 与 `#56`（`50±0.5°C` 持续 2 小时 / `50°C` 2–3 小时）且后置核验器判定 **`status: "supported"`（3/3 句全过）**；`AgriStats` 2022 冲突拦截 `0.12s`、2023 巴西总产量确定性返回 **`78259 万吨`**（`0.13s`，附 DuckDB SQL）；`Quick Answer`（`hy4-flash`）`2.82s` 流畅返回；临时测试会话全部删除归零，验收结束后 OpenCode Go `rolling/weekly/monthly` 配额仍为 `0% / 0% / 0%`。
+
+---
+
+## 7. 主 `PaperPipe-V2` 切流独立验收、9 篇漂移文档清理与文档同步（`2026-12-15 08:17 CST VERIFIED`）
+
+1. **双端切流与独立验收**：
+   - `mac2` 主 `PaperPipe-V2`（`:8766` + `local.paperpipe.daemon`，`b0492e8`）正式接管 `cane-daily` 推流至 `127.0.0.1:29522` → `甘蔗论文`（`51ed73b6-d244-4821-a454-38239613e8d0`），旧独立 `local.paperpipe.cane-daily` 已确认 `launchctl` 卸载；`icaps2027-crop-pcc` 0 混入；今晨 `07:00 CST` CARSI 服务窗开启后已自动归档 4 篇 Springer/*Sugar Tech* 论文；`linux5` 今日 `03:20 CST` 备份 `daily-20261214T192001Z` `backup_status=ok`，12 容器 `healthy`，GPU 占用 `0 MiB`。
+   - 独立抽检新入库 `20f94e43` 与 `5d27d623` 及 `33e22828` 在 `19522` 默认 `hybrid-search` 均命中第 1 名；新入库 `ParseRisk` 论文 `925196c4` 默认检索 `0` 泄漏。
+2. **9 篇主题漂移文档带备份清理**：
+   - 核查发现 `verify_cropcanon_pdf_body` 将 `body_keywords` 放宽至标题+前两页正文，导致凌晨混入 9 篇标题不含甘蔗的漂移论文（油气开采、斑马鱼胆固醇、口溶膜、反刍饲料、有机全合成等）。
+   - 经用户批准后，先备份至 `/data/cropcanon-v2/ingest/cleanup-offtopic-20261215.json`（`0600`，`18,758` 字节），再通过官方 `DELETE /api/v1/knowledge/{id}`（带标题安全守卫）全部删除；删后 4 组漂移检索 `0` 命中、剩余 5 篇今日正宗甘蔗论文均为第 1 名、全站 `1,483` 活跃文档 / `156,241` 切片 / `156,241` 条 2048 维向量严格 1:1（0 孤立）。
+3. **无配额上限确认与文档同步**：
+   - 用户确认论文下载/推送配额设为无限制；已核实 CropCanon 接收端无日频限流、`/data` 宿主机余量 `86 TB`（租户逻辑限额当前 `10 GiB`、已用 `~114 MiB`），已同步更新 `docs/DEVELOPMENT_RECORD.md` 与 `docs/ops/OPERATIONS_AND_MAINTENANCE_MANUAL.md`，并向 `PaperPipe-V2` 会话输出“放开 `daily_cap=0` + 必须补齐严格 `title_keywords` 过滤”的调整说明。
