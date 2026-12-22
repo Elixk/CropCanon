@@ -72,6 +72,11 @@ RUN chmod +x /docker-entrypoint.sh
 
 ENV MAX_FILE_SIZE_MB=50
 
+ARG VITE_FRONTEND_COMMIT=unknown
+ARG BUILD_TIME_ARG=unknown
+LABEL org.opencontainers.image.revision="${VITE_FRONTEND_COMMIT}" \
+      org.opencontainers.image.created="${BUILD_TIME_ARG}"
+
 EXPOSE 80
 
 ENTRYPOINT ["/docker-entrypoint.sh"]

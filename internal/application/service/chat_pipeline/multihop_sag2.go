@@ -8,6 +8,7 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 
@@ -23,7 +24,7 @@ const (
 	DefaultSAG2MaxHops           = 2
 	DefaultSAG2MaxRerankBudget   = 24
 	DefaultSAG2MaxBridgeTerms    = 3
-	DefaultSAG2HopTimeout        = 3 * time.Second
+	DefaultSAG2HopTimeout        = 8 * time.Second
 	DefaultSAG2SeedPassageWindow = 8
 )
 
@@ -35,6 +36,8 @@ type SAG2Stats struct {
 	PassagesScored   int      `json:"passages_scored"`
 	BudgetLimit      int      `json:"budget_limit"`
 	AddedChunks      int      `json:"added_chunks"`
+	RecallMs         int64    `json:"recall_ms,omitempty"`
+	RerankMs         int64    `json:"rerank_ms,omitempty"`
 	BudgetExhausted  bool     `json:"budget_exhausted,omitempty"`
 	DegradedFailOpen bool     `json:"degraded_fail_open,omitempty"`
 	DegradeReason    string   `json:"degrade_reason,omitempty"`
@@ -200,7 +203,9 @@ func (p *PluginMultiHopSAG2) OnEvent(
 		stats.BridgeTerms = append(stats.BridgeTerms, bridges...)
 		stats.HopsExecuted++
 
+		recallStart := time.Now()
 		hopCandidates, recallErr := p.interleavedBM25Recall(ctx, hopTimeout, chatManage, query, bridges, seenChunkIDs)
+		stats.RecallMs += time.Since(recallStart).Milliseconds()
 		if recallErr != nil {
 			stats.DegradedFailOpen = true
 			stats.DegradeReason = fmt.Sprintf("hop_%d_recall_fail_open: %v", hop, recallErr)
@@ -222,7 +227,9 @@ func (p *PluginMultiHopSAG2) OnEvent(
 				stats.BudgetExhausted = true
 			}
 			sharedQuery := buildSharedContextQuery(query, seeds, bridges)
+			rerankStart := time.Now()
 			rescored, nScored, scoreErr := p.scoreWithBudget(ctx, hopTimeout, reranker, sharedQuery, hopCandidates)
+			stats.RerankMs += time.Since(rerankStart).Milliseconds()
 			stats.PassagesScored += nScored
 			if scoreErr != nil {
 				stats.DegradedFailOpen = true
@@ -342,49 +349,137 @@ func (p *PluginMultiHopSAG2) interleavedBM25Recall(
 	defer cancel()
 
 	perTargetTopK := max(4, chatManage.RerankTopK)
-	var interleaved [][]*types.SearchResult
 
-	for _, bridge := range bridges {
-		hopQuery := strings.TrimSpace(baseQuery + " " + bridge)
-		var bridgeHits []*types.SearchResult
-		for _, target := range chatManage.SearchTargets {
-			if target == nil || target.KnowledgeBaseID == "" {
-				continue
+	// Batch full-KB targets sharing the same tenant (and without tag/doc filters)
+	// into one multi-KB BM25 call per bridge instead of issuing O(bridges * KBs)
+	// serial queries under a single shared deadline.
+	fullKBByTenant := make(map[uint64][]string)
+	var tenantOrder []uint64
+	var individualTargets []*types.SearchTarget
+	for _, target := range chatManage.SearchTargets {
+		if target == nil || target.KnowledgeBaseID == "" {
+			continue
+		}
+		if target.Type == types.SearchTargetTypeKnowledgeBase &&
+			len(target.TagIDs) == 0 && len(target.ScopeTagIDs) == 0 && len(target.KnowledgeIDs) == 0 {
+			if _, exists := fullKBByTenant[target.TenantID]; !exists {
+				tenantOrder = append(tenantOrder, target.TenantID)
 			}
-			_, kwTh := target.RecallThresholds(chatManage.VectorThreshold, chatManage.KeywordThreshold*0.75)
-			params := types.SearchParams{
-				QueryText:             hopQuery,
-				KeywordThreshold:      kwTh,
-				MatchCount:            perTargetTopK,
-				ExcludeKnowledgeIDs:   chatManage.ExcludeKnowledgeIDs,
-				TagIDs:                target.TagIDs,
-				ExcludeTagIDs:         chatManage.ExcludeTagIDs,
-				ScopeTagIDs:           target.ScopeTagIDs,
-				AuditMode:             chatManage.AuditMode,
-				DisableVectorMatch:    true,
-				SkipContextEnrichment: true,
-			}
-			if target.Type == types.SearchTargetTypeKnowledge {
-				params.KnowledgeIDs = target.KnowledgeIDs
-			}
-			res, err := p.kbService.HybridSearch(subCtx, target.KnowledgeBaseID, params)
-			if err != nil {
-				return nil, err
-			}
-			for _, r := range res {
-				if r == nil {
+			fullKBByTenant[target.TenantID] = append(fullKBByTenant[target.TenantID], target.KnowledgeBaseID)
+		} else {
+			individualTargets = append(individualTargets, target)
+		}
+	}
+
+	bridgeSlots := make([][]*types.SearchResult, len(bridges))
+	bridgeErrs := make([]error, len(bridges))
+
+	var wg sync.WaitGroup
+	for bi, bridge := range bridges {
+		wg.Add(1)
+		go func(idx int, b string) {
+			defer wg.Done()
+			hopQuery := strings.TrimSpace(baseQuery + " " + b)
+			var bridgeHits []*types.SearchResult
+			var firstErr error
+
+			// 1. Batched full-KB BM25 recall (1 query per tenant group).
+			for _, tid := range tenantOrder {
+				kbIDs := fullKBByTenant[tid]
+				if len(kbIDs) == 0 {
 					continue
 				}
-				if _, seen := seenChunkIDs[r.ID]; seen {
+				params := types.SearchParams{
+					QueryText:             hopQuery,
+					KeywordThreshold:      chatManage.KeywordThreshold * 0.75,
+					MatchCount:            perTargetTopK,
+					ExcludeKnowledgeIDs:   chatManage.ExcludeKnowledgeIDs,
+					ExcludeTagIDs:         chatManage.ExcludeTagIDs,
+					AuditMode:             chatManage.AuditMode,
+					DisableVectorMatch:    true,
+					SkipContextEnrichment: true,
+				}
+				if len(kbIDs) > 1 {
+					params.KnowledgeBaseIDs = kbIDs
+				}
+				res, err := p.kbService.HybridSearch(subCtx, kbIDs[0], params)
+				if err != nil {
+					if firstErr == nil {
+						firstErr = err
+					}
 					continue
 				}
-				r.KnowledgeBaseID = target.KnowledgeBaseID
-				bridgeHits = append(bridgeHits, r)
+				for _, r := range res {
+					if r == nil {
+						continue
+					}
+					if _, seen := seenChunkIDs[r.ID]; seen {
+						continue
+					}
+					if r.KnowledgeBaseID == "" {
+						r.KnowledgeBaseID = kbIDs[0]
+					}
+					bridgeHits = append(bridgeHits, r)
+				}
 			}
+
+			// 2. Scoped knowledge/tag targets.
+			for _, target := range individualTargets {
+				_, kwTh := target.RecallThresholds(chatManage.VectorThreshold, chatManage.KeywordThreshold*0.75)
+				params := types.SearchParams{
+					QueryText:             hopQuery,
+					KeywordThreshold:      kwTh,
+					MatchCount:            perTargetTopK,
+					ExcludeKnowledgeIDs:   chatManage.ExcludeKnowledgeIDs,
+					TagIDs:                target.TagIDs,
+					ExcludeTagIDs:         chatManage.ExcludeTagIDs,
+					ScopeTagIDs:           target.ScopeTagIDs,
+					AuditMode:             chatManage.AuditMode,
+					DisableVectorMatch:    true,
+					SkipContextEnrichment: true,
+				}
+				if target.Type == types.SearchTargetTypeKnowledge {
+					params.KnowledgeIDs = target.KnowledgeIDs
+				}
+				res, err := p.kbService.HybridSearch(subCtx, target.KnowledgeBaseID, params)
+				if err != nil {
+					if firstErr == nil {
+						firstErr = err
+					}
+					continue
+				}
+				for _, r := range res {
+					if r == nil {
+						continue
+					}
+					if _, seen := seenChunkIDs[r.ID]; seen {
+						continue
+					}
+					if r.KnowledgeBaseID == "" {
+						r.KnowledgeBaseID = target.KnowledgeBaseID
+					}
+					bridgeHits = append(bridgeHits, r)
+				}
+			}
+
+			bridgeSlots[idx] = bridgeHits
+			bridgeErrs[idx] = firstErr
+		}(bi, bridge)
+	}
+	wg.Wait()
+
+	var interleaved [][]*types.SearchResult
+	var anyErr error
+	for i := range bridges {
+		if len(bridgeSlots[i]) > 0 {
+			interleaved = append(interleaved, bridgeSlots[i])
 		}
-		if len(bridgeHits) > 0 {
-			interleaved = append(interleaved, bridgeHits)
+		if bridgeErrs[i] != nil && anyErr == nil {
+			anyErr = bridgeErrs[i]
 		}
+	}
+	if len(interleaved) == 0 && anyErr != nil {
+		return nil, anyErr
 	}
 
 	// Interleave hits round-robin across bridge queries so one prolific bridge
@@ -544,6 +639,8 @@ func (p *PluginMultiHopSAG2) recordTrace(ctx context.Context, chatManage *types.
 		"passages_scored":  stats.PassagesScored,
 		"budget_limit":     stats.BudgetLimit,
 		"added_chunks":     stats.AddedChunks,
+		"recall_ms":        stats.RecallMs,
+		"rerank_ms":        stats.RerankMs,
 		"budget_exhausted": stats.BudgetExhausted,
 		"fail_open":        stats.DegradedFailOpen,
 		"degrade_reason":   stats.DegradeReason,

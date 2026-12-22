@@ -98,3 +98,31 @@ func TestRouteDomainSingleCropIsolationCrossCropBridgeAndExclusions(t *testing.T
 		require.Empty(t, decision.ExcludeKnowledgeIDs)
 	})
 }
+
+func TestDedicatedSingleCropKBNotWidenedByComparativeDocTitle(t *testing.T) {
+	kbs := []KBDescriptor{
+		{ID: "kb-rice", Name: "水稻论文 (KB_Rice)"},
+		{ID: "kb-sugarcane", Name: "甘蔗论文"},
+		{ID: "kb-sugarcane-policy", Name: "甘蔗标准政策专利"},
+		{ID: "kb-wheat", Name: "小麦论文 (KB_Wheat)"},
+		{ID: "kb-general", Name: "植物学通用论文 (KB_Plant_General)"},
+	}
+	docs := []DocDescriptor{
+		{ID: "doc-sc-rice-title", KnowledgeBaseID: "kb-sugarcane", Title: "Comparative analysis of sugarcane and rice WRKY genes"},
+		{ID: "doc-policy-rice-title", KnowledgeBaseID: "kb-sugarcane-policy", Title: "甘蔗与水稻间作栽培技术规程"},
+		{ID: "doc-wheat-rice-title", KnowledgeBaseID: "kb-wheat", Title: "Homologs of rice Pi9 blast resistance gene in wheat"},
+		{ID: "doc-rice-pi9", KnowledgeBaseID: "kb-rice", Title: "Rice blast resistance gene Pi9 and AvrPi9 interaction"},
+	}
+
+	decision := RouteDomain("水稻稻瘟病抗性基因Pi9或Piz-t的作用机制是什么？", kbs, docs, RouteOptions{})
+	require.Equal(t, RouteModeSingleCropIsolation, decision.Mode)
+	require.Equal(t, []string{"rice"}, decision.TargetCrops)
+	require.ElementsMatch(t, []string{"kb-rice", "kb-general"}, decision.SelectedKBIDs)
+	require.ElementsMatch(t, []string{"kb-sugarcane", "kb-sugarcane-policy", "kb-wheat"}, decision.ExcludedKBIDs)
+
+	// Explicit cross-crop comparison still bridges sugarcane and rice while excluding wheat.
+	compare := RouteDomain("对比水稻与甘蔗在抗病基因家族上的差异", kbs, docs, RouteOptions{})
+	require.Equal(t, RouteModeCrossCropBridge, compare.Mode)
+	require.ElementsMatch(t, []string{"kb-rice", "kb-sugarcane", "kb-sugarcane-policy", "kb-general"}, compare.SelectedKBIDs)
+	require.Equal(t, []string{"kb-wheat"}, compare.ExcludedKBIDs)
+}

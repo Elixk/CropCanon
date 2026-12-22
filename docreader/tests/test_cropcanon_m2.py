@@ -761,6 +761,48 @@ class TestPdfFiveWayRouterAndVlmHalfSplit(unittest.TestCase):
             with self.assertRaises(pdfium.PdfiumError):
                 PDFParser(file_name="all_bad.pdf", file_type="pdf").parse_into_text(raw4)
 
+    def test_preflight_allows_compact_valid_text_pdf_while_blocking_stubs(self):
+        from docreader.parser.preflight import PreflightConfig
+
+        compact_valid = _make_pdf_bytes(
+            [
+                {
+                    "lines": [
+                        "Sugarcane cultivar ROC22 ratoon stunting disease field assay report.",
+                        "Average sucrose content reached 14.8% across Guangxi plots.",
+                    ]
+                }
+            ],
+            pad_bytes=0,
+        )
+        self.assertLess(len(compact_valid), 50_000)
+        cfg_one_page = PreflightConfig(
+            enabled=True,
+            min_pdf_bytes=50_000,
+            min_pdf_pages=1,
+            check_eof=True,
+            reject_suspect_cover=True,
+        )
+        report = preflight_file(
+            compact_valid,
+            file_name="compact_valid.pdf",
+            file_type="pdf",
+            config=cfg_one_page,
+        )
+        self.assertIs(report.ok, True)
+        self.assertEqual(report.page_count, 1)
+
+        # Tiny stub with almost no readable text must still be rejected
+        compact_stub = _make_pdf_bytes([{"lines": ["Cover"]}], pad_bytes=0)
+        with self.assertRaises(PreflightError) as exc_stub:
+            preflight_file(
+                compact_stub,
+                file_name="stub.pdf",
+                file_type="pdf",
+                config=cfg_one_page,
+            )
+        self.assertEqual(exc_stub.exception.code, ERR_PDF_SUSPECT_COVER_OR_EMPTY)
+
 
 if __name__ == "__main__":
     unittest.main()

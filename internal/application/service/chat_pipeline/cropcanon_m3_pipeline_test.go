@@ -4,9 +4,11 @@ package chatpipeline
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -386,6 +388,64 @@ func TestPluginMultiHopSAG2BudgetCapAndFailOpenOnRerankerError(t *testing.T) {
 		trace := cm.PipelineTrace[len(cm.PipelineTrace)-1]
 		require.Contains(t, trace, "budget_exhausted=true")
 		require.Contains(t, trace, "scored=3/3")
+	})
+
+	t.Run("Multi-KB full targets are batched into one combined BM25 call per bridge", func(t *testing.T) {
+		var mu sync.Mutex
+		var callCount int
+		var sawBatchedKBCount int
+		batchedKBSvc := &m3StubKBService{
+			searchFunc: func(_ context.Context, kbID string, params types.SearchParams) ([]*types.SearchResult, error) {
+				mu.Lock()
+				callCount++
+				if len(params.KnowledgeBaseIDs) > sawBatchedKBCount {
+					sawBatchedKBCount = len(params.KnowledgeBaseIDs)
+				}
+				mu.Unlock()
+				return []*types.SearchResult{
+					{
+						ID:              "batched-hop-" + params.QueryText,
+						KnowledgeID:     "doc-hop",
+						KnowledgeBaseID: kbID,
+						Content:         "Leifsonia xyli 木质部导管定殖与宿根矮化病抗性机理。",
+						Score:           0.85,
+					},
+				}, nil
+			},
+		}
+
+		em := NewEventManager()
+		plugin := NewPluginMultiHopSAG2(em, batchedKBSvc, &m3StubModelService{reranker: &m3StubReranker{}})
+		plugin.MaxHops = 2
+		plugin.MaxBridgeTerms = 3
+
+		targets := make(types.SearchTargets, 0, 11)
+		for i := 0; i < 11; i++ {
+			targets = append(targets, &types.SearchTarget{
+				Type:            types.SearchTargetTypeKnowledgeBase,
+				TenantID:        1,
+				KnowledgeBaseID: fmt.Sprintf("kb-%d", i),
+			})
+		}
+
+		cm := &types.ChatManage{
+			PipelineRequest: types.PipelineRequest{
+				Query:          "甘蔗宿根矮化病导致减产的机理是什么？",
+				EnableMultiHop: true,
+				RerankModelID:  "rerank-1",
+				SearchTargets:  targets,
+			},
+			PipelineState: types.PipelineState{
+				SearchResult: cloneResultPointers(round1),
+			},
+		}
+
+		pErr := plugin.OnEvent(ctx, types.MULTIHOP_SEARCH, cm, func() *PluginError { return nil })
+		require.Nil(t, pErr)
+		require.Equal(t, 11, sawBatchedKBCount, "expected all 11 full-KB targets batched in KnowledgeBaseIDs")
+		require.LessOrEqual(t, callCount, 3, "expected <= 3 batched bridge queries instead of 33 serial calls")
+		require.Greater(t, len(cm.SearchResult), 2)
+		require.Contains(t, cm.PipelineTrace[len(cm.PipelineTrace)-1], "fail_open=false")
 	})
 }
 

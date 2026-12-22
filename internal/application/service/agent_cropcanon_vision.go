@@ -23,7 +23,7 @@ import (
 
 const (
 	cropCanonPDFPageFileType = "cropcanon-pdf-page"
-	cropCanonMaxPDFBytes     = 32 << 20
+	cropCanonMaxPDFBytes     = 96 << 20
 	cropCanonMaxPageBytes    = 4 << 20
 )
 
@@ -83,7 +83,7 @@ func renderCropCanonPDFPage(ctx context.Context, getFile func(context.Context, s
 	}
 	data, err := io.ReadAll(io.LimitReader(file, cropCanonMaxPDFBytes+1))
 	if err != nil || len(data) == 0 || len(data) > cropCanonMaxPDFBytes {
-		return nil, fmt.Errorf("cannot read a PDF within the 32 MiB inspection limit")
+		return nil, fmt.Errorf("cannot read a PDF within the 96 MiB inspection limit")
 	}
 	return renderVerifiedPDFPage(ctx, reader, data, page)
 }

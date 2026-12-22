@@ -8,7 +8,7 @@ from docreader.parser.pdf_parser import _close_pdfium_resource, _render_page_to_
 from docreader.parser.preflight import PDFIUM_LOCK, PreflightConfig, preflight_pdf
 
 PDF_PAGE_FILE_TYPE = "cropcanon-pdf-page"
-MAX_PDF_BYTES = 32 << 20
+MAX_PDF_BYTES = 96 << 20
 MAX_IMAGE_BYTES = 4 << 20
 
 
@@ -16,7 +16,7 @@ def inspect_pdf_page(content: bytes, page_value: str) -> Document:
     if not isinstance(page_value, str) or not re.fullmatch(r"[1-9][0-9]{0,8}", page_value):
         raise ValueError("invalid PDF page number")
     if not content or len(content) > MAX_PDF_BYTES:
-        raise ValueError("page inspection requires a PDF of at most 32 MiB")
+        raise ValueError("page inspection requires a PDF of at most 96 MiB")
     import pypdfium2 as pdfium
 
     # A legitimate short document can already be held in storage. Keep byte

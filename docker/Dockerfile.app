@@ -168,6 +168,12 @@ RUN chmod +x ./scripts/*.sh
 # Expose ports
 EXPOSE 8080
 
+ARG VERSION_ARG=unknown
+ARG COMMIT_ID_ARG=unknown
+ARG BUILD_TIME_ARG=unknown
+LABEL org.opencontainers.image.revision="${COMMIT_ID_ARG}" \
+      org.opencontainers.image.version="${VERSION_ARG}" \
+      org.opencontainers.image.created="${BUILD_TIME_ARG}"
 
 ENTRYPOINT ["./scripts/docker-entrypoint.sh"]
 CMD ["./WeKnora"]

@@ -53,6 +53,14 @@
           <span>正在构建农学有向本体快照与个性化 PageRank 排序…</span>
         </div>
 
+        <div v-else-if="graphNotEnabled" class="cc-graph-placeholder">
+          <t-icon name="relation" size="32px" />
+          <p class="cc-graph-placeholder__title">当前知识库尚未启用知识图谱</p>
+          <p class="cc-graph-placeholder__sub">
+            可在知识库设置中开启实体关系抽取，完成建图后即可在此查看农学有向本体网络与研究空白洞察。
+          </p>
+        </div>
+
         <div v-else-if="!layout.nodes.length" class="cc-graph-placeholder">
           <t-icon name="relation" size="32px" />
           <p class="cc-graph-placeholder__title">当前知识库暂无可展示的农学有向实体图谱</p>
@@ -343,6 +351,7 @@ const menuStore = useMenuStore()
 const queryInput = ref(props.initialQuery || '')
 const loading = ref(false)
 const errorMsg = ref('')
+const graphNotEnabled = ref(false)
 const insights = ref<AgronomicGraphInsightsData | null>(null)
 const selectedNodeId = ref('')
 
@@ -440,6 +449,7 @@ async function fetchInsights() {
   if (!props.kbId) return
   loading.value = true
   errorMsg.value = ''
+  graphNotEnabled.value = false
   try {
     const res = await analyzeAgronomicGraphInsights(props.kbId, {
       query: queryInput.value || undefined,
@@ -452,7 +462,15 @@ async function fetchInsights() {
       selectedNodeId.value = firstId
     }
   } catch (err: any) {
-    errorMsg.value = err?.message || '获取农学有向图谱洞察失败，请检查知识库权限或稍后重试。'
+    const status = err?.response?.status ?? err?.status
+    const msg = String(err?.message || err?.error?.message || '')
+    if (status === 409 || /not enabled/i.test(msg)) {
+      insights.value = null
+      graphNotEnabled.value = true
+      errorMsg.value = ''
+    } else {
+      errorMsg.value = msg || '获取农学有向图谱洞察失败，请检查知识库权限或稍后重试。'
+    }
   } finally {
     loading.value = false
   }

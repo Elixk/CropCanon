@@ -145,7 +145,7 @@ func VerifyAnswer(
 	}
 
 	trimmed := strings.TrimSpace(answer)
-	if trimmed == "" || isAbstentionText(trimmed) {
+	if trimmed == "" {
 		return VerificationResult{
 			Status:            StatusAbstained,
 			Abstained:         true,
@@ -176,6 +176,22 @@ func VerifyAnswer(
 		}
 	}
 
+	// Normalize expanded modelcontext <kb ... chunk_id="..." /> tags into [Sn] handles
+	// and strip <web .../> / <ref .../> tags BEFORE abstention & sentence analysis so
+	// partial caveats inside rich grounded answers do not wipe verified citations.
+	normalizedText := rewriteExpandedCitationTags(trimmed, byChunkID)
+
+	if isWholeAnswerAbstention(trimmed, normalizedText, byID) {
+		return VerificationResult{
+			Status:            StatusAbstained,
+			Abstained:         true,
+			Summary:           "Answer abstained due to insufficient or out-of-scope evidence; citations cleared.",
+			VerifiedCitations: []string{},
+			CitationsCleared:  true,
+			EvidenceGateStats: opts.GateStats,
+		}
+	}
+
 	if len(nonEmptyEntries) == 0 {
 		return VerificationResult{
 			Status:            StatusUnsupported,
@@ -185,11 +201,6 @@ func VerifyAnswer(
 			EvidenceGateStats: opts.GateStats,
 		}
 	}
-
-	// Normalize expanded modelcontext <kb ... chunk_id="..." /> tags into [Sn] handles
-	// and strip <web .../> / <ref .../> tags BEFORE sentence splitting so periods inside
-	// document titles or URLs never split a citation tag across sentences or leak UUID digits.
-	normalizedText := rewriteExpandedCitationTags(trimmed, byChunkID)
 
 	sentences := splitClaimSentences(normalizedText)
 	if len(sentences) == 0 {
@@ -460,6 +471,17 @@ func verifySingleSentence(
 		}
 	}
 
+	// Honest partial gap / scope-limitation disclosure inside an otherwise grounded
+	// answer (e.g. "现有资料不足以给出各品种横向转录组排序") is not a factual fabrication
+	// when it introduces no unverified quotes, identifiers, or numbers.
+	if len(sv.Conflicts) == 0 && len(quotes) == 0 && len(claimNumbers) == 0 && isAbstentionText(cleanSent) {
+		if len(citedIDs) == 0 {
+			sv.MatchedCitation = ""
+		}
+		sv.Supported = true
+		return sv
+	}
+
 	// 4. Negation polarity flip check against best-matching clause in evidence.
 	if negConflict := detectNegationFlip(idx, cleanSent, citedIDs, candidates); negConflict != nil {
 		sv.Conflicts = append(sv.Conflicts, *negConflict)
@@ -470,9 +492,23 @@ func verifySingleSentence(
 	// against English prose is naturally near zero; verify via passed numeric assertions,
 	// shared Latin/code anchors, or bilingual agronomy anchor concepts instead.
 	if len(sv.Conflicts) == 0 && !sv.QuoteVerified && bestOverlap < 0.20 {
-		crossScriptGrounded := bestEntry != nil &&
-			isCrossScriptPair(cleanSent, bestEntry.Content) &&
-			hasCrossScriptGrounding(cleanSent, bestEntry, claimNumbers)
+		crossScriptGrounded := false
+		if bestEntry != nil && isCrossScriptPair(cleanSent, bestEntry.Content) && hasCrossScriptGrounding(cleanSent, bestEntry, claimNumbers) {
+			crossScriptGrounded = true
+		} else {
+			for _, cand := range candidates {
+				if cand == nil || cand == bestEntry {
+					continue
+				}
+				if isCrossScriptPair(cleanSent, cand.Content) && hasCrossScriptGrounding(cleanSent, cand, claimNumbers) {
+					crossScriptGrounded = true
+					if sv.MatchedCitation == "" {
+						sv.MatchedCitation = cand.CitationID
+					}
+					break
+				}
+			}
+		}
 		if !crossScriptGrounded {
 			sv.Conflicts = append(sv.Conflicts, ConflictItem{
 				SentenceIndex: idx,
@@ -489,20 +525,78 @@ func verifySingleSentence(
 }
 
 var crossScriptAgronomyPairs = [][2]string{
-	{"甘蔗", "sugarcane"}, {"甘蔗", "saccharum"}, {"蔗糖", "sucrose"}, {"蔗糖", "sugar"},
+	{"甘蔗", "sugarcane"}, {"甘蔗", "saccharum"}, {"甘蔗", "cane"}, {"蔗糖", "sucrose"}, {"蔗糖", "sugar"},
 	{"玉米", "maize"}, {"玉米", "corn"}, {"玉米", "zea"}, {"水稻", "rice"}, {"水稻", "oryza"},
-	{"小麦", "wheat"}, {"大豆", "soybean"}, {"产量", "yield"}, {"单产", "yield"},
-	{"抗性", "resistance"}, {"抗病", "resistant"}, {"感病", "susceptible"}, {"病害", "disease"},
-	{"叶枯", "leaf blight"}, {"黑穗", "smut"}, {"花叶", "mosaic"}, {"基因", "gene"},
-	{"基因组", "genome"}, {"转录组", "transcriptome"}, {"表型", "phenotyp"}, {"变异", "variation"},
-	{"遗传", "genetic"}, {"育种", "breeding"}, {"品种", "cultivar"}, {"品种", "variety"},
-	{"杂交", "cross"}, {"亲本", "parent"}, {"群体", "population"}, {"标记", "marker"},
-	{"类胡萝卜素", "carotenoid"}, {"生物合成", "biosynthe"}, {"蛋白", "protein"}, {"胁迫", "stress"},
+	{"小麦", "wheat"}, {"小麦", "triticum"}, {"大豆", "soybean"}, {"大豆", "glycine"},
+	{"番茄", "tomato"}, {"马铃薯", "potato"}, {"茶树", "tea"}, {"花生", "peanut"}, {"油菜", "rapeseed"},
+	{"产量", "yield"}, {"单产", "yield"}, {"糖分", "sucrose"}, {"糖分", "sugar"}, {"锤度", "brix"},
+	{"纤维", "fiber"}, {"纤维", "fibre"}, {"分蘖", "tiller"}, {"宿根", "ratoon"},
+	{"宿根矮化病", "ratoon stunting"}, {"宿根矮化病", "rsd"}, {"矮化", "stunt"},
+	{"木质部", "xylem"}, {"导管", "vessel"}, {"维管束", "vascular"}, {"节部", "node"}, {"节间", "internode"},
+	{"抗性", "resistance"}, {"抗病", "resistant"}, {"抗病", "resistance"}, {"感病", "susceptible"}, {"病害", "disease"},
+	{"稻瘟病", "blast"}, {"叶枯", "leaf blight"}, {"黑穗", "smut"}, {"花叶", "mosaic"}, {"褐锈", "rust"},
+	{"细菌", "bacteri"}, {"真菌", "fung"}, {"病毒", "virus"}, {"病原", "pathogen"}, {"害虫", "pest"}, {"螟虫", "borer"},
+	{"接种", "inoculat"}, {"侵染", "infect"}, {"定殖", "coloniz"}, {"传播", "transmiss"}, {"传播", "spread"},
+	{"症状", "symptom"}, {"检出", "detect"}, {"检测", "detect"}, {"诊断", "diagnos"}, {"检疫", "quarantine"},
+	{"热处理", "hot water"}, {"温汤", "hot water"}, {"脱毒", "pathogen-free"}, {"脱毒", "disease-free"},
+	{"刀具", "knife"}, {"刀具", "knives"}, {"消毒", "disinfect"}, {"消毒", "steriliz"}, {"种苗", "seedcane"}, {"种苗", "sett"},
+	{"防控", "control"}, {"防治", "control"}, {"防治", "management"}, {"生物防治", "biocontrol"},
+	{"基因", "gene"}, {"基因组", "genome"}, {"转录组", "transcriptome"}, {"代谢", "metabol"}, {"表型", "phenotyp"},
+	{"变异", "variation"}, {"遗传", "genetic"}, {"育种", "breeding"}, {"品种", "cultivar"}, {"品种", "variety"},
+	{"种质", "germplasm"}, {"杂交", "cross"}, {"亲本", "parent"}, {"群体", "population"}, {"无性系", "clonal"}, {"无性系", "clone"},
+	{"标记", "marker"}, {"定位", "mapping"}, {"定位", "qtl"}, {"克隆", "clon"}, {"染色体", "chromosome"}, {"多倍体", "polyploid"},
+	{"免疫", "immun"}, {"防御", "defense"}, {"防御", "defence"}, {"效应蛋白", "effector"}, {"泛素", "ubiquitin"},
+	{"互作", "interact"}, {"磷酸化", "phosphorylat"}, {"信号", "signal"}, {"通路", "pathway"}, {"调控", "regulat"},
+	{"激素", "hormone"}, {"水杨酸", "salicylic"}, {"茉莉酸", "jasmonic"}, {"活性氧", "reactive oxygen"},
+	{"细胞壁", "cell wall"}, {"木质素", "lignin"}, {"酚类", "phenol"}, {"类胡萝卜素", "carotenoid"}, {"生物合成", "biosynthe"},
+	{"蛋白", "protein"}, {"酶", "enzyme"}, {"氧化", "oxidat"}, {"细胞", "cell"},
+	{"胁迫", "stress"}, {"干旱", "drought"}, {"水分", "water"}, {"氮", "nitrogen"}, {"土壤", "soil"}, {"盐", "salin"},
+	{"光合", "photosynth"}, {"茎", "stalk"}, {"茎", "stem"}, {"叶", "leaf"}, {"叶", "leaves"}, {"根", "root"}, {"芽", "bud"},
 	{"乙醇", "ethanol"}, {"技术经济", "techno-economic"}, {"过程", "process"}, {"演化", "evolution"},
 	{"进化", "evolution"}, {"分化", "divergence"}, {"功能", "functional"}, {"表达", "expression"},
-	{"材料", "material"}, {"试验", "experiment"}, {"试验", "trial"}, {"定位", "mapping"},
+	{"抑制", "suppress"}, {"抑制", "inhibit"}, {"促进", "promot"}, {"耐受", "toleran"},
+	{"机理", "mechanism"}, {"机制", "mechanism"}, {"比较", "compar"}, {"对比", "compar"}, {"差异", "differ"},
+	{"水平", "level"}, {"含量", "content"}, {"比例", "ratio"}, {"发病率", "incidence"}, {"显著", "significan"},
+	{"相关", "correlat"}, {"影响", "affect"}, {"导致", "caus"}, {"减少", "reduc"}, {"降低", "decreas"}, {"降低", "reduc"},
+	{"增加", "increas"}, {"提高", "enhanc"}, {"提高", "improv"}, {"提高", "increas"},
+	{"材料", "material"}, {"试验", "experiment"}, {"试验", "trial"}, {"田间", "field"}, {"温室", "greenhouse"},
+	{"鉴定", "identif"}, {"筛选", "screen"}, {"成熟", "matur"}, {"收获", "harvest"},
 	{"文献", "study"}, {"文献", "paper"}, {"研究", "study"}, {"研究", "research"},
 	{"结论", "conclusion"}, {"结果", "result"},
+}
+
+func crossScriptMatchCount(cleanSent string, entry *EvidenceEntry) int {
+	if entry == nil {
+		return 0
+	}
+	normEv := entry.NormalizedContent
+	if normEv == "" {
+		normEv = NormalizeVerificationText(entry.Content)
+	}
+	hits := 0
+	seenTokens := make(map[string]struct{})
+	for _, u := range lexicalUnits(NormalizeVerificationText(cleanSent)) {
+		if len(u) >= 2 && containsLatin(u) && strings.Contains(normEv, u) {
+			if _, ok := seenTokens[u]; !ok {
+				seenTokens[u] = struct{}{}
+				hits += 2
+			}
+		}
+	}
+	lowClaim := strings.ToLower(cleanSent)
+	lowEv := strings.ToLower(entry.Title + " " + entry.Content)
+	seenPairs := make(map[string]struct{})
+	for _, pair := range crossScriptAgronomyPairs {
+		if (strings.Contains(lowClaim, pair[0]) && strings.Contains(lowEv, pair[1])) ||
+			(strings.Contains(lowClaim, pair[1]) && strings.Contains(lowEv, pair[0])) {
+			key := pair[0] + "|" + pair[1]
+			if _, ok := seenPairs[key]; !ok {
+				seenPairs[key] = struct{}{}
+				hits++
+			}
+		}
+	}
+	return hits
 }
 
 func hasCrossScriptGrounding(cleanSent string, bestEntry *EvidenceEntry, claimNumbers []parsedNumber) bool {
@@ -516,27 +610,7 @@ func hasCrossScriptGrounding(cleanSent string, bestEntry *EvidenceEntry, claimNu
 			return true
 		}
 	}
-	normEv := bestEntry.NormalizedContent
-	if normEv == "" {
-		normEv = NormalizeVerificationText(bestEntry.Content)
-	}
-	// Check for any shared Latin/alphanumeric technical token (len >= 2).
-	for _, u := range lexicalUnits(NormalizeVerificationText(cleanSent)) {
-		if len(u) >= 2 && containsLatin(u) && strings.Contains(normEv, u) {
-			return true
-		}
-	}
-	// Check bilingual agronomy concept bridge so genuine qualitative translations pass
-	// while unrelated off-topic fabrications still fail closed.
-	lowClaim := strings.ToLower(cleanSent)
-	lowEv := strings.ToLower(bestEntry.Title + " " + bestEntry.Content)
-	for _, pair := range crossScriptAgronomyPairs {
-		if (strings.Contains(lowClaim, pair[0]) && strings.Contains(lowEv, pair[1])) ||
-			(strings.Contains(lowClaim, pair[1]) && strings.Contains(lowEv, pair[0])) {
-			return true
-		}
-	}
-	return false
+	return crossScriptMatchCount(cleanSent, bestEntry) > 0
 }
 
 func containsHan(s string) bool {
@@ -870,6 +944,7 @@ func selectBestEvidenceForSentence(
 
 	var best *EvidenceEntry
 	bestScore := -1.0
+	bestCrossHits := -1
 	directQuote := false
 
 	for _, e := range candidates {
@@ -881,8 +956,13 @@ func selectBestEvidenceForSentence(
 			return e, 1.0, true
 		}
 		score := tokenCoverage(sentTokens, normEv)
-		if score > bestScore {
+		crossHits := 0
+		if score < 0.20 && isCrossScriptPair(cleanSent, e.Content) {
+			crossHits = crossScriptMatchCount(cleanSent, e)
+		}
+		if score > bestScore || (math.Abs(score-bestScore) < 1e-6 && crossHits > bestCrossHits) {
 			bestScore = score
+			bestCrossHits = crossHits
 			best = e
 		}
 	}
@@ -1058,14 +1138,32 @@ func extractNumbers(text string) []parsedNumber {
 }
 
 var (
-	doubleNegNeutralRe = regexp.MustCompile(`(?i)(并非不|不是不|不可或缺|不低于|不少于|不小于|不亚于|\bnot\s+only\b|\bnot\s+less\s+than\b|\bno\s+less\s+than\b)`)
-	cnNegationMarkers  = []string{
+	doubleNegNeutralRe  = regexp.MustCompile(`(?i)(并非不|不是不|不可或缺|不低于|不少于|不小于|不亚于|\bnot\s+only\b|\bnot\s+less\s+than\b|\bno\s+less\s+than\b)`)
+	benignCnCompoundRe  = regexp.MustCompile(`(不同|不仅|不止|不断|不足以|不良|不易|不均|不完全|不限于|无性系|无性繁殖|无性|无病|无毒|无菌|无害|非生物|非特异性|非编码|非常|未必|未来|未知)`)
+	contrastiveClauseRe = regexp.MustCompile(`(?i)(?:[，,；;]|但是|但|然而|不过|却|\bhowever\b|\balthough\b|\bthough\b|\bwhereas\b|\bwhile\b|\bbut\b)`)
+	cnNegationMarkers   = []string{
 		"并未", "未能", "未见", "未显著", "无显著", "不显著", "没有", "并非", "不能", "不可",
-		"不会", "不宜", "禁止", "切勿", "不抗", "不耐", "不具备", "无明显", "未发现",
-		"不", "未", "无", "非",
+		"不会", "不宜", "禁止", "切勿", "不抗", "不耐", "不具备", "无明显", "未发现", "未检出",
+		"不表现", "不是", "不引起", "不影响", "不产生", "不表达", "不抑制", "不促进", "不敏感",
+		"不发生", "无抗性", "无影响", "无变化", "无效果", "无效",
 	}
 	enNegationRe = regexp.MustCompile(`(?i)\b(not|no|never|cannot|can't|without|neither|nor|none|insignificant|susceptible|intolerant|ineffective|failed\s+to)\b`)
 )
+
+func splitContrastiveClauses(s string) []string {
+	parts := contrastiveClauseRe.Split(s, -1)
+	out := make([]string, 0, len(parts))
+	for _, p := range parts {
+		p = strings.TrimSpace(p)
+		if utf8.RuneCountInString(p) >= 4 {
+			out = append(out, p)
+		}
+	}
+	if len(out) == 0 && strings.TrimSpace(s) != "" {
+		return []string{strings.TrimSpace(s)}
+	}
+	return out
+}
 
 func detectNegationFlip(
 	sentIdx int,
@@ -1073,55 +1171,61 @@ func detectNegationFlip(
 	citedIDs []string,
 	candidates []*EvidenceEntry,
 ) *ConflictItem {
-	claimTokens := contentPredicateTokens(claimSent)
-	if len(claimTokens) == 0 {
-		return nil
-	}
-	claimNeg, claimMarker := hasNegativePolarity(claimSent)
+	// Align at contrastive/comma sub-clause granularity so a negation scoped to a
+	// sibling clause (e.g. "A 正向调控基础抗性，但对 Y 并非必需") does not falsely flip
+	// an affirmative claim about the first clause ("A 正向调控基础抗性").
+	claimClauses := splitContrastiveClauses(claimSent)
+	for _, claimClause := range claimClauses {
+		claimTokens := contentPredicateTokens(claimClause)
+		if len(claimTokens) == 0 {
+			continue
+		}
+		claimNeg, claimMarker := hasNegativePolarity(claimClause)
 
-	// Find the single most relevant sentence/clause across cited evidence chunks
-	// that shares the predicate/subject with claimSent.
-	var bestClause string
-	bestClauseOverlap := 0.0
-	for _, e := range candidates {
-		for _, clause := range splitClaimSentences(e.Content) {
-			ov := tokenCoverage(claimTokens, NormalizeVerificationText(clause))
-			if ov > bestClauseOverlap {
-				bestClauseOverlap = ov
-				bestClause = clause
+		var bestClause string
+		bestClauseOverlap := 0.0
+		for _, e := range candidates {
+			for _, evSent := range splitClaimSentences(e.Content) {
+				for _, evSub := range splitContrastiveClauses(evSent) {
+					ov := tokenCoverage(claimTokens, NormalizeVerificationText(evSub))
+					if ov > bestClauseOverlap {
+						bestClauseOverlap = ov
+						bestClause = evSub
+					}
+				}
 			}
 		}
-	}
-	if bestClause == "" || bestClauseOverlap < 0.35 {
-		return nil
-	}
-
-	evNeg, evMarker := hasNegativePolarity(bestClause)
-	// Also catch antonymic agronomic resistance/significance flips ("高抗/抗病" vs "感病/高感", "resistant" vs "susceptible").
-	antonymFlip, antDetail := hasAgronomicAntonymFlip(claimSent, bestClause)
-	if antonymFlip {
-		return &ConflictItem{
-			SentenceIndex: sentIdx,
-			Type:          ConflictNegationFlip,
-			ClaimValue:    truncateRunes(claimSent, 80),
-			EvidenceValue: truncateRunes(bestClause, 80),
-			CitationIDs:   citedIDs,
-			Detail:        antDetail,
+		if bestClause == "" || bestClauseOverlap < 0.40 {
+			continue
 		}
-	}
 
-	if claimNeg != evNeg {
-		markerDesc := claimMarker
-		if markerDesc == "" {
-			markerDesc = evMarker
+		evNeg, evMarker := hasNegativePolarity(bestClause)
+		// Also catch antonymic agronomic resistance/significance flips ("高抗/抗病" vs "感病/高感", "resistant" vs "susceptible").
+		antonymFlip, antDetail := hasAgronomicAntonymFlip(claimClause, bestClause)
+		if antonymFlip {
+			return &ConflictItem{
+				SentenceIndex: sentIdx,
+				Type:          ConflictNegationFlip,
+				ClaimValue:    truncateRunes(claimClause, 80),
+				EvidenceValue: truncateRunes(bestClause, 80),
+				CitationIDs:   citedIDs,
+				Detail:        antDetail,
+			}
 		}
-		return &ConflictItem{
-			SentenceIndex: sentIdx,
-			Type:          ConflictNegationFlip,
-			ClaimValue:    truncateRunes(claimSent, 80),
-			EvidenceValue: truncateRunes(bestClause, 80),
-			CitationIDs:   citedIDs,
-			Detail:        fmt.Sprintf("negation polarity flip on marker %q between claim (neg=%t) and evidence (neg=%t)", markerDesc, claimNeg, evNeg),
+
+		if claimNeg != evNeg {
+			markerDesc := claimMarker
+			if markerDesc == "" {
+				markerDesc = evMarker
+			}
+			return &ConflictItem{
+				SentenceIndex: sentIdx,
+				Type:          ConflictNegationFlip,
+				ClaimValue:    truncateRunes(claimClause, 80),
+				EvidenceValue: truncateRunes(bestClause, 80),
+				CitationIDs:   citedIDs,
+				Detail:        fmt.Sprintf("negation polarity flip on marker %q between claim (neg=%t) and evidence (neg=%t)", markerDesc, claimNeg, evNeg),
+			}
 		}
 	}
 	return nil
@@ -1129,6 +1233,7 @@ func detectNegationFlip(
 
 func hasNegativePolarity(s string) (bool, string) {
 	cleaned := doubleNegNeutralRe.ReplaceAllString(s, " ")
+	cleaned = benignCnCompoundRe.ReplaceAllString(cleaned, " ")
 	if m := enNegationRe.FindString(cleaned); m != "" {
 		return true, m
 	}
@@ -1435,6 +1540,64 @@ func isSubstantiveSentence(s string) bool {
 
 func isAbstentionText(s string) bool {
 	return abstentionPhraseRe.MatchString(s)
+}
+
+// isWholeAnswerAbstention distinguishes a true whole-answer refusal (which must
+// clear all citations) from a substantive evidence-grounded answer that also
+// honestly states a partial gap or limitation (e.g. "资料不足以给出品种排序，但...").
+func isWholeAnswerAbstention(rawAnswer, normalizedAnswer string, byID map[string]*EvidenceEntry) bool {
+	if strings.TrimSpace(rawAnswer) == "" {
+		return true
+	}
+	if !abstentionPhraseRe.MatchString(rawAnswer) {
+		return false
+	}
+	if len(byID) == 0 {
+		return true
+	}
+
+	sentences := splitClaimSentences(normalizedAnswer)
+	if len(sentences) == 0 {
+		return true
+	}
+
+	abstentionSents := 0
+	factualSents := 0
+	citedFactualSents := 0
+	factualRunes := 0
+
+	for _, sent := range sentences {
+		clean := strings.TrimSpace(modelHandleStripRe.ReplaceAllString(sent, " "))
+		if clean == "" {
+			continue
+		}
+		if abstentionPhraseRe.MatchString(clean) {
+			abstentionSents++
+			continue
+		}
+		runes := utf8.RuneCountInString(clean)
+		if runes < 8 {
+			continue
+		}
+		factualSents++
+		factualRunes += runes
+		for _, cid := range extractCitedIDs(sent) {
+			if _, ok := byID[cid]; ok {
+				citedFactualSents++
+				break
+			}
+		}
+	}
+
+	// Grounded answers with valid cited factual statements or substantial non-refusal
+	// body prose are partial-caveat answers, never whole-answer abstentions.
+	if citedFactualSents >= 1 && factualRunes >= 60 {
+		return false
+	}
+	if factualSents >= 2 && factualRunes >= 160 && factualSents > abstentionSents {
+		return false
+	}
+	return true
 }
 
 func truncateRunes(s string, maxRunes int) string {

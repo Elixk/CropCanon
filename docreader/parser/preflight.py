@@ -325,6 +325,58 @@ def count_pdf_pages_fast(data: bytes) -> Optional[int]:
     return len(matches) if matches else None
 
 
+def _probe_small_pdf_has_substantive_text(data: bytes, min_non_ws_chars: int = 32) -> tuple[bool, int]:
+    """Check whether a structurally valid small PDF contains substantive readable text.
+
+    Allows genuine compact single-page academic notes / receipts (e.g. <50 KB)
+    to pass preflight while still rejecting blank pages, cover-only stubs, and
+    broken objects.
+    """
+    try:
+        import pypdfium2 as pdfium
+    except Exception:
+        return False, 0
+
+    total_chars = 0
+    with PDFIUM_LOCK:
+        pdf = None
+        try:
+            pdf = pdfium.PdfDocument(data)
+            if len(pdf) <= 0:
+                return False, 0
+            for idx in range(min(len(pdf), 3)):
+                page = None
+                textpage = None
+                try:
+                    page = pdf[idx]
+                    textpage = page.get_textpage()
+                    text = textpage.get_text_range() or ""
+                    non_ws = sum(1 for ch in text if not ch.isspace())
+                    total_chars += non_ws
+                    if total_chars >= min_non_ws_chars:
+                        return True, total_chars
+                finally:
+                    if textpage is not None:
+                        try:
+                            textpage.close()
+                        except Exception:
+                            pass
+                    if page is not None:
+                        try:
+                            page.close()
+                        except Exception:
+                            pass
+        except Exception:
+            return False, total_chars
+        finally:
+            if pdf is not None:
+                try:
+                    pdf.close()
+                except Exception:
+                    pass
+    return total_chars >= min_non_ws_chars, total_chars
+
+
 def preflight_pdf(
     data: bytes,
     file_name: str = "",
@@ -413,10 +465,20 @@ def preflight_pdf(
             and page_count is not None
             and page_count < cfg.min_pdf_pages
         )
+        small_pdf_text_chars: Optional[int] = None
+        if too_small and not too_few_pages:
+            has_text, small_pdf_text_chars = _probe_small_pdf_has_substantive_text(data)
+            if has_text:
+                too_small = False
         if too_small or too_few_pages:
             reasons: list[str] = []
             if too_small:
-                reasons.append(f"size_bytes={size} < {cfg.min_pdf_bytes}")
+                if small_pdf_text_chars is not None:
+                    reasons.append(
+                        f"size_bytes={size} < {cfg.min_pdf_bytes} and text_chars={small_pdf_text_chars}"
+                    )
+                else:
+                    reasons.append(f"size_bytes={size} < {cfg.min_pdf_bytes}")
             if too_few_pages:
                 reasons.append(f"page_count={page_count} < {cfg.min_pdf_pages}")
             detail = {

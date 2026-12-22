@@ -248,6 +248,7 @@ func RouteDomain(
 	var selectedKBIDs []string
 	var excludedKBIDs []string
 	var neutralUnclassifiedKBIDs []string
+	explicitTargetKBSet := make(map[string]struct{})
 	matchedAnyTargetCropKB := false
 
 	for _, kb := range kbs {
@@ -260,11 +261,16 @@ func RouteDomain(
 		}
 
 		kbCrops, isPublic := ClassifyKB(kb, cat)
-		// Neutral or mixed workspaces commonly lack crop names. Classify from
-		// the actual document metadata too; naming alone is not a partition.
-		for _, crop := range docCropsByKB[kb.ID] {
-			if !slices.Contains(kbCrops, crop) {
-				kbCrops = append(kbCrops, crop)
+		// Only infer KB-level crop membership from contained documents when the KB
+		// itself is neutral/unclassified (no explicit crop name/tag and not public).
+		// Dedicated single-crop KBs (e.g. 甘蔗论文) must never be widened into foreign
+		// crop routes merely because one comparative paper title mentions another crop.
+		explicitlyTypedKB := len(kbCrops) > 0
+		if !explicitlyTypedKB && !isPublic {
+			for _, crop := range docCropsByKB[kb.ID] {
+				if !slices.Contains(kbCrops, crop) {
+					kbCrops = append(kbCrops, crop)
+				}
 			}
 		}
 		matchesTarget := false
@@ -281,6 +287,9 @@ func RouteDomain(
 		case matchesTarget:
 			selectedKBIDs = append(selectedKBIDs, kb.ID)
 			matchedAnyTargetCropKB = true
+			if explicitlyTypedKB && !matchesForeignCrop {
+				explicitTargetKBSet[kb.ID] = struct{}{}
+			}
 		case isPublic && !matchesForeignCrop:
 			selectedKBIDs = append(selectedKBIDs, kb.ID)
 		case matchesForeignCrop:
@@ -338,7 +347,18 @@ func RouteDomain(
 		}
 		versionStatus := ""
 		if len(targetSet) > 0 {
-			crops := docCropsByID[doc.ID]
+			// Inside a dedicated target-crop KB, only an explicit foreign crop_domain
+			// metadata override excludes a document (preventing comparative titles inside
+			// a sugarcane KB from being dropped on sugarcane queries). In neutral/public
+			// KBs, title-inferred foreign crops are still excluded.
+			var crops []string
+			if _, dedicatedTargetKB := explicitTargetKBSet[doc.KnowledgeBaseID]; dedicatedTargetKB {
+				if explicit := strings.TrimSpace(doc.Metadata["crop_domain"] + " " + doc.Metadata[MetadataKeyCropScope]); explicit != "" {
+					crops = normalizeCropList([]string{explicit})
+				}
+			} else {
+				crops = docCropsByID[doc.ID]
+			}
 			matched := false
 			for _, crop := range crops {
 				if _, ok := targetSet[crop]; ok {

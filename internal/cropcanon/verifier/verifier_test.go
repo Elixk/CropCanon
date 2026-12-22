@@ -553,3 +553,66 @@ func TestCrossScriptChineseSummaryOfEnglishPaperAndGuards(t *testing.T) {
 		require.ElementsMatch(t, []string{"S1", "S2"}, res.VerifiedCitations)
 	})
 }
+
+func TestPartialCaveatCrossLingualAndNegationScopeAuditRegressions(t *testing.T) {
+	ctx := context.Background()
+	rsdEntries := []*EvidenceEntry{
+		{
+			Order: 1, CitationID: "S1", Label: "[S1]", ChunkID: "chk-rsd-1", KnowledgeID: "doc-rsd-qtl",
+			Title:   "Identifying genomic regions controlling ratoon stunting disease resistance in sugarcane",
+			Content: "In the CP80-1827 clonal F1 population of 146 clones evaluated over four years, 23 QTLs associated with ratoon stunting disease (RSD) resistance were identified and 82 candidate resistance genes were prioritized.",
+		},
+		{
+			Order: 2, CitationID: "S2", Label: "[S2]", ChunkID: "chk-rsd-2", KnowledgeID: "doc-rsd-book",
+			Title:   "Diseases of Sugarcane - Major Diseases",
+			Content: "Resistance to ratoon stunting disease in sugarcane cultivars is associated with restricted bacterial colonization in nodal xylem vessels and denser metaxylem branching.",
+		},
+		{
+			Order: 3, CitationID: "S3", Label: "[S3]", ChunkID: "chk-rice-1", KnowledgeID: "doc-rice-blast",
+			Title:   "水稻稻瘟病抗性基因Pi9调控机理",
+			Content: "研究发现 OsRGLG5 正向调控水稻基础抗性，但对广谱抗性基因 Pi9 介导的免疫并非必需；不同无性系材料和无病种苗在田间发病率表现显著差异。",
+		},
+	}
+
+	t.Run("Partial caveat inside grounded answer preserves verified citations instead of abstaining", func(t *testing.T) {
+		mixedAnswer := strings.Join([]string{
+			"根据现有检索结果，资料不足以系统给出各主栽品种的抗性等级排序与横向转录组对比。",
+			"但在已有实证中，CP80-1827 无性系群体 146 个无性系定位到 23 个宿根矮化病抗性 QTL，并筛选出 82 个候选抗病基因 [S1]。",
+			"甘蔗品种对宿根矮化病的抗性与节部木质部导管中的细菌定殖受限密切相关 [S2]。",
+		}, "\n")
+		res := VerifyAnswer(ctx, "不同甘蔗主栽品种对RSD的抗性表现与分子机理对比如何？", mixedAnswer, rsdEntries, VerifyOptions{})
+		require.False(t, res.Abstained, "partial caveat must not wipe whole answer")
+		require.False(t, res.CitationsCleared)
+		require.Equal(t, StatusSupported, res.Status, "unexpected conflicts: %+v", res.Conflicts)
+		require.ElementsMatch(t, []string{"S1", "S2"}, res.VerifiedCitations)
+	})
+
+	t.Run("Genuine out-of-scope refusal still abstains and clears citations", func(t *testing.T) {
+		refusal := "根据当前请求提供的资料，未找到相关证据，无法回答2026年火星温室品种GX-Mars-99的基因组数据。"
+		res := VerifyAnswer(ctx, "GX-Mars-99基因组数据？", refusal, rsdEntries, VerifyOptions{})
+		require.True(t, res.Abstained)
+		require.True(t, res.CitationsCleared)
+		require.Equal(t, StatusAbstained, res.Status)
+		require.Empty(t, res.VerifiedCitations)
+	})
+
+	t.Run("Negation in contrastive sibling clause and benign Chinese compounds do not trigger false negation_flip", func(t *testing.T) {
+		claim := "研究证实 OsRGLG5 正向调控水稻基础抗性，不同无性系材料和无病种苗在田间发病率表现显著差异 [S3]。"
+		res := VerifyAnswer(ctx, "OsRGLG5的作用机制是什么？", claim, rsdEntries, VerifyOptions{})
+		require.Equal(t, StatusSupported, res.Status, "unexpected conflicts: %+v", res.Conflicts)
+		require.Empty(t, res.Conflicts)
+	})
+
+	t.Run("True negation flip on the same clause is still caught", func(t *testing.T) {
+		badClaim := "研究证实 OsRGLG5 并不正向调控水稻基础抗性，对 Pi9 介导的免疫是必需的 [S3]。"
+		res := VerifyAnswer(ctx, "OsRGLG5的作用机制是什么？", badClaim, rsdEntries, VerifyOptions{})
+		require.Equal(t, StatusUnsupported, res.Status)
+		var hasNegFlip bool
+		for _, c := range res.Conflicts {
+			if c.Type == ConflictNegationFlip {
+				hasNegFlip = true
+			}
+		}
+		require.True(t, hasNegFlip, "expected ConflictNegationFlip in %+v", res.Conflicts)
+	})
+}
